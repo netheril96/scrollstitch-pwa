@@ -438,6 +438,274 @@ function renderDistinctSectionBlocks(buf, width, pageHeight, startY, seed) {
   }
 }
 
+/**
+ * Generates a fixed textured colorful photo wallpaper (`width × bandH`, RGB24) with strong
+ * spatial texture (high luma std) and channel values capped below 210 so a bright white 255
+ * bottom-edge divider is unmistakably distinguishable.
+ */
+function renderStaticPhotoWallpaper(width, bandH) {
+  const buf = Buffer.alloc(width * bandH * 3);
+  for (let y = 0; y < bandH; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 3;
+      const gradY = Math.floor((y * 115) / bandH);
+      const gradX = Math.floor((x * 45) / width);
+      const wave1 = Math.round(28 * Math.sin((x * 0.055) + (y * 0.032)));
+      const wave2 = Math.round(20 * Math.cos((x * 0.025) - (y * 0.048)));
+      // Subtle geometric "scenic" bands/mountains to boost spatial std well above 20.
+      const ridge = y > Math.floor(bandH * 0.55) + Math.round(24 * Math.sin(x * 0.04)) ? -30 : 12;
+      buf[idx] = Math.max(25, Math.min(205, 68 + gradY + wave1 + ridge));
+      buf[idx + 1] = Math.max(25, Math.min(205, 84 + Math.floor(gradY * 0.7) + wave2 - Math.floor(ridge / 2)));
+      buf[idx + 2] = Math.max(30, Math.min(205, 118 + gradX - Math.floor(wave1 / 2) + ridge));
+    }
+  }
+  return buf;
+}
+
+/**
+ * Renders one frame of `static-photo-bg.mp4`: static photo wallpaper + scrolling chat bubbles
+ * (~40% width) + static top/bottom bars + a 2-px bright white (255) horizontal divider line right
+ * at `cropBottom - 2 .. cropBottom` (with a small pulsing pill on the rightmost 20% so chrome
+ * detection leaves `cropBottom` intact and the interior-seam stitcher is strictly exercised!).
+ */
+function renderStaticPhotoBgFrame(
+  wallpaper,
+  topChrome,
+  bottomChrome,
+  width,
+  frameHeight,
+  topH,
+  bottomH,
+  scrollY,
+  frameIdx,
+) {
+  const frame = Buffer.alloc(width * frameHeight * 3);
+  const stride = width * 3;
+  const bandH = frameHeight - topH - bottomH;
+
+  topChrome.copy(frame, 0, 0, topH * stride);
+  wallpaper.copy(frame, topH * stride, 0, bandH * stride);
+  bottomChrome.copy(frame, (topH + bandH) * stride, 0, bottomH * stride);
+
+  // Draw deterministic scrolling chat bubbles over the fixed wallpaper (~38-44% width).
+  const cardPitch = 116;
+  const cardH = 58;
+  const firstCard = Math.floor(scrollY / cardPitch);
+  const lastCard = Math.floor((scrollY + bandH) / cardPitch);
+
+  for (let cardId = firstCard; cardId <= lastCard; cardId++) {
+    const rng = makePrng((0x9e3779b1 ^ (cardId * 2654435761)) >>> 0);
+    const cardW = 122 + (rng() % 24); // 122..145 px (~38-45% of 320px width)
+    const isRight = (cardId & 1) === 1;
+    const x0 = isRight ? width - 20 - cardW : 20;
+    const y0Doc = cardId * cardPitch + 12;
+    const y0Screen = topH + (y0Doc - scrollY);
+
+    const clipY0 = Math.max(topH, y0Screen);
+    const clipY1 = Math.min(topH + bandH, y0Screen + cardH);
+    if (clipY1 <= clipY0) continue;
+
+    // Bubble border + fill (distinct from wallpaper, capped below 235 so it never looks like a 255 white stripe).
+    const fillR = isRight ? 30 : 228;
+    const fillG = isRight ? 118 : 232;
+    const fillB = isRight ? 210 : 238;
+    fillRect(frame, width, frameHeight, x0, clipY0, cardW, clipY1 - clipY0, 24, 34, 48);
+    const innerY0 = Math.max(topH, y0Screen + 2);
+    const innerY1 = Math.min(topH + bandH, y0Screen + cardH - 2);
+    if (innerY1 > innerY0) {
+      fillRect(frame, width, frameHeight, x0 + 2, innerY0, cardW - 4, innerY1 - innerY0, fillR, fillG, fillB);
+    }
+
+    // High-contrast unique avatar + text barcode inside each bubble.
+    const avY0 = Math.max(topH, y0Screen + 10);
+    const avY1 = Math.min(topH + bandH, y0Screen + 32);
+    if (avY1 > avY0) {
+      const ar = 40 + (rng() % 175);
+      const ag = 40 + (rng() % 175);
+      const ab = 40 + (rng() % 175);
+      fillRect(frame, width, frameHeight, x0 + 8, avY0, 20, avY1 - avY0, ar, ag, ab);
+    }
+    for (let line = 0; line < 3; line++) {
+      const ly0 = Math.max(topH, y0Screen + 10 + line * 14);
+      const ly1 = Math.min(topH + bandH, y0Screen + 17 + line * 14);
+      if (ly1 <= ly0) continue;
+      let lx = x0 + 34;
+      const maxX = x0 + cardW - 8;
+      while (lx < maxX - 6) {
+        const segW = 8 + (rng() % 22);
+        const gapW = 4 + (rng() % 10);
+        const lum = isRight ? 225 : 22 + (rng() % 35);
+        fillRect(frame, width, frameHeight, lx, ly0, Math.min(segW, maxX - lx), ly1 - ly0, lum, lum, lum);
+        lx += segW + gapW;
+      }
+    }
+  }
+
+  // Bright white (255,255,255) 2-px horizontal divider line right at cropBottom - 2 .. cropBottom
+  // spanning 80% width, paired with an oscillating 20% pill so autoCropBottom stays at exact
+  // `topH + bandH` and v2 interior seam selection must avoid stamping this white line mid-image!
+  const dividerY = topH + bandH - 2;
+  const whiteW = Math.floor(width * 0.8);
+  fillRect(frame, width, frameHeight, 0, dividerY, whiteW, 2, 255, 255, 255);
+  const pulse = (frameIdx % 2) === 0 ? 220 : 30;
+  fillRect(frame, width, frameHeight, whiteW, dividerY, width - whiteW, 2, pulse, 40, 255 - pulse);
+
+  return frame;
+}
+
+function generateStaticPhotoBgFixture(outDir) {
+  const topH = 56;
+  const bottomH = 44;
+  const bandH = HEIGHT - topH - bottomH; // 380
+  const wallpaper = renderStaticPhotoWallpaper(WIDTH, bandH);
+  const topChrome = renderOpaqueChrome(WIDTH, topH, { darkMode: false, isTop: true });
+  const bottomChrome = renderOpaqueChrome(WIDTH, bottomH, { darkMode: false, isTop: false });
+
+  // 3 distinct downward swipes separated by brief pauses -> maxScrollY = 780.
+  const offsets = [0, 0, 0];
+  for (let y = 30; y <= 240; y += 30) offsets.push(y);
+  offsets.push(240, 240, 240, 240);
+  for (let y = 270; y <= 510; y += 30) offsets.push(y);
+  offsets.push(510, 510, 510, 510);
+  for (let y = 540; y <= 780; y += 30) offsets.push(y);
+  offsets.push(780, 780, 780, 780);
+
+  const frames = offsets.map((scrollY, idx) =>
+    renderStaticPhotoBgFrame(
+      wallpaper,
+      topChrome,
+      bottomChrome,
+      WIDTH,
+      HEIGHT,
+      topH,
+      bottomH,
+      scrollY,
+      idx,
+    ),
+  );
+
+  const videoFile = 'static-photo-bg.mp4';
+  encodeFramesToVideo(frames, WIDTH, HEIGHT, FPS, path.join(outDir, videoFile), 'mp4');
+
+  return {
+    videoFile,
+    truthPngFile: null,
+    width: WIDTH,
+    height: HEIGHT,
+    fps: FPS,
+    frameCount: frames.length,
+    cropTop: topH,
+    cropBottom: HEIGHT - bottomH,
+    expectedStitchedWidth: WIDTH,
+    expectedStitchedHeight: HEIGHT + 780,
+    expectedGapCount: 0,
+    expectErrorCode: null,
+    expectedStaticBg: true,
+  };
+}
+
+function generateStopRecordingEndFixture(outDir) {
+  const topH = 64;
+  const bottomH = 48;
+  const bandH = HEIGHT - topH - bottomH; // 368
+  const maxScrollY = 672;
+  const pageHeight = maxScrollY + bandH + topH + 64;
+  const page = renderScrollingPage(WIDTH, pageHeight, {
+    darkMode: false,
+    seed: 0x5709ec01,
+  });
+  const topChromeBase = renderOpaqueChrome(WIDTH, topH, { darkMode: false, isTop: true });
+  const bottomChrome = renderOpaqueChrome(WIDTH, bottomH, { darkMode: false, isTop: false });
+
+  // 75 frames @ 15fps = 5.0s:
+  // - Frames 0..2: pause at y=0
+  // - Frames 3..50: steady scroll 0 -> 672 (+14 px/frame)
+  // - Frames 51..56: clean pause at y=672 (t=3.40s .. 3.73s)
+  // - Frames 57..74: trailing dimmed "Stop Recording" sheet (t=3.80s .. 4.93s, 1.2s = 24% of video)
+  const cleanOffsets = [0, 0, 0];
+  for (let y = 14; y <= maxScrollY; y += 14) cleanOffsets.push(y); // 48 steps -> index 50
+  for (let i = 0; i < 6; i++) cleanOffsets.push(maxScrollY); // indices 51..56
+  const stopOverlayStartIdx = cleanOffsets.length; // 57 (t = 3.80s)
+  const totalFrames = 75;
+
+  const frames = [];
+  for (let i = 0; i < totalFrames; i++) {
+    const scrollY = i < cleanOffsets.length ? cleanOffsets[i] : maxScrollY;
+    const topChrome = Buffer.from(topChromeBase);
+    // Pulsing red recording indicator pill (10% of width = 32px) toggling every frame inside top bar!
+    const isBright = (i % 2) === 0;
+    fillRect(
+      topChrome,
+      WIDTH,
+      topH,
+      16,
+      10,
+      32,
+      14,
+      isBright ? 245 : 30,
+      isBright ? 36 : 24,
+      isBright ? 36 : 32,
+    );
+
+    const frame = composeFrame(page, WIDTH, HEIGHT, topH, bottomH, scrollY, {
+      topChrome,
+      bottomChrome,
+      frostedTop: false,
+    });
+
+    if (i >= stopOverlayStartIdx) {
+      // Simulate iOS "Stop Recording" modal / Control Center dimming over last 1.2s.
+      for (let p = 0; p < frame.length; p++) {
+        frame[p] = Math.floor(frame[p] * 0.36);
+      }
+      // Dark sheet across bottom 35% with centered red Stop button.
+      const sheetY = Math.floor(HEIGHT * 0.65);
+      fillRect(frame, WIDTH, HEIGHT, 0, sheetY, WIDTH, HEIGHT - sheetY, 24, 26, 32);
+      fillRect(frame, WIDTH, HEIGHT, 60, sheetY + 40, WIDTH - 120, 44, 210, 42, 42);
+      // Darkened top bar banner.
+      fillRect(frame, WIDTH, HEIGHT, 0, 0, WIDTH, 36, 18, 20, 26);
+    }
+
+    frames.push(frame);
+  }
+
+  const videoFile = 'stop-recording-end.mp4';
+  encodeFramesToVideo(frames, WIDTH, HEIGHT, FPS, path.join(outDir, videoFile), 'mp4');
+
+  // Ground truth matches the clean stitched image (with initial frame's bright red recording pill on top bar).
+  const firstTop = Buffer.from(topChromeBase);
+  fillRect(firstTop, WIDTH, topH, 16, 10, 32, 14, 245, 36, 36);
+  const truth = buildGroundTruthRgb(
+    page,
+    WIDTH,
+    topH,
+    bandH,
+    bottomH,
+    maxScrollY,
+    firstTop,
+    bottomChrome,
+    false,
+  );
+  const truthPngFile = 'stop-recording-end.truth.png';
+  fs.writeFileSync(path.join(outDir, truthPngFile), encodePngRgb(WIDTH, truth.totalH, truth.rgb));
+
+  return {
+    videoFile,
+    truthPngFile,
+    width: WIDTH,
+    height: HEIGHT,
+    fps: FPS,
+    frameCount: frames.length,
+    cropTop: topH,
+    cropBottom: HEIGHT - bottomH,
+    expectedStitchedWidth: WIDTH,
+    expectedStitchedHeight: truth.totalH,
+    expectedGapCount: 0,
+    expectErrorCode: null,
+    expectedAutoTrimEndMaxSec: Number((stopOverlayStartIdx / FPS).toFixed(3)),
+  };
+}
+
 export function generateFixtures(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const manifest = {};
@@ -511,6 +779,9 @@ export function generateFixtures(outDir) {
       expectErrorCode: sc.expectErrorCode,
     };
   }
+
+  manifest['static-photo-bg'] = generateStaticPhotoBgFixture(outDir);
+  manifest['stop-recording-end'] = generateStopRecordingEndFixture(outDir);
 
   fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
   return manifest;

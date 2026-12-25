@@ -4,14 +4,15 @@ A 100% local, zero-upload iOS Progressive Web App (PWA) that stitches scrolling 
 
 ## Architecture
 
-- **Main Thread (`web/src/ui/*`)**: Mobile-first Vanilla TypeScript UI with `<input type="file" accept="video/*">`, interactive pre/post-stitch crop & trim controls, `IntersectionObserver`-virtualized tiled preview (`<= 1024 px` device-pixel tiles), synchronous Web Share API Level 2 (`navigator.share({ files })`) with `<a download>` fallback, and a live Debug HUD.
+- **Main Thread (`web/src/ui/*`)**: Mobile-first Vanilla TypeScript UI with `<input type="file" accept="video/*">`, interactive pre/post-stitch crop & auto-trim controls (**Reset Auto** / **Reset Full Video**), user-selectable **Background** compositing toggle (`Crossfade`, `Mirror`, `Solid`) with static-background detection badge, `IntersectionObserver`-virtualized tiled preview (`<= 1024 px` device-pixel tiles), synchronous Web Share API Level 2 (`navigator.share({ files })`) with `<a download>` fallback, and a live Debug HUD v2.
 - **Dedicated Web Worker (`web/src/worker/*`)**: Serialized command queue coordinating:
-  - **Mediabunny (`BlobSource` + `VideoSampleSink`)**: Lazy `File.slice()` demuxing + WebCodecs `VideoDecoder`, closing every `VideoSample` deterministically in `finally`.
-  - **OPFS Job Manager (`opfs.ts`)**: Web-Lock-guarded job isolation (`scrollstitch-job-<id>`), multi-tab-safe startup orphan GC, exclusive `FileSystemSyncAccessHandle` ownership, and immutable generation-numbered outputs (`output-<gen>.{png,jpg}`) without `.move()`.
+  - **Mediabunny (`BlobSource` + `VideoSampleSink`)**: Lazy `File.slice()` demuxing + WebCodecs `VideoDecoder` with denser start/end 24-sample probing and per-stage sub-timing instrumentation (`decodeDrawMs`, `getImageDataMs`, `wasmMatchMs`, `opfsWriteMs`), closing every `VideoSample` deterministically in `finally`.
+  - **OPFS Job Manager (`opfs.ts`)**: Web-Lock-guarded job isolation (`scrollstitch-job-<id>`), multi-tab-safe startup orphan GC, exclusive `FileSystemSyncAccessHandle` ownership across `strips.rgb`, transient background-median files (`probe_bg.rgb`, `bg_median.rgb`, deleted in `finally` at the end of Stage 1), and immutable generation-numbered outputs (`output-<gen>.{png,jpg}`) without `.move()`.
 - **Rust/WASM Engine (`crates/stitch-core`, `crates/stitch-wasm`)**:
-  - Static & translucent frosted-bar chrome detector (`chrome.rs`)
-  - 1D coarse + 2D NCC fine scroll matcher with `wasm32` `simd128` kernel (`matcher.rs`)
-  - Stateful vertical stitcher with high-water-mark tracking, deep upward re-anchoring, gap flagging, and pre-append height/OPFS safety ceilings (`stitcher.rs`)
+  - Auto start/end scene-cut trimmer (leading Control Center & trailing dimmed "Stop Recording" sheets) plus 20th-percentile static-fraction & translucent frosted-bar chrome detector (`chrome.rs`)
+  - Temporal-median static-background model (`StaticBgLuma`) + streaming 64-row full-res RGB median builder & `Mirror`/`Solid` foreground-matte compositor (`background.rs`)
+  - Foreground-masked 1D coarse + 2D NCC fine scroll matcher with `wasm32` `simd128` kernel and `runner_up_confidence` (`matcher.rs`)
+  - Large-stride deferred-tail vertical stitcher with interior minimum-difference seam selection, wide static-bg crossfade, high-water-mark tracking, deep upward re-anchoring, gap flagging, and pre-append height/OPFS safety ceilings (`stitcher.rs`)
   - Exact rational streaming downscaler (`1.0×`, `0.75×`, `0.5×`, `0.25×`) and fail-closed chunked PNG / streaming JPEG encoders (`scaler.rs`, `encoder.rs`)
 - **Offline PWA & Security**: Strict production Content-Security-Policy (`'wasm-unsafe-eval'`, zero inline scripts/styles, zero external origins) and deterministic SHA-256 precaching Service Worker (`dist/sw.js`).
 
@@ -65,7 +66,7 @@ iOS Safari requires HTTPS (except `localhost`) for Service Workers, OPFS, and Ho
 ## Debug Mode & Diagnostics
 
 - Toggle **Debug** in the top-right header (persisted in `localStorage["scrollstitch.debug"]`), or override via URL query string (`?debug=1` / `?debug=0`; unrecognized values are ignored).
-- When enabled: displays auto-detected red dashed crop lines, green/amber stitch seam overlays on the tiled preview, per-frame $\Delta y$ / confidence SVG sparkline, stage timings, OPFS byte counts, WASM heap size, and a one-tap **Download Debug JSON** export (numeric telemetry only; original filename is omitted by default).
+- When enabled: displays auto-detected red dashed crop lines, green/amber stitch seam overlays (`dy`, confidence, and `seamJumpRatio` badges) on the tiled preview, a timeline-scaled RLE per-frame $\Delta y$ / confidence SVG sparkline, auto-trim window & reasons, chrome stop rows, static-background metrics & active compositing mode, Stage 1 sub-timings (`decodeDrawMs`, `getImageDataMs`, `wasmMatchMs`, `opfsWriteMs`), OPFS byte counts, WASM heap size, and a one-tap **Download Debug JSON** (`schemaVersion: 2`, numeric telemetry only; original filename omitted by default, zero raw pixels/luma).
 
 ## Manual iPhone Verification Checklist
 

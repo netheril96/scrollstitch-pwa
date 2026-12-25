@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { expect, test, webkit, type Page } from '@playwright/test';
 
 import type { DiagnosticBundle } from '../../web/src/protocol.ts';
-import { comparePngRgb, readJpegDims, readPngDims } from './png-compare.ts';
+import { comparePngRgb, decodePngRgb, readJpegDims, readPngDims } from './png-compare.ts';
 import {
   startStaticDistServer,
   type ExtraRouteResponse,
@@ -31,6 +31,8 @@ interface SynthFixtureMeta {
   readonly expectedStitchedHeight: number;
   readonly expectedGapCount: number;
   readonly expectErrorCode: string | null;
+  readonly expectedStaticBg?: boolean;
+  readonly expectedAutoTrimEndMaxSec?: number;
 }
 
 type SynthManifest = Record<string, SynthFixtureMeta>;
@@ -63,6 +65,46 @@ function assertAutoCropAccuracy(bundle: DiagnosticBundle, meta: SynthFixtureMeta
   expect(Math.abs(bundle.source.autoCropBottom - meta.cropBottom)).toBeLessThanOrEqual(
     MAX_AUTO_CROP_ERROR_PX,
   );
+}
+
+function assertValidV2Bundle(
+  bundle: DiagnosticBundle,
+  rawJson: string,
+  forbiddenFilename: string,
+): void {
+  expect(bundle.schemaVersion).toBe(2);
+  expect(rawJson).not.toContain(forbiddenFilename);
+  expect('filename' in bundle.source).toBe(false);
+  expect(rawJson).not.toContain('bgLuma');
+  expect(rawJson).not.toContain('inlierMask');
+  expect(rawJson).not.toContain('previewRgba');
+
+  expect(bundle.probe.pairs.length).toBeGreaterThan(0);
+  expect(Number.isFinite(bundle.probe.autoTrimStartSec)).toBe(true);
+  expect(Number.isFinite(bundle.probe.autoTrimEndSec)).toBe(true);
+  expect(bundle.probe.autoTrimEndSec).toBeGreaterThan(bundle.probe.autoTrimStartSec);
+
+  expect(typeof bundle.staticBackground.detected).toBe('boolean');
+  expect(Number.isFinite(bundle.staticBackground.coverageFraction)).toBe(true);
+  expect(Number.isFinite(bundle.staticBackground.bgSpatialStd)).toBe(true);
+  expect(Number.isFinite(bundle.staticBackground.foregroundFraction)).toBe(true);
+  expect(bundle.settings.backgroundMode).toBe(bundle.staticBackground.mode);
+
+  const bd = bundle.timingsMs.stitchBreakdown;
+  expect(Number.isFinite(bd.decodeDrawMs) && bd.decodeDrawMs >= 0).toBe(true);
+  expect(Number.isFinite(bd.getImageDataMs) && bd.getImageDataMs >= 0).toBe(true);
+  expect(Number.isFinite(bd.wasmMatchMs) && bd.wasmMatchMs >= 0).toBe(true);
+  expect(Number.isFinite(bd.opfsWriteMs) && bd.opfsWriteMs >= 0).toBe(true);
+
+  for (const seam of bundle.seams) {
+    expect(Number.isInteger(seam.seamSourceY)).toBe(true);
+    expect(Number.isInteger(seam.featherRows)).toBe(true);
+    expect(Number.isFinite(seam.seamJumpRatio)).toBe(true);
+    expect(Number.isFinite(seam.runnerUpConfidence)).toBe(true);
+  }
+
+  const rleFrameSum = bundle.trace.reduce((acc, sample) => acc + sample.repeatCount, 0);
+  expect(rleFrameSum).toBe(bundle.stats.framesProcessed);
 }
 
 async function readDownloadBytes(page: Page, triggerTestId: string): Promise<Uint8Array> {
@@ -161,11 +203,11 @@ test.describe('Chromium full WebCodecs + OPFS + WASM + UI pipeline', () => {
     // Download initial Debug JSON (PNG full).
     const debugBytes1 = await readDownloadBytes(page, 'debug-json-btn');
     const debugJson1Text = Buffer.from(debugBytes1).toString('utf8');
-    expect(debugJson1Text).not.toContain('normal-scroll.mp4');
     const bundle1 = JSON.parse(debugJson1Text) as DiagnosticBundle;
-    expect(bundle1.schemaVersion).toBe(1);
-    expect('filename' in bundle1.source).toBe(false);
+    assertValidV2Bundle(bundle1, debugJson1Text, 'normal-scroll.mp4');
     assertAutoCropAccuracy(bundle1, meta);
+    expect(bundle1.probe.chromeTopStopReason).not.toBeNull();
+    expect(bundle1.probe.chromeBottomStopReason).not.toBeNull();
     expect(bundle1.output.mimeType).toBe('image/png');
     expect(bundle1.stats.gapCount).toBe(0);
     expect(bundle1.storage.opfsStripBytes).toBeGreaterThan(0);
@@ -220,7 +262,9 @@ test.describe('Chromium full WebCodecs + OPFS + WASM + UI pipeline', () => {
       await assertMatchesGroundTruth(scenarioName, pngBytes, meta, 20);
 
       const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
-      const bundle = JSON.parse(Buffer.from(debugBytes).toString('utf8')) as DiagnosticBundle;
+      const debugText = Buffer.from(debugBytes).toString('utf8');
+      const bundle = JSON.parse(debugText) as DiagnosticBundle;
+      assertValidV2Bundle(bundle, debugText, meta.videoFile);
       assertAutoCropAccuracy(bundle, meta);
       expect(bundle.stats.gapCount).toBe(0);
       if (scenarioName === 'rubber-band-deep-up') {
@@ -246,8 +290,176 @@ test.describe('Chromium full WebCodecs + OPFS + WASM + UI pipeline', () => {
 
     await expect(page.getByTestId('gap-warning-banner')).toBeVisible();
     const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
-    const bundle = JSON.parse(Buffer.from(debugBytes).toString('utf8')) as DiagnosticBundle;
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
     expect(bundle.stats.gapCount).toBeGreaterThanOrEqual(1);
+    // Light<->dark content transition with intact static chrome must NOT be falsely auto-trimmed!
+    expect(bundle.probe.trimStartReason).toBe('none');
+    expect(bundle.probe.trimEndReason).toBe('none');
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('static-photo-bg: detects static wallpaper, avoids bottom-edge white striping, stitches Crossfade/Mirror/Solid, and preserves non-redecode JPEG switch', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['static-photo-bg']!;
+    const bottomChromeH = meta.height - meta.cropBottom;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('file-input').setInputFiles(path.join(synthDir, meta.videoFile));
+    await expect(page.getByTestId('stitch-btn')).toBeVisible();
+
+    // Static background badge must appear in Review view.
+    await expect(page.getByTestId('static-bg-badge')).toBeVisible();
+
+    // 1. Stitch in default Crossfade mode.
+    await page.getByTestId('stitch-btn').click();
+    await expect(page.getByTestId('tiled-preview')).toBeVisible();
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+    await expect(page.getByTestId('result-static-bg-badge')).toBeVisible();
+
+    const crossfadePng = await readDownloadBytes(page, 'download-btn');
+    const crossfadeDecoded = decodePngRgb(crossfadePng);
+    expect(crossfadeDecoded.width).toBe(meta.expectedStitchedWidth);
+    expect(Math.abs(crossfadeDecoded.height - meta.expectedStitchedHeight)).toBeLessThanOrEqual(
+      24,
+    );
+
+    // Inspect interior rows strictly between top & bottom chrome: ZERO bright-white divider stripes!
+    const interiorStartY = meta.cropTop + 20;
+    const interiorEndY = crossfadeDecoded.height - bottomChromeH - 20;
+    expect(interiorEndY).toBeGreaterThan(interiorStartY);
+    for (let y = interiorStartY; y < interiorEndY; y++) {
+      let brightWhitePixels = 0;
+      const rowOff = y * crossfadeDecoded.width * 3;
+      for (let x = 0; x < crossfadeDecoded.width; x++) {
+        const idx = rowOff + x * 3;
+        if (
+          crossfadeDecoded.rgb[idx]! > 240 &&
+          crossfadeDecoded.rgb[idx + 1]! > 240 &&
+          crossfadeDecoded.rgb[idx + 2]! > 240
+        ) {
+          brightWhitePixels += 1;
+        }
+      }
+      expect(
+        brightWhitePixels / crossfadeDecoded.width,
+        `Unexpected bright-white bottom-edge divider stripe stamped at interior row y=${y}`,
+      ).toBeLessThan(0.7);
+    }
+
+    const cfDebugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const cfDebugText = Buffer.from(cfDebugBytes).toString('utf8');
+    const cfBundle = JSON.parse(cfDebugText) as DiagnosticBundle;
+    assertValidV2Bundle(cfBundle, cfDebugText, meta.videoFile);
+    assertAutoCropAccuracy(cfBundle, meta);
+    expect(cfBundle.staticBackground.detected).toBe(true);
+    expect(cfBundle.staticBackground.mode).toBe('crossfade');
+    expect(cfBundle.stats.gapCount).toBe(0);
+    expect(cfBundle.seams.length).toBeGreaterThan(0);
+    expect(cfBundle.seams.length).toBeLessThanOrEqual(6);
+
+    // 2. Switch Result Background selector from Crossfade -> Mirror (triggers Stage 1 re-stitch).
+    await page.getByTestId('result-bg-mode').selectOption('mirror');
+    await expect(page.getByTestId('debug-panel')).toContainText('(mirror)');
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const mirrorPng = await readDownloadBytes(page, 'download-btn');
+    const mirrorDims = readPngDims(mirrorPng);
+    expect(mirrorDims.width).toBe(meta.expectedStitchedWidth);
+    expect(Math.abs(mirrorDims.height - meta.expectedStitchedHeight)).toBeLessThanOrEqual(24);
+
+    const mirrorDebugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const mirrorDebugText = Buffer.from(mirrorDebugBytes).toString('utf8');
+    const mirrorBundle = JSON.parse(mirrorDebugText) as DiagnosticBundle;
+    assertValidV2Bundle(mirrorBundle, mirrorDebugText, meta.videoFile);
+    expect(mirrorBundle.staticBackground.mode).toBe('mirror');
+    expect(mirrorBundle.stats.gapCount).toBe(0);
+    expect(mirrorBundle.seams.length).toBeLessThanOrEqual(6);
+
+    // 3. Switch Result Background selector from Mirror -> Solid (triggers Stage 1 re-stitch).
+    await page.getByTestId('result-bg-mode').selectOption('solid');
+    await expect(page.getByTestId('debug-panel')).toContainText('(solid)');
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const solidPng = await readDownloadBytes(page, 'download-btn');
+    const solidDims = readPngDims(solidPng);
+    expect(solidDims.width).toBe(meta.expectedStitchedWidth);
+    expect(Math.abs(solidDims.height - meta.expectedStitchedHeight)).toBeLessThanOrEqual(24);
+    expect(Buffer.compare(Buffer.from(solidPng), Buffer.from(crossfadePng))).not.toBe(0);
+
+    const solidDebugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const solidDebugText = Buffer.from(solidDebugBytes).toString('utf8');
+    const solidBundle = JSON.parse(solidDebugText) as DiagnosticBundle;
+    assertValidV2Bundle(solidBundle, solidDebugText, meta.videoFile);
+    expect(solidBundle.staticBackground.mode).toBe('solid');
+    expect(solidBundle.stats.gapCount).toBe(0);
+    expect(solidBundle.seams.length).toBeLessThanOrEqual(6);
+
+    // 4. Switch PNG -> JPEG after Solid: MUST re-encode from OPFS strips.rgb with zero video re-decode!
+    await page.getByTestId('format-jpeg').click();
+    await expect(page.getByTestId('output-meta')).toContainText('JPEG');
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const solidJpg = await readDownloadBytes(page, 'download-btn');
+    const solidJpgDims = readJpegDims(solidJpg);
+    expect(solidJpgDims).toEqual(solidDims);
+
+    const solidJpgDebugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const solidJpgDebugText = Buffer.from(solidJpgDebugBytes).toString('utf8');
+    const solidJpgBundle = JSON.parse(solidJpgDebugText) as DiagnosticBundle;
+    assertValidV2Bundle(solidJpgBundle, solidJpgDebugText, meta.videoFile);
+    expect(solidJpgBundle.output.mimeType).toBe('image/jpeg');
+    expect(solidJpgBundle.timingsMs.stitchMs).toBe(solidBundle.timingsMs.stitchMs);
+    expect(solidJpgBundle.stats.framesProcessed).toBe(solidBundle.stats.framesProcessed);
+    expect(solidJpgBundle.seams).toEqual(solidBundle.seams);
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('stop-recording-end: auto-trims trailing dimmed Stop Recording sheet and detects top bar despite pulsing red dot', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['stop-recording-end']!;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('file-input').setInputFiles(path.join(synthDir, meta.videoFile));
+    await expect(page.getByTestId('stitch-btn')).toBeVisible();
+
+    // Auto-trim status note must be displayed in Review view.
+    await expect(page.getByTestId('auto-trim-note')).toBeVisible();
+
+    await page.getByTestId('stitch-btn').click();
+    await expect(page.getByTestId('tiled-preview')).toBeVisible();
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const pngBytes = await readDownloadBytes(page, 'download-btn');
+    await assertMatchesGroundTruth('stop-recording-end', pngBytes, meta, 20);
+
+    const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
+    assertAutoCropAccuracy(bundle, meta);
+    expect(bundle.probe.trimStartReason).toBe('none');
+    expect(bundle.probe.trimEndReason).toBe('globalDimming');
+    expect(bundle.probe.autoTrimEndSec).toBeLessThan(bundle.source.durationSec - 0.5);
+    if (meta.expectedAutoTrimEndMaxSec !== undefined) {
+      expect(bundle.probe.autoTrimEndSec).toBeLessThanOrEqual(meta.expectedAutoTrimEndMaxSec);
+    }
+    expect(bundle.stats.gapCount).toBe(0);
 
     expect(pageErrors).toEqual([]);
     expect(cspErrors).toEqual([]);
@@ -290,6 +502,7 @@ test.describe('WebKit persistent-context OPFS + WASM SIMD128 + PWA/SW/offline ve
     // Same-origin WebKit worker test script served strictly in-memory by the E2E server (never shipped in dist/).
     const webkitWorkerScript = `
 import initWasm, {
+  WasmChromeProbe,
   WasmStitchSession,
   WasmPngEncodeJob,
   debug_patch_stats_parity,
@@ -325,7 +538,7 @@ self.onmessage = async () => {
     for (let i = 0; i < a.length; i++) { a[i] = (i * 37) & 0xff; b[i] = (i * 53 + 17) & 0xff; }
     const parity = debug_patch_stats_parity(a, b);
 
-    // 2. Exercise real WebKit OPFS FileSystemSyncAccessHandle end-to-end.
+    // 2. Exercise WasmChromeProbe.detectV2 + exportStaticBgLuma + real WebKit OPFS FileSystemSyncAccessHandle.
     const root = await navigator.storage.getDirectory();
     const jobsDir = await root.getDirectoryHandle('jobs', { create: true });
     const jobId = 'webkit-e2e-check';
@@ -335,11 +548,38 @@ self.onmessage = async () => {
     const page = makePage(width, 400);
     const slice = (sy) => page.slice(sy * width * 4, (sy + height) * width * 4);
 
+    const probe = new WasmChromeProbe(width, height);
+    let probeV2;
+    let exportedBg;
+    try {
+      probe.pushFrameRgbaAt(slice(0), 0);
+      probe.pushFrameRgbaAt(slice(40), 500000);
+      probe.pushFrameRgbaAt(slice(80), 1000000);
+      probeV2 = probe.detectV2(0, 1500000);
+      exportedBg = probe.exportStaticBgLuma();
+    } finally {
+      probe.free();
+    }
+
     const stripFh = await jobDir.getFileHandle('strips.rgb', { create: true });
     const stripSync = await stripFh.createSyncAccessHandle();
     let stitchRes;
     try {
-      const session = new WasmStitchSession(stripSync, width, height, 0, height, 200000, 1024 * 1024 * 1024);
+      const session = WasmStitchSession.newWithBackground(
+        stripSync,
+        width,
+        height,
+        0,
+        height,
+        200000,
+        1024 * 1024 * 1024,
+        'crossfade',
+        exportedBg.bgLuma,
+        exportedBg.inlierMask,
+        exportedBg.movingPairs,
+        null,
+        null,
+      );
       try {
         session.pushInitialFrameRgba(slice(0), 0);
         session.pushActiveBandRgba(slice(40), 33333);
@@ -395,6 +635,7 @@ self.onmessage = async () => {
       jobId,
       simd128Enabled: parity.simd128Enabled,
       exactMatch: parity.exactMatch,
+      probeTrimEndReason: probeV2.trimEndReason,
       stitchedWidth: stitchRes.stitchedWidth,
       stitchedHeight: stitchRes.stitchedHeight,
       pngSummary,
@@ -526,12 +767,16 @@ self.onmessage = async () => {
         };
 
         const w = new g.Worker('/__e2e/webkit-worker.js', { type: 'module' });
-        const workerRes = await new Promise<Record<string, unknown>>((resolve, reject) => {
-          w.onmessage = (ev) => resolve(ev.data);
-          w.onerror = (ev) => reject(new Error(ev.message ?? 'WebKit worker error'));
-          w.postMessage('run');
-        });
-        w.terminate();
+        let workerRes: Record<string, unknown>;
+        try {
+          workerRes = await new Promise<Record<string, unknown>>((resolve, reject) => {
+            w.onmessage = (ev) => resolve(ev.data);
+            w.onerror = (ev) => reject(new Error(ev.message ?? 'WebKit worker error'));
+            w.postMessage('run');
+          });
+        } finally {
+          w.terminate();
+        }
 
         if (!workerRes.ok) {
           return { workerRes, pngBytes: [], jpgBytes: [] };
@@ -553,6 +798,7 @@ self.onmessage = async () => {
       expect(workerCheck.workerRes.ok, String(workerCheck.workerRes.error ?? '')).toBe(true);
       expect(workerCheck.workerRes.simd128Enabled).toBe(true);
       expect(workerCheck.workerRes.exactMatch).toBe(true);
+      expect(workerCheck.workerRes.probeTrimEndReason).toBe('none');
       expect(workerCheck.workerRes.stitchedWidth).toBe(96);
       expect(workerCheck.workerRes.stitchedHeight).toBe(240);
       expect(workerCheck.workerRes.tileWidth).toBe(48);
