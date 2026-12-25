@@ -5,6 +5,7 @@
     "types": ["node"]
   },
   "include": [
+    "playwright.config.ts",
     "web/vite.config.ts",
     "web/vitest.config.ts",
     "web/vite-sw-plugin.ts",

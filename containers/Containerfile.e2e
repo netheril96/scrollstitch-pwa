@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1.7
+
+ARG PLAYWRIGHT_VERSION=1.66.1
+ARG PNPM_VERSION=12.30.1
+
+FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble
+
+ARG PLAYWRIGHT_VERSION
+ARG PNPM_VERSION
+LABEL org.scrollstitch.playwright-version="${PLAYWRIGHT_VERSION}"
+LABEL org.scrollstitch.pnpm-version="${PNPM_VERSION}"
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && ffmpeg -version | head -n 1
+
+RUN npm install -g "pnpm@${PNPM_VERSION}" \
+    && chmod -R a+rX "$(npm root -g)/pnpm" \
+    && chmod a+rx "$(command -v pnpm)" \
+    && chmod -R a+rX /ms-playwright \
+    && pnpm --version
