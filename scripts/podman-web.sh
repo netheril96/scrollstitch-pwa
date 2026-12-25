@@ -52,6 +52,7 @@ PODMAN_ARGS=(
   -e XDG_CACHE_HOME=/work/home/.cache
   -e PNPM_STORE_DIR=/work/pnpm-store
   -e VITE_CACHE_DIR=/work/.vite-cache
+  -e VITEST_CACHE_DIR=/work/.vitest-cache
   -e "PATH=/work/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   -w /work/repo
 )
@@ -76,7 +77,7 @@ set -euo pipefail
 subcmd="$1"
 shift
 
-mkdir -p /work/home/.cache /work/pnpm-store /work/.vite-cache
+mkdir -p /work/home/.cache /work/pnpm-store /work/.vite-cache /work/.vitest-cache
 
 compute_hash() {
   sha256sum /work/repo/package.json /work/repo/pnpm-lock.yaml | awk "{print \$1}" | sha256sum | awk "{print \$1}"
