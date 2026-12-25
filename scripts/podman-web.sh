@@ -135,7 +135,13 @@ exec 9>&-
 cd /work/repo
 case "$subcmd" in
   tsc)
-    exec tsc --noEmit "$@"
+    if [[ $# -gt 0 ]]; then
+      exec tsc --noEmit "$@"
+    else
+      tsc -p web/tsconfig.app.json --noEmit
+      tsc -p web/tsconfig.worker.json --noEmit
+      exec tsc -p tsconfig.node.json --noEmit
+    fi
     ;;
   build)
     exec vite build --config web/vite.config.ts "$@"

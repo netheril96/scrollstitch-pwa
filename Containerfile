@@ -45,10 +45,10 @@ WORKDIR /src
 COPY package.json pnpm-lock.yaml ./
 RUN --mount=type=cache,target=/pnpm-store,sharing=locked \
     pnpm install --frozen-lockfile --store-dir /pnpm-store
-COPY tsconfig.json ./
+COPY tsconfig.base.json tsconfig.json ./
 COPY web ./web
 COPY --from=wasm-builder /out/wasm-pkg ./web/src/wasm-pkg
-RUN pnpm exec tsc --noEmit && VITE_OUT_DIR=/out/dist pnpm run build
+RUN pnpm run tsc:app && pnpm run tsc:worker && VITE_OUT_DIR=/out/dist pnpm run build
 
 FROM scratch AS dist-export
 COPY --from=web-builder /out/dist /

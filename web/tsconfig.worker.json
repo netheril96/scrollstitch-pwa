@@ -1,0 +1,8 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "WebWorker", "WebWorker.Iterable"],
+    "types": ["vite/client"]
+  },
+  "include": ["src/protocol.ts", "src/worker/**/*.ts", "src/wasm-pkg/**/*.d.ts"]
+}
