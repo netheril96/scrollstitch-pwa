@@ -140,6 +140,7 @@ case "$subcmd" in
     else
       tsc -p web/tsconfig.app.json --noEmit
       tsc -p web/tsconfig.worker.json --noEmit
+      tsc -p web/tsconfig.sw.json --noEmit
       exec tsc -p tsconfig.node.json --noEmit
     fi
     ;;
