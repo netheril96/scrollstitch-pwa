@@ -4,9 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  WasmBgMedianBuilder,
   WasmChromeProbe,
   WasmPngEncodeJob,
   WasmStitchSession,
+  analyzeStaticBgCrop,
   core_version,
   debug_patch_stats_parity,
   encode_jpeg_sync,
@@ -344,7 +346,7 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
           composeFullFrameRgba(topChrome, sliceBandRgba(page, width, 0, bandH), bottomChrome),
           0,
         );
-        const offsets = [40, 80, 120, 160];
+        const offsets = [90, 180, 270, 360];
         offsets.forEach((sy, idx) => {
           const action = session.pushActiveBandRgba(
             sliceBandRgba(page, width, sy, bandH),
@@ -361,7 +363,7 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
       assertNoBigInt(stitchRes);
       expect(() => JSON.stringify(stitchRes)).not.toThrow();
       expect(stitchRes.stitchedWidth).toBe(width);
-      expect(stitchRes.stitchedHeight).toBe(frameH + 160);
+      expect(stitchRes.stitchedHeight).toBe(frameH + 360);
       expect(stitchRes.stats.confidentMatches).toBe(4);
       expect(stitchRes.stats.gapCount).toBe(0);
 
@@ -383,7 +385,7 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
           stepCount += 1;
           assertNoBigInt(prog);
           if (prog.done) {
-            expect(prog.rowsWritten).toBe(frameH + 160);
+            expect(prog.rowsWritten).toBe(frameH + 360);
             break;
           }
         }
@@ -396,14 +398,14 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
       const pngBytes = pngOut.snapshot();
       expect(pngSummary).toEqual({
         width,
-        height: frameH + 160,
+        height: frameH + 360,
         bytesWritten: pngBytes.length,
       });
       // PNG signature + IHDR dimensions check.
       expect(Array.from(pngBytes.subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
       const ihdrView = new DataView(pngBytes.buffer, pngBytes.byteOffset + 16, 8);
       expect(ihdrView.getUint32(0, false)).toBe(width);
-      expect(ihdrView.getUint32(4, false)).toBe(frameH + 160);
+      expect(ihdrView.getUint32(4, false)).toBe(frameH + 360);
 
       // Streaming JPEG encode with progress callback.
       const jpgOut = new FakeSyncAccessHandle(
@@ -426,11 +428,11 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
       const jpgBytes = jpgOut.snapshot();
       expect(jpgSummary).toEqual({
         width,
-        height: frameH + 160,
+        height: frameH + 360,
         bytesWritten: jpgBytes.length,
       });
       expect(progressEvents.length).toBeGreaterThanOrEqual(2);
-      expect(progressEvents[progressEvents.length - 1]).toEqual([frameH + 160, frameH + 160]);
+      expect(progressEvents[progressEvents.length - 1]).toEqual([frameH + 360, frameH + 360]);
       expect(jpgBytes[0]).toBe(0xff);
       expect(jpgBytes[1]).toBe(0xd8);
       expect(jpgBytes[jpgBytes.length - 2]).toBe(0xff);
@@ -576,6 +578,467 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
       }
     } finally {
       tsSession.free();
+    }
+  });
+
+  it('runs v2 WasmChromeProbe auto-trim, pulsing-dot chrome detection, static-bg export, and crop analysis', () => {
+    const width = 200;
+    const topH = 32;
+    const bandH = 220;
+    const bottomH = 28;
+    const frameH = topH + bandH + bottomH; // 280
+
+    // Textured scenic wallpaper behind scrolling foreground cards.
+    const wallpaper = new Uint8Array(width * bandH * 4);
+    for (let y = 0; y < bandH; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        const grad = Math.floor((y * 130) / bandH);
+        const wave = ((x * 11 + y * 5) % 52) - 26;
+        wallpaper[idx] = Math.max(15, Math.min(215, 55 + grad + wave));
+        wallpaper[idx + 1] = Math.max(15, Math.min(215, 70 + grad - Math.floor(wave / 2)));
+        wallpaper[idx + 2] = Math.max(15, Math.min(215, 95 + grad + Math.floor(wave / 3)));
+        wallpaper[idx + 3] = 255;
+      }
+    }
+
+    const renderStaticPhotoBand = (scrollY: number): Uint8Array => {
+      const band = new Uint8Array(wallpaper);
+      const cardPitch = 110;
+      const cardH = 38;
+      for (let y = 0; y < bandH; y++) {
+        const docY = scrollY + y;
+        const cardId = Math.floor(docY / cardPitch);
+        const localY = docY % cardPitch;
+        if (localY >= cardH) continue;
+        const cardW = Math.floor((width * (42 + ((cardId * 37) % 20))) / 100);
+        const x0 = Math.floor(width * 0.12) + ((cardId * 29) % Math.max(1, width - cardW - Math.floor(width * 0.24)));
+        const x1 = Math.min(width - 12, x0 + cardW);
+        for (let x = x0; x < x1; x++) {
+          const idx = (y * width + x) * 4;
+          const isText =
+            localY >= 10 && localY <= 28 && (((Math.floor(x / 4) * 17) ^ (cardId * 53)) & 3) < 2;
+          if (isText) {
+            band[idx] = 16;
+            band[idx + 1] = 20;
+            band[idx + 2] = 28;
+          } else {
+            band[idx] = 248;
+            band[idx + 1] = 248;
+            band[idx + 2] = 252;
+          }
+          band[idx + 3] = 255;
+        }
+      }
+      return band;
+    };
+
+    const topBase = makeSolidChromeRgba(width, topH, 238, 238, 240);
+    const botBase = makeSolidChromeRgba(width, bottomH, 232, 232, 236);
+    const timestampsUs = [
+      0, 800_000, 1_600_000, 2_500_000, 3_500_000, 4_500_000, 5_500_000, 6_500_000, 7_500_000,
+      8_200_000, 9_000_000, 9_800_000,
+    ];
+
+    const probe = new WasmChromeProbe(width, frameH);
+    try {
+      // Calling exportStaticBgLuma before detectV2 fails fast with INVALID_CONFIG.
+      expect(captureError(() => probe.exportStaticBgLuma()).code).toBe('INVALID_CONFIG');
+
+      timestampsUs.forEach((ts, i) => {
+        const top = new Uint8Array(topBase);
+        // Pulsing red recording pill covering 8% of top status bar width (oscillating every frame).
+        const dotR = i % 2 === 0 ? 220 : 20;
+        for (let y = 6; y < 18; y++) {
+          for (let x = 20; x < 36; x++) {
+            const idx = (y * width + x) * 4;
+            top[idx] = dotR;
+            top[idx + 1] = 20;
+            top[idx + 2] = 20;
+          }
+        }
+        const frame = composeFullFrameRgba(top, renderStaticPhotoBand(i * 45), botBase);
+
+        // Trailing frames 10..11: dimmed "Stop Recording" overlay sheet.
+        if (i >= 10) {
+          for (let p = 0; p < frame.length; p += 4) {
+            frame[p] = Math.floor(frame[p]! * 0.4);
+            frame[p + 1] = Math.floor(frame[p + 1]! * 0.4);
+            frame[p + 2] = Math.floor(frame[p + 2]! * 0.4);
+          }
+          const sheetStart = Math.floor(frameH * 0.72) * width * 4;
+          for (let p = sheetStart; p < frame.length; p += 4) {
+            frame[p] = 24;
+            frame[p + 1] = 24;
+            frame[p + 2] = 28;
+          }
+        }
+
+        probe.pushFrameRgbaAt(frame, ts);
+      });
+
+      const v2 = probe.detectV2(0, 10_000_000) as {
+        cropTop: number;
+        cropBottom: number;
+        frameHeight: number;
+        movingPairs: number;
+        totalPairs: number;
+        autoTrimStartUs: number;
+        autoTrimEndUs: number;
+        trimStartReason: string;
+        trimEndReason: string;
+        chromeTopStopReason: { y: number; pixelMad: number; staticPixelFraction: number } | null;
+        chromeBottomStopReason: { y: number; pixelMad: number; staticPixelFraction: number } | null;
+        probePairs: Array<{ isSceneCut: boolean }>;
+        staticBg: {
+          detected: boolean;
+          coverageFraction: number;
+          bgSpatialStd: number;
+          foregroundFraction: number;
+        };
+      };
+
+      assertNoBigInt(v2);
+      expect(() => JSON.stringify(v2)).not.toThrow();
+      expect(v2.autoTrimStartUs).toBe(0);
+      expect(v2.trimStartReason).toBe('none');
+      expect(v2.trimEndReason).toBe('globalDimming');
+      expect(v2.autoTrimEndUs).toBeLessThan(timestampsUs[10]!);
+      expect(v2.cropTop).toBe(topH);
+      expect(v2.cropBottom).toBe(topH + bandH);
+      expect(v2.chromeTopStopReason?.y).toBe(topH);
+      expect(v2.chromeBottomStopReason?.y).toBe(topH + bandH - 1);
+      expect(v2.probePairs.length).toBe(timestampsUs.length - 1);
+      expect(v2.probePairs[9]?.isSceneCut).toBe(true);
+      expect(v2.staticBg.detected).toBe(true);
+      expect(v2.staticBg.bgSpatialStd).toBeGreaterThanOrEqual(6.0);
+
+      const exported = probe.exportStaticBgLuma() as {
+        sourceWidth: number;
+        dsWidth: number;
+        height: number;
+        movingPairs: number;
+        bgLuma: Uint8Array;
+        inlierMask: Uint8Array;
+      };
+      expect(exported.sourceWidth).toBe(width);
+      expect(exported.height).toBe(frameH);
+      expect(exported.bgLuma).toBeInstanceOf(Uint8Array);
+      expect(exported.inlierMask).toBeInstanceOf(Uint8Array);
+      expect(exported.bgLuma.length).toBe(exported.dsWidth * frameH);
+
+      // Re-analyzing a manually adjusted crop band returns JSON-safe StaticBgSummary.
+      const manualSummary = analyzeStaticBgCrop(
+        exported.bgLuma,
+        exported.inlierMask,
+        exported.sourceWidth,
+        exported.height,
+        exported.movingPairs,
+        topH + 8,
+        topH + bandH - 8,
+      ) as { detected: boolean; bgSpatialStd: number };
+      assertNoBigInt(manualSummary);
+      expect(manualSummary.detected).toBe(true);
+    } finally {
+      probe.free();
+    }
+  });
+
+  it('builds full-res bg median via WasmBgMedianBuilder (pause filtering, <3 fail-fast, 17-byte I/O) and stitches Crossfade/Mirror/Solid', () => {
+    const width = 160;
+    const topH = 24;
+    const bandH = 220;
+    const bottomH = 20;
+    const frameH = topH + bandH + bottomH;
+
+    const topChrome = makeSolidChromeRgba(width, topH, 20, 28, 36);
+    const bottomChrome = makeSolidChromeRgba(width, bottomH, 40, 48, 56);
+
+    const wallpaper = new Uint8Array(width * bandH * 4);
+    for (let y = 0; y < bandH; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        const grad = Math.floor((y * 130) / bandH);
+        const wave = ((x * 11 + y * 5) % 48) - 24;
+        wallpaper[idx] = Math.max(15, Math.min(215, 50 + grad + wave));
+        wallpaper[idx + 1] = Math.max(15, Math.min(215, 65 + grad - Math.floor(wave / 2)));
+        wallpaper[idx + 2] = Math.max(15, Math.min(215, 90 + grad + Math.floor(wave / 3)));
+        wallpaper[idx + 3] = 255;
+      }
+    }
+
+    const renderBand = (scrollY: number): Uint8Array => {
+      const band = new Uint8Array(wallpaper);
+      const cardPitch = 110;
+      const cardH = 38;
+      for (let y = 0; y < bandH; y++) {
+        const docY = scrollY + y;
+        const cardId = Math.floor(docY / cardPitch);
+        const localY = docY % cardPitch;
+        if (localY >= cardH) continue;
+        const cardW = Math.floor((width * (40 + ((cardId * 31) % 22))) / 100);
+        const x0 = 20 + ((cardId * 23) % Math.max(1, width - cardW - 40));
+        for (let x = x0; x < Math.min(width - 10, x0 + cardW); x++) {
+          const idx = (y * width + x) * 4;
+          const isText =
+            localY >= 10 && localY <= 28 && (((Math.floor(x / 4) * 13) ^ (cardId * 41)) & 3) < 2;
+          if (isText) {
+            band[idx] = 14;
+            band[idx + 1] = 18;
+            band[idx + 2] = 24;
+          } else {
+            band[idx] = 248;
+            band[idx + 1] = 248;
+            band[idx + 2] = 252;
+          }
+          band[idx + 3] = 255;
+        }
+      }
+      return band;
+    };
+
+    // 1. WasmBgMedianBuilder: maxFrames < 3 fails fast with INVALID_CONFIG, and < 3 distinct
+    //    moving frames fails fast with INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND.
+    expect(
+      captureError(
+        () => new WasmBgMedianBuilder(new FakeSyncAccessHandle(), width, bandH, 2, 64 * 1024 * 1024),
+      ).code,
+    ).toBe('INVALID_CONFIG');
+
+    const failProbeHandle = new FakeSyncAccessHandle();
+    const failOutHandle = new FakeSyncAccessHandle();
+    const failBuilder = new WasmBgMedianBuilder(failProbeHandle, width, bandH, 9, 64 * 1024 * 1024);
+    try {
+      const f0 = renderBand(0);
+      expect(failBuilder.pushCandidateFrameRgba(f0)).toBe(true);
+      // Duplicate stationary pause frames are skipped (return false)!
+      expect(failBuilder.pushCandidateFrameRgba(f0)).toBe(false);
+      expect(failBuilder.pushCandidateFrameRgba(f0)).toBe(false);
+      expect(failBuilder.pushCandidateFrameRgba(renderBand(50))).toBe(true);
+      expect(failBuilder.acceptedFrames()).toBe(2);
+      expect(captureError(() => failBuilder.buildMedian(failOutHandle)).code).toBe(
+        'INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND',
+      );
+    } finally {
+      failBuilder.free();
+    }
+
+    // 2. WasmBgMedianBuilder with 17-byte partial-I/O throttling builds exact bg_median and solidColorRgb.
+    const probeBgHandle = new FakeSyncAccessHandle(undefined, { maxTransferBytes: 17 });
+    const bgMedianHandle = new FakeSyncAccessHandle(undefined, { maxTransferBytes: 17 });
+    const builder = new WasmBgMedianBuilder(probeBgHandle, width, bandH, 5, 64 * 1024 * 1024);
+    let bgMedRes: { width: number; height: number; frameCount: number; solidColorRgb: number[] };
+    try {
+      const candidates = [0, 0, 45, 45, 90, 135, 180, 225];
+      for (const sy of candidates) {
+        builder.pushCandidateFrameRgba(renderBand(sy));
+      }
+      expect(builder.acceptedFrames()).toBe(5); // 2 pauses skipped + capped at max_frames=5
+      bgMedRes = builder.buildMedian(bgMedianHandle);
+      assertNoBigInt(bgMedRes);
+      expect(bgMedRes.width).toBe(width);
+      expect(bgMedRes.height).toBe(bandH);
+      expect(bgMedRes.frameCount).toBe(5);
+      expect(bgMedRes.solidColorRgb).toHaveLength(3);
+      // Post-buildMedian reuse fails closed with STORE_ALREADY_FINALIZED.
+      expect(captureError(() => builder.pushCandidateFrameRgba(renderBand(0))).code).toBe(
+        'STORE_ALREADY_FINALIZED',
+      );
+      expect(captureError(() => builder.buildMedian(new FakeSyncAccessHandle())).code).toBe(
+        'STORE_ALREADY_FINALIZED',
+      );
+    } finally {
+      builder.free();
+    }
+    const bgMedianBytes = bgMedianHandle.snapshot();
+
+    // 3. Probe StaticBgLuma for foreground-masked matching.
+    const probe = new WasmChromeProbe(width, frameH);
+    let exportedBg: {
+      bgLuma: Uint8Array;
+      inlierMask: Uint8Array;
+      movingPairs: number;
+    };
+    try {
+      for (let i = 0; i < 10; i++) {
+        probe.pushFrameRgbaAt(
+          composeFullFrameRgba(topChrome, renderBand(i * 45), bottomChrome),
+          i * 500_000,
+        );
+      }
+      const det = probe.detectV2(0, 5_000_000) as { staticBg: { detected: boolean } };
+      expect(det.staticBg.detected).toBe(true);
+      exportedBg = probe.exportStaticBgLuma();
+    } finally {
+      probe.free();
+    }
+
+    // 4. Fail-fast INVALID_CONFIG checks on WasmStitchSession.newWithBackground.
+    expect(
+      captureError(() =>
+        WasmStitchSession.newWithBackground(
+          new FakeSyncAccessHandle(),
+          width,
+          frameH,
+          topH,
+          topH + bandH,
+          200_000,
+          100_000_000,
+          'invalidMode',
+          undefined,
+          undefined,
+          0,
+          undefined,
+          undefined,
+        ),
+      ).code,
+    ).toBe('INVALID_CONFIG');
+
+    expect(
+      captureError(() =>
+        WasmStitchSession.newWithBackground(
+          new FakeSyncAccessHandle(),
+          width,
+          frameH,
+          topH,
+          topH + bandH,
+          200_000,
+          100_000_000,
+          'mirror',
+          exportedBg.bgLuma,
+          exportedBg.inlierMask,
+          exportedBg.movingPairs,
+          undefined,
+          undefined,
+        ),
+      ).code,
+    ).toBe('INVALID_CONFIG');
+
+    expect(
+      captureError(() =>
+        WasmStitchSession.newWithBackground(
+          new FakeSyncAccessHandle(),
+          width,
+          frameH,
+          topH,
+          topH + bandH,
+          200_000,
+          100_000_000,
+          'solid',
+          exportedBg.bgLuma,
+          exportedBg.inlierMask,
+          exportedBg.movingPairs,
+          new FakeSyncAccessHandle(bgMedianBytes),
+          new Uint8Array([1, 2]), // invalid length != 3
+        ),
+      ).code,
+    ).toBe('INVALID_CONFIG');
+
+    // Partial staticBg (bgLuma without inlierMask) fails fast with INVALID_CONFIG.
+    expect(
+      captureError(() =>
+        WasmStitchSession.newWithBackground(
+          new FakeSyncAccessHandle(),
+          width,
+          frameH,
+          topH,
+          topH + bandH,
+          200_000,
+          100_000_000,
+          'crossfade',
+          exportedBg.bgLuma,
+          undefined,
+          exportedBg.movingPairs,
+          undefined,
+          undefined,
+        ),
+      ).code,
+    ).toBe('INVALID_CONFIG');
+
+    // Unfinalized / corrupt bgMedianHandle fails closed with CORRUPT_STRIP_STORE.
+    expect(
+      captureError(() =>
+        WasmStitchSession.newWithBackground(
+          new FakeSyncAccessHandle(),
+          width,
+          frameH,
+          topH,
+          topH + bandH,
+          200_000,
+          100_000_000,
+          'mirror',
+          exportedBg.bgLuma,
+          exportedBg.inlierMask,
+          exportedBg.movingPairs,
+          new FakeSyncAccessHandle(new Uint8Array(64)),
+          undefined,
+        ),
+      ).code,
+    ).toBe('CORRUPT_STRIP_STORE');
+
+    // 5. Run Crossfade, Mirror, and Solid end-to-end in compiled wasm32 +simd128.
+    const scrollSeq = [0, 0, 0, 110, 110, 220, 330]; // includes stationary pauses to verify RLE repeatCount!
+    for (const mode of ['crossfade', 'mirror', 'solid'] as const) {
+      const stripHandle = new FakeSyncAccessHandle();
+      const session = WasmStitchSession.newWithBackground(
+        stripHandle,
+        width,
+        frameH,
+        topH,
+        topH + bandH,
+        200_000,
+        100_000_000,
+        mode,
+        exportedBg.bgLuma,
+        exportedBg.inlierMask,
+        exportedBg.movingPairs,
+        mode === 'crossfade' ? undefined : new FakeSyncAccessHandle(bgMedianBytes),
+        mode === 'solid' ? new Uint8Array(bgMedRes.solidColorRgb) : undefined,
+      );
+      try {
+        session.pushInitialFrameRgba(
+          composeFullFrameRgba(topChrome, renderBand(scrollSeq[0]!), bottomChrome),
+          0,
+        );
+        for (let i = 1; i < scrollSeq.length; i++) {
+          session.pushActiveBandRgba(renderBand(scrollSeq[i]!), i * 33_333);
+        }
+        const res = session.finalizeRgba(bottomChrome) as {
+          stitchedWidth: number;
+          stitchedHeight: number;
+          seams: Array<{
+            seamSourceY: number;
+            featherRows: number;
+            seamJumpRatio: number;
+            runnerUpConfidence: number;
+          }>;
+          trace: Array<{ repeatCount: number }>;
+          stats: { framesProcessed: number; gapCount: number };
+        };
+
+        assertNoBigInt(res);
+        expect(() => JSON.stringify(res)).not.toThrow();
+        expect(res.stitchedWidth).toBe(width);
+        expect(res.stitchedHeight).toBe(frameH + 330);
+        expect(res.stats.gapCount).toBe(0);
+        expect(res.seams.length).toBe(3);
+
+        for (const seam of res.seams) {
+          expect(typeof seam.seamSourceY).toBe('number');
+          expect(typeof seam.featherRows).toBe('number');
+          expect(Number.isFinite(seam.seamJumpRatio)).toBe(true);
+          expect(Number.isFinite(seam.runnerUpConfidence)).toBe(true);
+        }
+        if (mode === 'crossfade') {
+          expect(res.seams[0]!.featherRows).toBeGreaterThan(16);
+        }
+
+        const rleSum = res.trace.reduce((acc, t) => acc + t.repeatCount, 0);
+        expect(rleSum).toBe(res.stats.framesProcessed);
+        expect(res.trace.length).toBeLessThan(res.stats.framesProcessed);
+      } finally {
+        session.free();
+      }
     }
   });
 });

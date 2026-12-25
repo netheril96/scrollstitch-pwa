@@ -6,7 +6,7 @@ use crate::types::{
 /// Minimum central-band MAD between consecutive probe frames required to classify
 /// a pair as a moving pair (filters out stationary pauses while remaining sensitive
 /// to slow scrolling over static photo backgrounds).
-const PAIR_MOTION_THRESHOLD: f32 = 1.5;
+pub const PAIR_MOTION_THRESHOLD: f32 = 1.5;
 
 /// Maximum median per-row pixel MAD for opaque static chrome (status bar, solid nav/tab bars).
 const OPAQUE_ROW_MAD_THRESHOLD: f32 = 2.5;
@@ -253,6 +253,37 @@ impl RowMetrics {
             edge_energy: self.edge_energy,
         }
     }
+}
+
+/// Computes the central-band (`[height/4 .. 3*height/4)`) MAD between two
+/// `4×`-horizontally-downscaled ROI grayscale luma frames of layout `layout × height`.
+pub fn roi_central_band_mad(
+    a: &[u8],
+    b: &[u8],
+    layout: RoiHorizontalLayout,
+    height: u32,
+) -> Result<f32, StitchError> {
+    if height == 0 {
+        return Err(StitchError::InvalidDimension {
+            width: layout.ds_width(),
+            height: 0,
+        });
+    }
+    let expected = layout.luma_len(height)?;
+    if a.len() != expected {
+        return Err(StitchError::InvalidBufferLength {
+            expected: expected as u64,
+            actual: a.len() as u64,
+        });
+    }
+    if b.len() != expected {
+        return Err(StitchError::InvalidBufferLength {
+            expected: expected as u64,
+            actual: b.len() as u64,
+        });
+    }
+    let ds_w = layout.ds_width() as usize;
+    Ok(central_band_mad_roi(a, b, ds_w, 0, ds_w, height as usize))
 }
 
 fn central_band_mad_roi(

@@ -3,17 +3,25 @@
 use std::num::NonZeroU32;
 
 use serde::Serialize;
-use stitch_core::chrome::{detect_chrome, rgba_to_luma};
+use stitch_core::background::{
+    BackgroundCompositor, BgMedianResult, MIN_MOVING_FRAMES_FOR_BG_MEDIAN, StaticBgLuma,
+    build_rgb_median_background,
+};
+use stitch_core::chrome::{
+    PAIR_MOTION_THRESHOLD, ProbeLumaFrame, detect_auto_trim, detect_chrome_roi,
+    rgba_to_roi_downscaled_luma, roi_central_band_mad,
+};
 use stitch_core::encoder::{EncodeProgress, EncodeSummary, PngStreamEncoder, encode_jpeg};
 use stitch_core::matcher::{PatchStats, patch_stats, patch_stats_scalar};
 use stitch_core::scaler::render_preview_tile_rgba;
 use stitch_core::stitcher::{
-    FrameAction, FrameTraceSample, ScrollStitcher, StitchResult, StitcherConfig,
+    FrameAction, FrameTraceSample, ScrollStitcher, StitchBackground, StitchResult, StitcherConfig,
 };
 use stitch_core::store::{ByteStore, RgbStripStore};
 use stitch_core::types::{
-    CropBand, FrameDims, JpegQuality, ScalePreset, SeamKind, SeamRecord, StitchError, StitchStats,
-    StoreError, StripLimits,
+    BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, BackgroundMode, ChromeStopReason, CropBand,
+    FrameDims, JpegQuality, ProbePairMetrics, RoiHorizontalLayout, ScalePreset, SeamKind,
+    SeamRecord, StaticBgSummary, StitchError, StitchStats, StoreError, StripLimits,
 };
 use wasm_bindgen::prelude::*;
 
@@ -291,6 +299,64 @@ struct ChromeDetectionDto {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ChromeStopReasonDto {
+    y: u32,
+    pixel_mad: f32,
+    static_pixel_fraction: f32,
+    edge_mad: f32,
+    edge_energy: f32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbePairMetricsDto {
+    t0_us: f64,
+    t1_us: f64,
+    central_mad: f32,
+    top_mad: f32,
+    bottom_mad: f32,
+    luma_shift: f32,
+    is_scene_cut: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StaticBgSummaryDto {
+    detected: bool,
+    coverage_fraction: f32,
+    bg_spatial_std: f32,
+    foreground_fraction: f32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeV2ResultDto {
+    crop_top: u32,
+    crop_bottom: u32,
+    frame_height: u32,
+    moving_pairs: u32,
+    total_pairs: u32,
+    auto_trim_start_us: f64,
+    auto_trim_end_us: f64,
+    trim_start_reason: &'static str,
+    trim_end_reason: &'static str,
+    chrome_top_stop_reason: Option<ChromeStopReasonDto>,
+    chrome_bottom_stop_reason: Option<ChromeStopReasonDto>,
+    probe_pairs: Vec<ProbePairMetricsDto>,
+    static_bg: StaticBgSummaryDto,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BgMedianResultDto {
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    solid_color_rgb: [u8; 3],
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SeamRecordDto {
     output_y: u32,
     frame_index: u32,
@@ -298,6 +364,10 @@ struct SeamRecordDto {
     dy: i32,
     confidence: f32,
     kind: &'static str,
+    seam_source_y: u32,
+    feather_rows: u32,
+    seam_jump_ratio: f32,
+    runner_up_confidence: f32,
 }
 
 #[derive(Debug, Serialize)]
@@ -310,6 +380,7 @@ struct FrameTraceSampleDto {
     committed_max_y: f64,
     confidence: f32,
     action: &'static str,
+    repeat_count: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -392,6 +463,37 @@ fn seam_kind_str(kind: SeamKind) -> &'static str {
     }
 }
 
+fn convert_stop_reason(reason: ChromeStopReason) -> ChromeStopReasonDto {
+    ChromeStopReasonDto {
+        y: reason.y,
+        pixel_mad: reason.pixel_mad,
+        static_pixel_fraction: reason.static_pixel_fraction,
+        edge_mad: reason.edge_mad,
+        edge_energy: reason.edge_energy,
+    }
+}
+
+fn convert_probe_pair(pair: &ProbePairMetrics) -> Result<ProbePairMetricsDto, StitchError> {
+    Ok(ProbePairMetricsDto {
+        t0_us: u64_to_safe_f64(pair.t0_us)?,
+        t1_us: u64_to_safe_f64(pair.t1_us)?,
+        central_mad: pair.central_mad,
+        top_mad: pair.top_mad,
+        bottom_mad: pair.bottom_mad,
+        luma_shift: pair.luma_shift,
+        is_scene_cut: pair.is_scene_cut,
+    })
+}
+
+fn convert_static_bg_summary(summary: StaticBgSummary) -> StaticBgSummaryDto {
+    StaticBgSummaryDto {
+        detected: summary.detected,
+        coverage_fraction: summary.coverage_fraction,
+        bg_spatial_std: summary.bg_spatial_std,
+        foreground_fraction: summary.foreground_fraction,
+    }
+}
+
 fn convert_seam(seam: &SeamRecord) -> Result<SeamRecordDto, StitchError> {
     Ok(SeamRecordDto {
         output_y: seam.output_y,
@@ -400,6 +502,10 @@ fn convert_seam(seam: &SeamRecord) -> Result<SeamRecordDto, StitchError> {
         dy: seam.dy,
         confidence: seam.confidence,
         kind: seam_kind_str(seam.kind),
+        seam_source_y: seam.seam_source_y,
+        feather_rows: seam.feather_rows,
+        seam_jump_ratio: seam.seam_jump_ratio,
+        runner_up_confidence: seam.runner_up_confidence,
     })
 }
 
@@ -412,6 +518,7 @@ fn convert_trace(sample: &FrameTraceSample) -> Result<FrameTraceSampleDto, Stitc
         committed_max_y: i64_to_safe_f64(sample.committed_max_y)?,
         confidence: sample.confidence,
         action: frame_action_str(sample.action),
+        repeat_count: sample.repeat_count,
     })
 }
 
@@ -506,14 +613,16 @@ pub fn debug_patch_stats_parity(a: &[u8], b: &[u8]) -> Result<JsValue, JsValue> 
     to_js_value(&dto)
 }
 
-/// Sparse-probe static top/bottom UI chrome detector.
+/// Sparse-probe auto-trim, static/frosted chrome, and static-background detector.
 ///
-/// Immediately converts each pushed RGBA32 frame into compact 1-byte-per-pixel grayscale luma
-/// so full RGBA frames are never retained in WASM memory.
+/// Immediately converts each pushed RGBA32 frame into compact `4×`-horizontally-downscaled
+/// ROI grayscale luma (`ds_width × height`) so full RGBA frames are never retained in WASM memory.
 #[wasm_bindgen]
 pub struct WasmChromeProbe {
     dims: FrameDims,
-    luma_frames: Vec<Vec<u8>>,
+    layout: RoiHorizontalLayout,
+    frames: Vec<(u64, Vec<u8>)>,
+    last_static_bg: Option<StaticBgLuma>,
 }
 
 #[wasm_bindgen]
@@ -521,22 +630,39 @@ impl WasmChromeProbe {
     #[wasm_bindgen(constructor)]
     pub fn new(width: u32, height: u32) -> Result<WasmChromeProbe, JsValue> {
         let dims = FrameDims::new(width, height).map_err(stitch_err_to_js)?;
+        let layout = RoiHorizontalLayout::for_width(dims.width()).map_err(stitch_err_to_js)?;
         Ok(Self {
             dims,
-            luma_frames: Vec::new(),
+            layout,
+            frames: Vec::new(),
+            last_static_bg: None,
         })
+    }
+
+    #[wasm_bindgen(js_name = pushFrameRgbaAt)]
+    pub fn push_frame_rgba_at(&mut self, rgba: &[u8], timestamp_us: f64) -> Result<(), JsValue> {
+        let ts = f64_to_safe_u64(timestamp_us)
+            .map_err(|e| stitch_err_to_js(StitchError::from(e)))?;
+        let (layout, luma) =
+            rgba_to_roi_downscaled_luma(rgba, self.dims).map_err(stitch_err_to_js)?;
+        debug_assert_eq!(layout, self.layout);
+        self.frames.push((ts, luma));
+        self.last_static_bg = None;
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = pushFrameRgba)]
     pub fn push_frame_rgba(&mut self, rgba: &[u8]) -> Result<(), JsValue> {
-        let luma = rgba_to_luma(rgba, self.dims).map_err(stitch_err_to_js)?;
-        self.luma_frames.push(luma);
-        Ok(())
+        let synthetic_ts = (self.frames.len() as u64).saturating_mul(500_000);
+        let ts_f64 = u64_to_safe_f64(synthetic_ts)
+            .map_err(|e| stitch_err_to_js(StitchError::from(e)))?;
+        self.push_frame_rgba_at(rgba, ts_f64)
     }
 
     pub fn detect(&self) -> Result<JsValue, JsValue> {
-        let refs: Vec<&[u8]> = self.luma_frames.iter().map(Vec::as_slice).collect();
-        let det = detect_chrome(self.dims, &refs).map_err(stitch_err_to_js)?;
+        let refs: Vec<&[u8]> = self.frames.iter().map(|(_, buf)| buf.as_slice()).collect();
+        let det =
+            detect_chrome_roi(self.layout, self.dims.height(), &refs).map_err(stitch_err_to_js)?;
         let dto = ChromeDetectionDto {
             crop_top: det.crop.top(),
             crop_bottom: det.crop.bottom(),
@@ -546,12 +672,310 @@ impl WasmChromeProbe {
         };
         to_js_value(&dto)
     }
+
+    /// Runs v2 auto-trim scene-cut detection, clean-window chrome detection, and full-height
+    /// static-background modeling in a single call, returning JSON-safe telemetry.
+    #[wasm_bindgen(js_name = detectV2)]
+    pub fn detect_v2(&mut self, first_ts_us: f64, duration_us: f64) -> Result<JsValue, JsValue> {
+        self.last_static_bg = None;
+        let first_us = f64_to_safe_u64(first_ts_us)
+            .map_err(|e| stitch_err_to_js(StitchError::from(e)))?;
+        let dur_us = f64_to_safe_u64(duration_us)
+            .map_err(|e| stitch_err_to_js(StitchError::from(e)))?;
+
+        let probe_frames: Vec<ProbeLumaFrame<'_>> = self
+            .frames
+            .iter()
+            .map(|(ts, buf)| ProbeLumaFrame {
+                timestamp_us: *ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let trim = detect_auto_trim(
+            self.layout,
+            self.dims.height(),
+            &probe_frames,
+            first_us,
+            dur_us,
+        )
+        .map_err(stitch_err_to_js)?;
+
+        let clean_refs: Vec<&[u8]> = self.frames[trim.clean_start_idx..trim.clean_end_idx]
+            .iter()
+            .map(|(_, buf)| buf.as_slice())
+            .collect();
+
+        let det = detect_chrome_roi(self.layout, self.dims.height(), &clean_refs)
+            .map_err(stitch_err_to_js)?;
+
+        let static_bg = StaticBgLuma::from_probe_frames(
+            self.layout,
+            self.dims.height(),
+            &clean_refs,
+            det.moving_pairs,
+        )
+        .map_err(stitch_err_to_js)?;
+        let bg_summary = static_bg
+            .analyze_crop_band(det.crop)
+            .map_err(stitch_err_to_js)?;
+        self.last_static_bg = Some(static_bg);
+
+        let mut probe_pairs = Vec::with_capacity(trim.pairs.len());
+        for p in &trim.pairs {
+            probe_pairs.push(convert_probe_pair(p).map_err(stitch_err_to_js)?);
+        }
+
+        let dto = ProbeV2ResultDto {
+            crop_top: det.crop.top(),
+            crop_bottom: det.crop.bottom(),
+            frame_height: det.crop.frame_height(),
+            moving_pairs: det.moving_pairs as u32,
+            total_pairs: det.total_pairs as u32,
+            auto_trim_start_us: u64_to_safe_f64(trim.trim_start_us)
+                .map_err(|e| stitch_err_to_js(StitchError::from(e)))?,
+            auto_trim_end_us: u64_to_safe_f64(trim.trim_end_us)
+                .map_err(|e| stitch_err_to_js(StitchError::from(e)))?,
+            trim_start_reason: trim.start_reason.as_str(),
+            trim_end_reason: trim.end_reason.as_str(),
+            chrome_top_stop_reason: det.top_stop_reason.map(convert_stop_reason),
+            chrome_bottom_stop_reason: det.bottom_stop_reason.map(convert_stop_reason),
+            probe_pairs,
+            static_bg: convert_static_bg_summary(bg_summary),
+        };
+        to_js_value(&dto)
+    }
+
+    /// Exports the private full-height [`StaticBgLuma`] built during `detectV2` for worker-private
+    /// caching across manual crop edits and Stage 1 stitching.
+    #[wasm_bindgen(js_name = exportStaticBgLuma)]
+    pub fn export_static_bg_luma(&self) -> Result<JsValue, JsValue> {
+        let Some(ref bg) = self.last_static_bg else {
+            return Err(stitch_err_to_js(StitchError::InvalidConfig(
+                "detectV2 must be called before exportStaticBgLuma".to_owned(),
+            )));
+        };
+
+        let obj = js_sys::Object::new();
+        let bg_luma = js_sys::Uint8Array::from(bg.bg_luma());
+        let inlier_mask = js_sys::Uint8Array::from(bg.inlier_mask());
+        let set_prop = |k: &str, v: JsValue| -> Result<(), JsValue> {
+            js_sys::Reflect::set(&obj, &JsValue::from_str(k), &v).map(|_| ())
+        };
+        set_prop("sourceWidth", JsValue::from(bg.layout().source_width()))?;
+        set_prop("dsWidth", JsValue::from(bg.layout().ds_width()))?;
+        set_prop("height", JsValue::from(bg.height()))?;
+        set_prop("movingPairs", JsValue::from(bg.moving_pairs() as u32))?;
+        set_prop("bgLuma", bg_luma.into())?;
+        set_prop("inlierMask", inlier_mask.into())?;
+        Ok(obj.into())
+    }
+}
+
+/// Evaluates static-background summary metrics on a manually edited `[cropTop .. cropBottom)` band
+/// using the cached full-height `StaticBgLuma` bytes.
+#[wasm_bindgen(js_name = analyzeStaticBgCrop)]
+pub fn analyze_static_bg_crop(
+    bg_luma_bytes: &[u8],
+    inlier_mask_bytes: &[u8],
+    source_width: u32,
+    frame_height: u32,
+    moving_pairs: u32,
+    crop_top: u32,
+    crop_bottom: u32,
+) -> Result<JsValue, JsValue> {
+    let layout = RoiHorizontalLayout::for_width(source_width).map_err(stitch_err_to_js)?;
+    let crop = CropBand::new(crop_top, crop_bottom, frame_height).map_err(stitch_err_to_js)?;
+    let bg = StaticBgLuma::from_raw(
+        layout,
+        frame_height,
+        bg_luma_bytes.to_vec(),
+        inlier_mask_bytes.to_vec(),
+        moving_pairs as usize,
+    )
+    .map_err(stitch_err_to_js)?;
+    let summary = bg.analyze_crop_band(crop).map_err(stitch_err_to_js)?;
+    to_js_value(&convert_static_bg_summary(summary))
+}
+
+/// Filters candidate active-band RGBA frames to distinct moving frames, spills accepted RGB24
+/// bands into a temporary OPFS `probe_bg.rgb` handle, and streams 64 rows at a time into a
+/// finalized `bg_median.rgb` handle.
+#[wasm_bindgen]
+pub struct WasmBgMedianBuilder {
+    probe_store: Option<RgbStripStore<JsSyncStore>>,
+    dims: FrameDims,
+    layout: RoiHorizontalLayout,
+    max_frames: u32,
+    accepted_frames: u32,
+    last_accepted_roi_luma: Option<Vec<u8>>,
+    rgb_scratch: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl WasmBgMedianBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        probe_bg_handle: SyncAccessHandleLike,
+        width: u32,
+        band_height: u32,
+        max_frames: u32,
+        max_opfs_bytes: f64,
+    ) -> Result<WasmBgMedianBuilder, JsValue> {
+        let dims = FrameDims::new(width, band_height).map_err(stitch_err_to_js)?;
+        if max_frames < MIN_MOVING_FRAMES_FOR_BG_MEDIAN {
+            return Err(stitch_err_to_js(StitchError::InvalidConfig(format!(
+                "max_frames ({max_frames}) must be at least {MIN_MOVING_FRAMES_FOR_BG_MEDIAN}"
+            ))));
+        }
+        let max_bytes = f64_to_safe_u64(max_opfs_bytes)
+            .map_err(|e| stitch_err_to_js(StitchError::from(e)))?;
+        let max_height_px = band_height
+            .checked_mul(max_frames)
+            .ok_or_else(|| {
+                stitch_err_to_js(StitchError::InvalidDimension {
+                    width,
+                    height: band_height,
+                })
+            })?;
+        let layout = RoiHorizontalLayout::for_width(width).map_err(stitch_err_to_js)?;
+
+        let rgb_len = usize::try_from(dims.rgb_frame_bytes()).map_err(|_| {
+            stitch_err_to_js(StitchError::InvalidDimension {
+                width,
+                height: band_height,
+            })
+        })?;
+        let probe_store = RgbStripStore::create(
+            JsSyncStore::new(probe_bg_handle),
+            dims.width_nz(),
+            StripLimits {
+                max_height_px,
+                max_bytes,
+            },
+        )
+        .map_err(stitch_err_to_js)?;
+
+        Ok(Self {
+            probe_store: Some(probe_store),
+            dims,
+            layout,
+            max_frames,
+            accepted_frames: 0,
+            last_accepted_roi_luma: None,
+            rgb_scratch: vec![0u8; rgb_len],
+        })
+    }
+
+    #[wasm_bindgen(js_name = pushCandidateFrameRgba)]
+    pub fn push_candidate_frame_rgba(&mut self, rgba: &[u8]) -> Result<bool, JsValue> {
+        let probe_store = self
+            .probe_store
+            .as_mut()
+            .ok_or_else(|| stitch_err_to_js(StitchError::StoreAlreadyFinalized))?;
+
+        let expected = self.dims.rgba_frame_bytes();
+        let actual = rgba.len() as u64;
+        if actual != expected {
+            return Err(stitch_err_to_js(StitchError::InvalidBufferLength {
+                expected,
+                actual,
+            }));
+        }
+
+        if self.accepted_frames >= self.max_frames {
+            return Ok(false);
+        }
+
+        let (_, curr_luma) =
+            rgba_to_roi_downscaled_luma(rgba, self.dims).map_err(stitch_err_to_js)?;
+        if let Some(ref prev_luma) = self.last_accepted_roi_luma {
+            let mad = roi_central_band_mad(prev_luma, &curr_luma, self.layout, self.dims.height())
+                .map_err(stitch_err_to_js)?;
+            if mad < PAIR_MOTION_THRESHOLD {
+                return Ok(false);
+            }
+        }
+
+        for (px_in, px_out) in rgba
+            .as_chunks::<{ BYTES_PER_RGBA_PIXEL as usize }>()
+            .0
+            .iter()
+            .zip(
+                self.rgb_scratch
+                    .as_chunks_mut::<{ BYTES_PER_RGB_PIXEL as usize }>()
+                    .0
+                    .iter_mut(),
+            )
+        {
+            px_out[0] = px_in[0];
+            px_out[1] = px_in[1];
+            px_out[2] = px_in[2];
+        }
+
+        probe_store
+            .append_rows(&self.rgb_scratch)
+            .map_err(stitch_err_to_js)?;
+        self.last_accepted_roi_luma = Some(curr_luma);
+        self.accepted_frames += 1;
+        Ok(true)
+    }
+
+    #[wasm_bindgen(js_name = acceptedFrames)]
+    pub fn accepted_frames(&self) -> u32 {
+        self.accepted_frames
+    }
+
+    #[wasm_bindgen(js_name = buildMedian)]
+    pub fn build_median(
+        &mut self,
+        bg_median_handle: SyncAccessHandleLike,
+    ) -> Result<JsValue, JsValue> {
+        let mut probe_store = self
+            .probe_store
+            .take()
+            .ok_or_else(|| stitch_err_to_js(StitchError::StoreAlreadyFinalized))?;
+
+        if self.accepted_frames < MIN_MOVING_FRAMES_FOR_BG_MEDIAN {
+            return Err(stitch_err_to_js(
+                StitchError::InsufficientMovingFramesForBackground {
+                    found: self.accepted_frames,
+                    required: MIN_MOVING_FRAMES_FOR_BG_MEDIAN,
+                },
+            ));
+        }
+
+        probe_store.finalize().map_err(stitch_err_to_js)?;
+        let (_, BgMedianResult {
+            width,
+            height,
+            frame_count,
+            solid_color_rgb,
+        }) = build_rgb_median_background(
+            &mut probe_store,
+            JsSyncStore::new(bg_median_handle),
+            self.dims.height(),
+            self.accepted_frames,
+        )
+        .map_err(stitch_err_to_js)?;
+
+        self.last_accepted_roi_luma = None;
+        self.rgb_scratch.clear();
+
+        let dto = BgMedianResultDto {
+            width,
+            height,
+            frame_count,
+            solid_color_rgb,
+        };
+        to_js_value(&dto)
+    }
 }
 
 /// Stateful Stage 1 vertical scroll stitcher spilling RGB24 rows to an OPFS `SyncAccessHandle`.
 #[wasm_bindgen]
 pub struct WasmStitchSession {
-    inner: Option<ScrollStitcher<JsSyncStore>>,
+    inner: Option<ScrollStitcher<JsSyncStore, JsSyncStore>>,
 }
 
 #[wasm_bindgen]
@@ -566,10 +990,113 @@ impl WasmStitchSession {
         max_height_px: u32,
         max_opfs_bytes: f64,
     ) -> Result<WasmStitchSession, JsValue> {
+        Self::new_with_background(
+            strip_handle,
+            width,
+            height,
+            crop_top,
+            crop_bottom,
+            max_height_px,
+            max_opfs_bytes,
+            BackgroundMode::Crossfade.as_str(),
+            None,
+            None,
+            0,
+            None,
+            None,
+        )
+    }
+
+    #[wasm_bindgen(js_name = newWithBackground)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_background(
+        strip_handle: SyncAccessHandleLike,
+        width: u32,
+        height: u32,
+        crop_top: u32,
+        crop_bottom: u32,
+        max_height_px: u32,
+        max_opfs_bytes: f64,
+        background_mode: &str,
+        static_bg_luma: Option<Vec<u8>>,
+        static_bg_inlier_mask: Option<Vec<u8>>,
+        static_bg_moving_pairs: u32,
+        bg_median_handle: Option<SyncAccessHandleLike>,
+        solid_rgb: Option<Vec<u8>>,
+    ) -> Result<WasmStitchSession, JsValue> {
         let dims = FrameDims::new(width, height).map_err(stitch_err_to_js)?;
         let crop = CropBand::new(crop_top, crop_bottom, height).map_err(stitch_err_to_js)?;
         let max_bytes = f64_to_safe_u64(max_opfs_bytes)
             .map_err(|e| stitch_err_to_js(StitchError::from(e)))?;
+        let mode = BackgroundMode::parse_str(background_mode).map_err(stitch_err_to_js)?;
+
+        let static_bg = match (static_bg_luma, static_bg_inlier_mask) {
+            (Some(luma), Some(mask)) => {
+                let layout =
+                    RoiHorizontalLayout::for_width(dims.width()).map_err(stitch_err_to_js)?;
+                let full_bg = StaticBgLuma::from_raw(
+                    layout,
+                    dims.height(),
+                    luma,
+                    mask,
+                    static_bg_moving_pairs as usize,
+                )
+                .map_err(stitch_err_to_js)?;
+                Some(full_bg.slice_crop_band(crop).map_err(stitch_err_to_js)?)
+            }
+            (None, None) => None,
+            _ => {
+                return Err(stitch_err_to_js(StitchError::InvalidConfig(
+                    "staticBgLuma and staticBgInlierMask must both be provided or both omitted"
+                        .to_owned(),
+                )));
+            }
+        };
+
+        let background = match mode {
+            BackgroundMode::Crossfade => StitchBackground::Crossfade,
+            BackgroundMode::Mirror => {
+                let handle = bg_median_handle.ok_or_else(|| {
+                    stitch_err_to_js(StitchError::InvalidConfig(
+                        "bgMedianHandle is required for mirror background mode".to_owned(),
+                    ))
+                })?;
+                let bg_store = RgbStripStore::open_finalized(JsSyncStore::new(handle))
+                    .map_err(stitch_err_to_js)?;
+                let compositor = BackgroundCompositor::new(dims.width(), crop.active_height())
+                    .map_err(stitch_err_to_js)?;
+                StitchBackground::Mirror {
+                    bg_store,
+                    compositor,
+                }
+            }
+            BackgroundMode::Solid => {
+                let handle = bg_median_handle.ok_or_else(|| {
+                    stitch_err_to_js(StitchError::InvalidConfig(
+                        "bgMedianHandle is required for solid background mode".to_owned(),
+                    ))
+                })?;
+                let rgb_vec = solid_rgb.ok_or_else(|| {
+                    stitch_err_to_js(StitchError::InvalidConfig(
+                        "solidRgb ([r, g, b]) is required for solid background mode".to_owned(),
+                    ))
+                })?;
+                let solid_arr: [u8; 3] = rgb_vec.try_into().map_err(|_| {
+                    stitch_err_to_js(StitchError::InvalidConfig(
+                        "solidRgb must have exact length 3".to_owned(),
+                    ))
+                })?;
+                let bg_store = RgbStripStore::open_finalized(JsSyncStore::new(handle))
+                    .map_err(stitch_err_to_js)?;
+                let compositor = BackgroundCompositor::new(dims.width(), crop.active_height())
+                    .map_err(stitch_err_to_js)?;
+                StitchBackground::Solid {
+                    bg_store,
+                    compositor,
+                    solid_rgb: solid_arr,
+                }
+            }
+        };
 
         let config = StitcherConfig {
             limits: StripLimits {
@@ -580,7 +1107,10 @@ impl WasmStitchSession {
         };
 
         let store = JsSyncStore::new(strip_handle);
-        let stitcher = ScrollStitcher::new(store, dims, crop, config).map_err(stitch_err_to_js)?;
+        let stitcher = ScrollStitcher::new_with_background(
+            store, dims, crop, config, static_bg, background,
+        )
+        .map_err(stitch_err_to_js)?;
         Ok(Self {
             inner: Some(stitcher),
         })
