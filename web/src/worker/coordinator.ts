@@ -291,6 +291,7 @@ export class WorkerCoordinator {
             exportFormat: req.exportFormat,
             jpegQuality: req.jpegQuality,
             scalePreset: req.scalePreset,
+            backgroundMode: req.backgroundMode,
           },
           isCancelled,
           (progress) => {

@@ -6,6 +6,8 @@ export const JPEG_MAX_DIMENSION = 65_535;
 export const DEFAULT_JPEG_QUALITY = 85;
 export const OPFS_JOBS_DIR = 'jobs';
 export const OPFS_STRIP_FILENAME = 'strips.rgb';
+export const OPFS_BG_PROBE_FILENAME = 'probe_bg.rgb';
+export const OPFS_BG_MEDIAN_FILENAME = 'bg_median.rgb';
 export const OPFS_JOB_LOCK_PREFIX = 'scrollstitch-job-';
 
 export const ERROR_CODES = [
@@ -31,6 +33,8 @@ export const ERROR_CODES = [
   'INVALID_ROW_RANGE',
   'STORE_ALREADY_FINALIZED',
   'ENCODE_ERROR',
+  'INVALID_CONFIG',
+  'INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND',
   'CANCELLED',
   'INTERNAL_ERROR',
 ] as const;
@@ -60,6 +64,50 @@ export type ExportFormat = 'png' | 'jpeg';
 
 export type OutputMimeType = 'image/png' | 'image/jpeg';
 
+export const BACKGROUND_MODES = ['crossfade', 'mirror', 'solid'] as const;
+
+export type BackgroundMode = (typeof BACKGROUND_MODES)[number];
+
+const BACKGROUND_MODE_SET: ReadonlySet<string> = new Set(BACKGROUND_MODES);
+
+export function isBackgroundMode(value: unknown): value is BackgroundMode {
+  return typeof value === 'string' && BACKGROUND_MODE_SET.has(value);
+}
+
+export type TrimReason = 'none' | 'globalDimming' | 'borderChange' | 'bothBordersChanged';
+
+export interface ProbePairMetrics {
+  readonly t0Us: number;
+  readonly t1Us: number;
+  readonly centralMad: number;
+  readonly topMad: number;
+  readonly bottomMad: number;
+  readonly lumaShift: number;
+  readonly isSceneCut: boolean;
+}
+
+export interface ChromeStopReason {
+  readonly y: number;
+  readonly pixelMad: number;
+  readonly staticPixelFraction: number;
+  readonly edgeMad: number;
+  readonly edgeEnergy: number;
+}
+
+export interface StaticBgSummary {
+  readonly detected: boolean;
+  readonly coverageFraction: number;
+  readonly bgSpatialStd: number;
+  readonly foregroundFraction: number;
+}
+
+export interface StitchBreakdownMs {
+  readonly decodeDrawMs: number;
+  readonly getImageDataMs: number;
+  readonly wasmMatchMs: number;
+  readonly opfsWriteMs: number;
+}
+
 export type SeamKind = 'Confident' | 'LowConfidenceGap';
 
 export interface SeamRecord {
@@ -69,6 +117,10 @@ export interface SeamRecord {
   readonly dy: number;
   readonly confidence: number;
   readonly kind: SeamKind;
+  readonly seamSourceY: number;
+  readonly featherRows: number;
+  readonly seamJumpRatio: number;
+  readonly runnerUpConfidence: number;
 }
 
 export type FrameAction =
@@ -88,6 +140,7 @@ export interface FrameTraceSample {
   readonly committedMaxY: number;
   readonly confidence: number;
   readonly action: FrameAction;
+  readonly repeatCount: number;
 }
 
 export interface StitchStats {
@@ -102,20 +155,23 @@ export interface StitchStats {
   readonly meanConfidence: number;
 }
 
+export interface StitchRequest {
+  readonly type: 'stitch';
+  readonly cropTop: number;
+  readonly cropBottom: number;
+  readonly trimStartSec: number;
+  readonly trimEndSec: number;
+  readonly exportFormat: ExportFormat;
+  readonly jpegQuality: number;
+  readonly scalePreset: ScalePreset;
+  readonly backgroundMode: BackgroundMode;
+}
+
 export type WorkerRequest =
   | { readonly type: 'init' }
   | { readonly type: 'probe'; readonly file: File }
   | { readonly type: 'previewTrimFrame'; readonly timestampSec: number }
-  | {
-      readonly type: 'stitch';
-      readonly cropTop: number;
-      readonly cropBottom: number;
-      readonly trimStartSec: number;
-      readonly trimEndSec: number;
-      readonly exportFormat: ExportFormat;
-      readonly jpegQuality: number;
-      readonly scalePreset: ScalePreset;
-    }
+  | StitchRequest
   | {
       readonly type: 'reencode';
       readonly exportFormat: ExportFormat;
@@ -141,6 +197,14 @@ export interface ProbeResultEvent {
   readonly autoCropBottom: number;
   readonly movingPairs: number;
   readonly totalPairs: number;
+  readonly autoTrimStartSec: number;
+  readonly autoTrimEndSec: number;
+  readonly trimStartReason: TrimReason;
+  readonly trimEndReason: TrimReason;
+  readonly chromeTopStopReason: ChromeStopReason | null;
+  readonly chromeBottomStopReason: ChromeStopReason | null;
+  readonly probePairs: ProbePairMetrics[];
+  readonly staticBackground: StaticBgSummary;
   readonly previewRgba: Uint8Array;
   readonly previewWidth: number;
   readonly previewHeight: number;
@@ -169,6 +233,9 @@ export interface StitchCompleteEvent {
   readonly seams: SeamRecord[];
   readonly trace: FrameTraceSample[];
   readonly stats: StitchStats;
+  readonly staticBackground: StaticBgSummary;
+  readonly backgroundMode: BackgroundMode;
+  readonly stitchBreakdown: StitchBreakdownMs;
   readonly opfsStripBytes: number;
   readonly wasmMemoryBytes: number;
   readonly probeMs: number;
@@ -216,7 +283,7 @@ export type WorkerEvent =
   | { readonly type: 'cancelled' }
   | WorkerErrorEvent;
 
-export const DIAGNOSTIC_BUNDLE_VERSION = 1 as const;
+export const DIAGNOSTIC_BUNDLE_VERSION = 2 as const;
 
 export interface DiagnosticBundle {
   readonly schemaVersion: typeof DIAGNOSTIC_BUNDLE_VERSION;
@@ -233,6 +300,22 @@ export interface DiagnosticBundle {
     /** Omitted by default; only populated if the user explicitly opts in. */
     readonly filename?: string;
   };
+  readonly probe: {
+    readonly autoTrimStartSec: number;
+    readonly autoTrimEndSec: number;
+    readonly trimStartReason: TrimReason;
+    readonly trimEndReason: TrimReason;
+    readonly chromeTopStopReason: ChromeStopReason | null;
+    readonly chromeBottomStopReason: ChromeStopReason | null;
+    readonly pairs: readonly ProbePairMetrics[];
+  };
+  readonly staticBackground: {
+    readonly detected: boolean;
+    readonly coverageFraction: number;
+    readonly bgSpatialStd: number;
+    readonly foregroundFraction: number;
+    readonly mode: BackgroundMode;
+  };
   readonly settings: {
     readonly cropTop: number;
     readonly cropBottom: number;
@@ -241,6 +324,7 @@ export interface DiagnosticBundle {
     readonly exportFormat: ExportFormat;
     readonly jpegQuality: number;
     readonly scalePreset: ScalePreset;
+    readonly backgroundMode: BackgroundMode;
   };
   readonly output: {
     readonly stitchedWidth: number;
@@ -254,6 +338,7 @@ export interface DiagnosticBundle {
     readonly probeMs: number;
     readonly stitchMs: number;
     readonly encodeMs: number;
+    readonly stitchBreakdown: StitchBreakdownMs;
   };
   readonly storage: {
     readonly opfsStripBytes: number;

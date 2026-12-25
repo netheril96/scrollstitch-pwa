@@ -1,12 +1,17 @@
 import {
   DIAGNOSTIC_BUNDLE_VERSION,
+  type BackgroundMode,
+  type ChromeStopReason,
   type DiagnosticBundle,
   type ExportFormat,
   type FrameTraceSample,
   type OutputMimeType,
+  type ProbePairMetrics,
   type ScalePreset,
   type SeamRecord,
+  type StitchBreakdownMs,
   type StitchStats,
+  type TrimReason,
 } from './protocol.ts';
 
 export const DEBUG_STORAGE_KEY = 'scrollstitch.debug';
@@ -95,6 +100,22 @@ export interface DiagnosticBundleInput {
     readonly totalPairs: number;
     readonly filename?: string;
   };
+  readonly probe: {
+    readonly autoTrimStartSec: number;
+    readonly autoTrimEndSec: number;
+    readonly trimStartReason: TrimReason;
+    readonly trimEndReason: TrimReason;
+    readonly chromeTopStopReason: ChromeStopReason | null;
+    readonly chromeBottomStopReason: ChromeStopReason | null;
+    readonly pairs: readonly ProbePairMetrics[];
+  };
+  readonly staticBackground: {
+    readonly detected: boolean;
+    readonly coverageFraction: number;
+    readonly bgSpatialStd: number;
+    readonly foregroundFraction: number;
+    readonly mode: BackgroundMode;
+  };
   /** Must be explicitly set to `true` to include `source.filename`; defaults to `false` (omitted). */
   readonly includeFilename?: boolean;
   readonly settings: {
@@ -105,6 +126,7 @@ export interface DiagnosticBundleInput {
     readonly exportFormat: ExportFormat;
     readonly jpegQuality: number;
     readonly scalePreset: ScalePreset;
+    readonly backgroundMode: BackgroundMode;
   };
   readonly output: {
     readonly stitchedWidth: number;
@@ -118,6 +140,7 @@ export interface DiagnosticBundleInput {
     readonly probeMs: number;
     readonly stitchMs: number;
     readonly encodeMs: number;
+    readonly stitchBreakdown: StitchBreakdownMs;
   };
   readonly storage: {
     readonly opfsStripBytes: number;
@@ -127,6 +150,19 @@ export interface DiagnosticBundleInput {
   readonly stats: StitchStats;
   readonly seams: readonly SeamRecord[];
   readonly trace: readonly FrameTraceSample[];
+}
+
+function copyStopReason(reason: ChromeStopReason | null): ChromeStopReason | null {
+  if (reason === null) {
+    return null;
+  }
+  return {
+    y: reason.y,
+    pixelMad: reason.pixelMad,
+    staticPixelFraction: reason.staticPixelFraction,
+    edgeMad: reason.edgeMad,
+    edgeEnergy: reason.edgeEnergy,
+  };
 }
 
 /**
@@ -153,6 +189,30 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
       totalPairs: input.source.totalPairs,
       ...(includeFilename ? { filename: input.source.filename! } : {}),
     },
+    probe: {
+      autoTrimStartSec: input.probe.autoTrimStartSec,
+      autoTrimEndSec: input.probe.autoTrimEndSec,
+      trimStartReason: input.probe.trimStartReason,
+      trimEndReason: input.probe.trimEndReason,
+      chromeTopStopReason: copyStopReason(input.probe.chromeTopStopReason),
+      chromeBottomStopReason: copyStopReason(input.probe.chromeBottomStopReason),
+      pairs: input.probe.pairs.map((p) => ({
+        t0Us: p.t0Us,
+        t1Us: p.t1Us,
+        centralMad: p.centralMad,
+        topMad: p.topMad,
+        bottomMad: p.bottomMad,
+        lumaShift: p.lumaShift,
+        isSceneCut: p.isSceneCut,
+      })),
+    },
+    staticBackground: {
+      detected: input.staticBackground.detected,
+      coverageFraction: input.staticBackground.coverageFraction,
+      bgSpatialStd: input.staticBackground.bgSpatialStd,
+      foregroundFraction: input.staticBackground.foregroundFraction,
+      mode: input.staticBackground.mode,
+    },
     settings: {
       cropTop: input.settings.cropTop,
       cropBottom: input.settings.cropBottom,
@@ -161,6 +221,7 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
       exportFormat: input.settings.exportFormat,
       jpegQuality: input.settings.jpegQuality,
       scalePreset: input.settings.scalePreset,
+      backgroundMode: input.settings.backgroundMode,
     },
     output: {
       stitchedWidth: input.output.stitchedWidth,
@@ -174,6 +235,12 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
       probeMs: input.timingsMs.probeMs,
       stitchMs: input.timingsMs.stitchMs,
       encodeMs: input.timingsMs.encodeMs,
+      stitchBreakdown: {
+        decodeDrawMs: input.timingsMs.stitchBreakdown.decodeDrawMs,
+        getImageDataMs: input.timingsMs.stitchBreakdown.getImageDataMs,
+        wasmMatchMs: input.timingsMs.stitchBreakdown.wasmMatchMs,
+        opfsWriteMs: input.timingsMs.stitchBreakdown.opfsWriteMs,
+      },
     },
     storage: {
       opfsStripBytes: input.storage.opfsStripBytes,
@@ -198,6 +265,10 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
       dy: s.dy,
       confidence: s.confidence,
       kind: s.kind,
+      seamSourceY: s.seamSourceY,
+      featherRows: s.featherRows,
+      seamJumpRatio: s.seamJumpRatio,
+      runnerUpConfidence: s.runnerUpConfidence,
     })),
     trace: input.trace.map((t) => ({
       frameIndex: t.frameIndex,
@@ -207,6 +278,7 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
       committedMaxY: t.committedMaxY,
       confidence: t.confidence,
       action: t.action,
+      repeatCount: t.repeatCount,
     })),
   };
 }
@@ -226,7 +298,13 @@ function assertJsonTelemetrySafe(value: unknown, pathLabel = 'bundle'): void {
   }
   if (value !== null && typeof value === 'object') {
     for (const [key, entry] of Object.entries(value)) {
-      if (key === 'rgba' || key === 'previewRgba' || key === 'pixels') {
+      if (
+        key === 'rgba' ||
+        key === 'previewRgba' ||
+        key === 'pixels' ||
+        key === 'bgLuma' ||
+        key === 'inlierMask'
+      ) {
         throw new Error(`DiagnosticBundle must not contain pixel field '${key}' (at ${pathLabel})`);
       }
       assertJsonTelemetrySafe(entry, `${pathLabel}.${key}`);

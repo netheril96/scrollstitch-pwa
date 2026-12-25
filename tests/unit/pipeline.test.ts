@@ -4,13 +4,18 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  OPFS_BG_MEDIAN_FILENAME,
+  OPFS_BG_PROBE_FILENAME,
   PipelineError,
+  type BackgroundMode,
   type ProgressEvent,
   type StitchCompleteEvent,
 } from '../../web/src/protocol.ts';
 import { OpfsJobManager } from '../../web/src/worker/opfs.ts';
 import {
+  MAX_PROBE_SAMPLES,
   StitchPipeline,
+  buildProbeTimestamps,
   createRealWasmBackend,
   validateAndClampTrimRange,
   wrapDecodeError,
@@ -19,6 +24,7 @@ import {
   type MediaDecoder,
   type PreviewFrame,
   type StreamFramesResult,
+  type WasmBackend,
 } from '../../web/src/worker/pipeline.ts';
 import * as wasmModule from '../../web/src/wasm-pkg/stitch_wasm.js';
 import { FakeOpfsSystem } from './fake-opfs.ts';
@@ -110,6 +116,9 @@ function composeFullFrameRgba(
 interface FakeFrameSpec {
   readonly timestampSec: number;
   readonly scrollY: number;
+  readonly dimFactor?: number;
+  readonly bottomSheet?: boolean;
+  readonly topOverlay?: boolean;
 }
 
 interface FakeDecoderFaults {
@@ -117,9 +126,13 @@ interface FakeDecoderFaults {
   throwOnStreamFrameIndex?: { readonly index: number; readonly error: Error } | undefined;
   overrideStreamFrames?: readonly FakeFrameSpec[] | undefined;
   cancelOnStreamFrameIndex?: { readonly index: number; readonly onTrigger: () => void } | undefined;
+  cancelOnSampleActiveBandsIndex?:
+    | { readonly index: number; readonly onTrigger: () => void }
+    | undefined;
   overrideProbeSampleCount?: number | undefined;
   cancelOnProbeSampleIndex?: { readonly index: number; readonly onTrigger: () => void } | undefined;
   overrideDims?: { readonly width: number; readonly height: number } | undefined;
+  overrideStreamTimingsMs?: { readonly decodeDrawMs: number; readonly getImageDataMs: number } | undefined;
 }
 
 class FakeScrollingDecoder implements MediaDecoder {
@@ -129,16 +142,20 @@ class FakeScrollingDecoder implements MediaDecoder {
   readonly bottomChromeH: number;
   readonly activeBandH: number;
   readonly durationSec: number;
-  readonly firstTimestampSec = 0;
+  readonly firstTimestampSec: number;
 
   private readonly page: Uint8Array;
   private readonly topChrome: Uint8Array;
   private readonly bottomChrome: Uint8Array;
   private readonly frames: readonly FakeFrameSpec[];
+  private readonly renderBandOverride: ((scrollY: number) => Uint8Array) | undefined;
   readonly faults: FakeDecoderFaults;
 
   probeCallCount = 0;
+  sampleActiveBandsCallCount = 0;
+  lastBgCandidateTimestamps: number[] = [];
   sampleAtCallCount = 0;
+  sampleAtTimestamps: number[] = [];
   streamFramesCallCount = 0;
   disposed = false;
 
@@ -148,6 +165,9 @@ class FakeScrollingDecoder implements MediaDecoder {
     activeBandH?: number;
     bottomChromeH?: number;
     frames?: readonly FakeFrameSpec[];
+    firstTimestampSec?: number;
+    durationSec?: number;
+    renderBandOverride?: (scrollY: number) => Uint8Array;
     faults?: FakeDecoderFaults;
   }) {
     this.width = options?.faults?.overrideDims?.width ?? options?.width ?? 120;
@@ -165,10 +185,15 @@ class FakeScrollingDecoder implements MediaDecoder {
       { timestampSec: 1.0, scrollY: 160 },
       { timestampSec: 1.25, scrollY: 200 },
     ];
+    this.firstTimestampSec = options?.firstTimestampSec ?? 0;
     this.durationSec =
-      this.frames.length > 0 ? this.frames[this.frames.length - 1]!.timestampSec + 0.25 : 0;
+      options?.durationSec ??
+      (this.frames.length > 0 ? this.frames[this.frames.length - 1]!.timestampSec + 0.25 : 0);
+    this.renderBandOverride = options?.renderBandOverride;
     this.page =
-      options?.faults?.overrideDims ? new Uint8Array(0) : makeTexturedPageRgba(this.width, 1200);
+      options?.faults?.overrideDims || options?.renderBandOverride
+        ? new Uint8Array(0)
+        : makeTexturedPageRgba(this.width, 1200);
     this.topChrome =
       options?.faults?.overrideDims
         ? new Uint8Array(0)
@@ -186,16 +211,39 @@ class FakeScrollingDecoder implements MediaDecoder {
     }
   }
 
-  private renderFullFrame(scrollY: number): Uint8Array {
-    return composeFullFrameRgba(
-      this.topChrome,
-      sliceBandRgba(this.page, this.width, scrollY, this.activeBandH),
-      this.bottomChrome,
-    );
+  private renderFullFrame(spec: FakeFrameSpec): Uint8Array {
+    const band = this.renderBandOverride
+      ? this.renderBandOverride(spec.scrollY)
+      : sliceBandRgba(this.page, this.width, spec.scrollY, this.activeBandH);
+    const out = composeFullFrameRgba(this.topChrome, band, this.bottomChrome);
+    if (spec.dimFactor !== undefined) {
+      for (let p = 0; p < out.length; p += 4) {
+        out[p] = Math.floor(out[p]! * spec.dimFactor);
+        out[p + 1] = Math.floor(out[p + 1]! * spec.dimFactor);
+        out[p + 2] = Math.floor(out[p + 2]! * spec.dimFactor);
+      }
+    }
+    if (spec.topOverlay) {
+      const topEnd = Math.floor(this.height * 0.35) * this.width * 4;
+      for (let p = 0; p < topEnd; p += 4) {
+        out[p] = 18;
+        out[p + 1] = 18;
+        out[p + 2] = 22;
+      }
+    }
+    if (spec.bottomSheet) {
+      const sheetStart = Math.floor(this.height * 0.72) * this.width * 4;
+      for (let p = sheetStart; p < out.length; p += 4) {
+        out[p] = 24;
+        out[p + 1] = 24;
+        out[p + 2] = 28;
+      }
+    }
+    return out;
   }
 
-  private renderCropSlice(scrollY: number, crop: CropBandSelection): Uint8Array {
-    const full = this.renderFullFrame(scrollY);
+  private renderCropSlice(spec: FakeFrameSpec, crop: CropBandSelection): Uint8Array {
+    const full = this.renderFullFrame(spec);
     const stride = this.width * 4;
     return full.slice(crop.top * stride, crop.bottom * stride);
   }
@@ -230,8 +278,36 @@ class FakeScrollingDecoder implements MediaDecoder {
       }
       const ts = timestampsSec[i]!;
       const spec = this.nearestFrameAt(ts);
-      onSample(this.renderFullFrame(spec.scrollY), count, spec.timestampSec);
+      onSample(this.renderFullFrame(spec), count, ts);
       count += 1;
+    }
+    return count;
+  }
+
+  async sampleActiveBandsAt(
+    timestampsSec: readonly number[],
+    cropBand: CropBandSelection,
+    onBand: (rgba: Uint8Array, index: number, timestampSec: number) => boolean | void,
+    isCancelled: () => boolean,
+  ): Promise<number> {
+    this.assertNotPoisoned();
+    this.sampleActiveBandsCallCount += 1;
+    this.lastBgCandidateTimestamps = [...timestampsSec];
+    let count = 0;
+    for (let i = 0; i < timestampsSec.length; i++) {
+      if (this.faults.cancelOnSampleActiveBandsIndex?.index === i) {
+        this.faults.cancelOnSampleActiveBandsIndex.onTrigger();
+      }
+      if (isCancelled()) {
+        throw new PipelineError('CANCELLED', 'stitch', 'Background sampling cancelled');
+      }
+      const ts = timestampsSec[i]!;
+      const spec = this.nearestFrameAt(ts);
+      const decision = onBand(this.renderCropSlice(spec, cropBand), count, ts);
+      count += 1;
+      if (decision === false) {
+        break;
+      }
     }
     return count;
   }
@@ -239,9 +315,10 @@ class FakeScrollingDecoder implements MediaDecoder {
   async sampleAt(timestampSec: number): Promise<PreviewFrame> {
     this.assertNotPoisoned();
     this.sampleAtCallCount += 1;
+    this.sampleAtTimestamps.push(timestampSec);
     const spec = this.nearestFrameAt(timestampSec);
     return {
-      rgba: this.renderFullFrame(spec.scrollY),
+      rgba: this.renderFullFrame(spec),
       width: this.width,
       height: this.height,
       timestampSec: spec.timestampSec,
@@ -264,7 +341,7 @@ class FakeScrollingDecoder implements MediaDecoder {
     );
 
     let frameCount = 0;
-    let lastScrollY = 0;
+    let lastSpec: FakeFrameSpec = selected[0] ?? this.frames[0]!;
     for (let i = 0; i < selected.length; i++) {
       if (isCancelled()) {
         throw new PipelineError('CANCELLED', 'stitch', 'Stitch cancelled');
@@ -277,11 +354,11 @@ class FakeScrollingDecoder implements MediaDecoder {
       }
 
       const spec = selected[i]!;
-      lastScrollY = spec.scrollY;
+      lastSpec = spec;
       const isInitial = i === 0;
       const rgba = isInitial
-        ? this.renderFullFrame(spec.scrollY)
-        : this.renderCropSlice(spec.scrollY, cropBand);
+        ? this.renderFullFrame(spec)
+        : this.renderCropSlice(spec, cropBand);
 
       await onFrame({
         frameIndex: i,
@@ -296,12 +373,17 @@ class FakeScrollingDecoder implements MediaDecoder {
 
     let bottomChromeRgba: Uint8Array | null = null;
     if (frameCount >= 2 && cropBand.bottom < this.height) {
-      const fullLast = this.renderFullFrame(lastScrollY);
+      const fullLast = this.renderFullFrame(lastSpec);
       const stride = this.width * 4;
       bottomChromeRgba = fullLast.slice(cropBand.bottom * stride, this.height * stride);
     }
 
-    return { frameCount, bottomChromeRgba };
+    return {
+      frameCount,
+      bottomChromeRgba,
+      decodeDrawMs: this.faults.overrideStreamTimingsMs?.decodeDrawMs ?? frameCount * 2.5,
+      getImageDataMs: this.faults.overrideStreamTimingsMs?.getImageDataMs ?? frameCount * 1.25,
+    };
   }
 
   dispose(): void {
@@ -398,6 +480,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
           exportFormat: 'png',
           jpegQuality: 85,
           scalePreset: 'full',
+          backgroundMode: 'crossfade',
         },
         () => false,
         (p) => progressEvents.push(p),
@@ -518,6 +601,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -561,6 +645,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -599,6 +684,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -618,6 +704,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -666,6 +753,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => cancelled,
         ),
@@ -686,6 +774,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
           exportFormat: 'png',
           jpegQuality: 85,
           scalePreset: 'full',
+          backgroundMode: 'crossfade',
         },
         () => false,
       );
@@ -746,6 +835,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
           exportFormat: 'png',
           jpegQuality: 85,
           scalePreset: 'full',
+          backgroundMode: 'crossfade',
         },
         () => false,
       );
@@ -793,6 +883,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
           exportFormat: 'png',
           jpegQuality: 85,
           scalePreset: 'full',
+          backgroundMode: 'crossfade',
         },
         () => false,
       );
@@ -810,6 +901,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
           exportFormat: 'jpeg',
           jpegQuality: 88,
           scalePreset: 'full',
+          backgroundMode: 'crossfade',
         },
         () => false,
       );
@@ -848,6 +940,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -865,6 +958,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -882,6 +976,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'jpeg',
             jpegQuality: 0,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -898,6 +993,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
           exportFormat: 'png',
           jpegQuality: 85,
           scalePreset: 'full',
+          backgroundMode: 'crossfade',
         },
         () => false,
       );
@@ -964,6 +1060,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -1002,6 +1099,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             exportFormat: 'png',
             jpegQuality: 85,
             scalePreset: 'full',
+            backgroundMode: 'crossfade',
           },
           () => false,
         ),
@@ -1087,6 +1185,754 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
       );
       expect(pipeline.hasRetainedMedia()).toBe(false);
       expect(hugeDecoder.disposed).toBe(true);
+    } finally {
+      await pipeline.dispose();
+    }
+  });
+
+  it('generates sorted, deduplicated, dense start/end probe timestamps strictly within [firstTimestampSec, durationSec) and <= 24 samples', () => {
+    // Rejects invalid / zero / negative spans.
+    expect(() => buildProbeTimestamps(0, 0)).toThrow(PipelineError);
+    expect(() => buildProbeTimestamps(2.0, 1.0)).toThrow(PipelineError);
+    expect(() => buildProbeTimestamps(Number.NaN, 10)).toThrow(PipelineError);
+    expect(() => buildProbeTimestamps(0, Number.POSITIVE_INFINITY)).toThrow(PipelineError);
+
+    const cases: Array<{ label: string; first: number; duration: number; minGapCheck: boolean }> = [
+      { label: 'ultra-short 0.015s', first: 0, duration: 0.015, minGapCheck: false },
+      { label: 'short 0.5s', first: 0, duration: 0.5, minGapCheck: true },
+      { label: 'short 1.5s', first: 0, duration: 1.5, minGapCheck: true },
+      { label: 'normal 10.9s iPhone', first: 0, duration: 10.9, minGapCheck: true },
+      { label: 'non-zero start 0.35..11.25s', first: 0.35, duration: 11.25, minGapCheck: true },
+      { label: 'long 60s video', first: 0, duration: 60.0, minGapCheck: true },
+    ];
+
+    for (const tc of cases) {
+      const ts = buildProbeTimestamps(tc.first, tc.duration);
+      expect(ts.length, tc.label).toBeGreaterThanOrEqual(2);
+      expect(ts.length, tc.label).toBeLessThanOrEqual(MAX_PROBE_SAMPLES);
+      expect(ts[0], tc.label).toBe(tc.first);
+
+      for (let i = 0; i < ts.length; i++) {
+        expect(Number.isFinite(ts[i]!), tc.label).toBe(true);
+        expect(ts[i]!, tc.label).toBeGreaterThanOrEqual(tc.first);
+        expect(ts[i]!, tc.label).toBeLessThan(tc.duration);
+        if (i > 0) {
+          expect(ts[i]!, tc.label).toBeGreaterThan(ts[i - 1]!);
+          if (tc.minGapCheck) {
+            expect(ts[i]! - ts[i - 1]!, tc.label).toBeGreaterThanOrEqual(0.08 - 1e-6);
+          }
+        }
+      }
+    }
+
+    // Verify 10.9s and 60s videos produce exact 24 samples with denser leading (6) and trailing (8) coverage.
+    const ts109 = buildProbeTimestamps(0, 10.9);
+    expect(ts109).toHaveLength(24);
+    expect(ts109.filter((t) => t <= 2.0 + 1e-6)).toHaveLength(6);
+    expect(ts109.filter((t) => t >= 10.88 - 2.5 - 1e-6)).toHaveLength(8);
+
+    const ts60 = buildProbeTimestamps(0, 60.0);
+    expect(ts60).toHaveLength(24);
+    expect(ts60.filter((t) => t <= 2.0 + 1e-6)).toHaveLength(6);
+    expect(ts60.filter((t) => t >= 59.98 - 2.5 - 1e-6)).toHaveLength(8);
+  });
+
+  it('runs v2 probe() with leading/trailing dimmed scenes, detects static photo bg, and samples preview at autoTrimStartSec', async () => {
+    const width = 180;
+    const topChromeH = 28;
+    const activeBandH = 220;
+    const bottomChromeH = 24;
+
+    const wallpaper = new Uint8Array(width * activeBandH * 4);
+    for (let y = 0; y < activeBandH; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        const grad = Math.floor((y * 130) / activeBandH);
+        const wave = ((x * 11 + y * 5) % 48) - 24;
+        wallpaper[idx] = Math.max(20, Math.min(220, 65 + grad + wave));
+        wallpaper[idx + 1] = Math.max(20, Math.min(220, 80 + grad - Math.floor(wave / 2)));
+        wallpaper[idx + 2] = Math.max(20, Math.min(220, 105 + grad + Math.floor(wave / 3)));
+        wallpaper[idx + 3] = 255;
+      }
+    }
+
+    const renderPhotoBand = (scrollY: number): Uint8Array => {
+      const band = new Uint8Array(wallpaper);
+      const cardPitch = 110;
+      const cardH = 38;
+      for (let y = 0; y < activeBandH; y++) {
+        const docY = scrollY + y;
+        const cardId = Math.floor(docY / cardPitch);
+        const localY = docY % cardPitch;
+        if (localY >= cardH) continue;
+        const cardW = Math.floor((width * (40 + ((cardId * 31) % 22))) / 100);
+        const x0 = 20 + ((cardId * 23) % Math.max(1, width - cardW - 40));
+        for (let x = x0; x < Math.min(width - 10, x0 + cardW); x++) {
+          const idx = (y * width + x) * 4;
+          const isText =
+            localY >= 10 && localY <= 28 && (((Math.floor(x / 4) * 13) ^ (cardId * 41)) & 3) < 2;
+          if (isText) {
+            band[idx] = 16;
+            band[idx + 1] = 20;
+            band[idx + 2] = 26;
+          } else {
+            band[idx] = 248;
+            band[idx + 1] = 248;
+            band[idx + 2] = 252;
+          }
+          band[idx + 3] = 255;
+        }
+      }
+      return band;
+    };
+
+    // 10.0s video: leading [0..0.9s) dimmed Control Center, clean scrolling [1.0..8.6s],
+    // trailing [8.8..10.0s] dimmed "Stop Recording" sheet.
+    const frames: FakeFrameSpec[] = [];
+    for (let i = 0; i <= 25; i++) {
+      const t = Number((i * 0.4).toFixed(2));
+      const isLeading = t < 1.0;
+      const isTrailing = t >= 8.8;
+      frames.push({
+        timestampSec: t,
+        scrollY: Math.max(0, i - 2) * 35,
+        ...(isLeading ? { dimFactor: 0.35, topOverlay: true } : {}),
+        ...(isTrailing ? { dimFactor: 0.35, bottomSheet: true } : {}),
+      });
+    }
+
+    const sys = new FakeOpfsSystem();
+    const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'v2-probe-trim' }));
+    const decoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames,
+      durationSec: 10.0,
+      renderBandOverride: renderPhotoBand,
+    });
+    const pipeline = new StitchPipeline({
+      opfs,
+      openDecoder: async () => decoder,
+      wasm: createRealWasmBackend(wasmModule),
+      yieldFn: async () => {},
+    });
+
+    try {
+      const probeRes = await pipeline.probe(new File([new Uint8Array([1])], 'iphone.mov'), () => false);
+
+      expect(probeRes.autoTrimStartSec).toBeGreaterThan(0.5);
+      expect(probeRes.autoTrimEndSec).toBeLessThan(9.0);
+      expect(probeRes.trimStartReason).not.toBe('none');
+      expect(probeRes.trimEndReason).toBe('globalDimming');
+      expect(probeRes.autoCropTop).toBe(topChromeH);
+      expect(probeRes.autoCropBottom).toBe(topChromeH + activeBandH);
+      expect(probeRes.chromeTopStopReason?.y).toBe(topChromeH);
+      expect(probeRes.chromeBottomStopReason?.y).toBe(topChromeH + activeBandH - 1);
+      expect(probeRes.probePairs.some((p) => p.isSceneCut)).toBe(true);
+      expect(probeRes.staticBackground.detected).toBe(true);
+      expect(probeRes.staticBackground.bgSpatialStd).toBeGreaterThanOrEqual(6.0);
+
+      // Initial CropEditor preview MUST be sampled at autoTrimStartSec (not 0)!
+      expect(decoder.sampleAtTimestamps).toEqual([probeRes.autoTrimStartSec]);
+
+      // ProbeResultEvent MUST NOT expose raw StaticBgLuma buffers.
+      expect('bgLuma' in probeRes).toBe(false);
+      expect('inlierMask' in probeRes).toBe(false);
+      expect('bgLuma' in probeRes.staticBackground).toBe(false);
+      expect('inlierMask' in probeRes.staticBackground).toBe(false);
+    } finally {
+      await pipeline.dispose();
+    }
+  });
+
+  it('stitches Crossfade, Mirror, and Solid modes with OPFS bg cleanup, sub-timings, crop-aware staticBg, reencode isolation, and <3 moving frames fail-fast', async () => {
+    const width = 160;
+    const topChromeH = 24;
+    const activeBandH = 220;
+    const bottomChromeH = 20;
+
+    const wallpaper = new Uint8Array(width * activeBandH * 4);
+    for (let y = 0; y < activeBandH; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        const grad = Math.floor((y * 130) / activeBandH);
+        const wave = ((x * 11 + y * 5) % 48) - 24;
+        wallpaper[idx] = Math.max(15, Math.min(215, 50 + grad + wave));
+        wallpaper[idx + 1] = Math.max(15, Math.min(215, 65 + grad - Math.floor(wave / 2)));
+        wallpaper[idx + 2] = Math.max(15, Math.min(215, 90 + grad + Math.floor(wave / 3)));
+        wallpaper[idx + 3] = 255;
+      }
+    }
+
+    const renderPhotoBand = (scrollY: number): Uint8Array => {
+      const band = new Uint8Array(wallpaper);
+      const cardPitch = 110;
+      const cardH = 38;
+      for (let y = 0; y < activeBandH; y++) {
+        const docY = scrollY + y;
+        const cardId = Math.floor(docY / cardPitch);
+        const localY = docY % cardPitch;
+        if (localY >= cardH) continue;
+        const cardW = Math.floor((width * (40 + ((cardId * 31) % 22))) / 100);
+        const x0 = 20 + ((cardId * 23) % Math.max(1, width - cardW - 40));
+        for (let x = x0; x < Math.min(width - 10, x0 + cardW); x++) {
+          const idx = (y * width + x) * 4;
+          const isText =
+            localY >= 10 && localY <= 28 && (((Math.floor(x / 4) * 13) ^ (cardId * 41)) & 3) < 2;
+          if (isText) {
+            band[idx] = 14;
+            band[idx + 1] = 18;
+            band[idx + 2] = 24;
+          } else {
+            band[idx] = 248;
+            band[idx + 1] = 248;
+            band[idx + 2] = 252;
+          }
+          band[idx + 3] = 255;
+        }
+      }
+      return band;
+    };
+
+    const frames: FakeFrameSpec[] = [
+      { timestampSec: 0.0, scrollY: 0 },
+      { timestampSec: 0.25, scrollY: 0 },
+      { timestampSec: 0.5, scrollY: 55 },
+      { timestampSec: 0.75, scrollY: 110 },
+      { timestampSec: 1.0, scrollY: 165 },
+      { timestampSec: 1.25, scrollY: 220 },
+      { timestampSec: 1.5, scrollY: 275 },
+      { timestampSec: 1.75, scrollY: 330 },
+    ];
+
+    const sys = new FakeOpfsSystem();
+    const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'bg-modes' }));
+    const decoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames,
+      durationSec: 2.0,
+      renderBandOverride: renderPhotoBand,
+    });
+    let fakeClock = 100;
+    const pipeline = new StitchPipeline({
+      opfs,
+      openDecoder: async () => decoder,
+      wasm: createRealWasmBackend(wasmModule),
+      nowMs: () => {
+        fakeClock += 1;
+        return fakeClock;
+      },
+      yieldFn: async () => {},
+    });
+
+    try {
+      const probeRes = await pipeline.probe(new File([new Uint8Array([1])], 'bg.mov'), () => false);
+      expect(probeRes.staticBackground.detected).toBe(true);
+
+      // Invalid backgroundMode fails fast with INVALID_CONFIG.
+      await expectPipelineError(
+        pipeline.stitch(
+          {
+            cropTop: probeRes.autoCropTop,
+            cropBottom: probeRes.autoCropBottom,
+            trimStartSec: 0,
+            trimEndSec: 2.0,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: 'invalid' as unknown as BackgroundMode,
+          },
+          () => false,
+        ),
+        'INVALID_CONFIG',
+      );
+
+      for (const mode of ['crossfade', 'mirror', 'solid'] as const) {
+        const res = await pipeline.stitch(
+          {
+            cropTop: topChromeH + 8, // manual crop edit tested against analyzeStaticBgCrop
+            cropBottom: topChromeH + activeBandH - 8,
+            trimStartSec: 0,
+            trimEndSec: 2.0,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: mode,
+          },
+          () => false,
+        );
+
+        expect(res.stitch.backgroundMode).toBe(mode);
+        expect(res.stitch.staticBackground.detected).toBe(true);
+        expect(res.stitch.stitchedWidth).toBe(width);
+        expect(res.stitch.stitchedHeight).toBe(topChromeH + activeBandH + bottomChromeH + 330);
+        expect(res.stitch.stats.gapCount).toBe(0);
+
+        // Sub-timings must all be finite and non-negative, with opfsWriteMs > 0 via TimedSyncAccessHandle!
+        const bd = res.stitch.stitchBreakdown;
+        expect(Number.isFinite(bd.decodeDrawMs) && bd.decodeDrawMs >= 0).toBe(true);
+        expect(Number.isFinite(bd.getImageDataMs) && bd.getImageDataMs >= 0).toBe(true);
+        expect(Number.isFinite(bd.wasmMatchMs) && bd.wasmMatchMs >= 0).toBe(true);
+        expect(Number.isFinite(bd.opfsWriteMs) && bd.opfsWriteMs > 0).toBe(true);
+
+        // Both probe_bg.rgb and bg_median.rgb MUST be deleted after Stage 1 (only strips.rgb + output-* remain)!
+        expect(sys.hasAnyOpenSyncHandles()).toBe(false);
+        expect(sys.readFileBytes(`jobs/bg-modes/${OPFS_BG_PROBE_FILENAME}`)).toBeNull();
+        expect(sys.readFileBytes(`jobs/bg-modes/${OPFS_BG_MEDIAN_FILENAME}`)).toBeNull();
+        expect(sys.listDir('jobs/bg-modes')).toEqual([res.encode.opfsFilename, 'strips.rgb']);
+      }
+
+      // After Solid mode stitch, poison decoder and prove reencode() STILL never touches the decoder!
+      decoder.faults.throwOnAnyCall = new Error(
+        'BUG: decoder was invoked during reencode after Solid stitch!',
+      );
+      const jpgOut = await pipeline.encode(
+        { exportFormat: 'jpeg', jpegQuality: 88, scalePreset: 'half' },
+        () => false,
+      );
+      expect(jpgOut.mimeType).toBe('image/jpeg');
+      expect(sys.hasAnyOpenSyncHandles()).toBe(false);
+      decoder.faults.throwOnAnyCall = undefined;
+
+      // QuotaExceededError during probe_bg.rgb / bg_median.rgb write fails fast with zero stray OPFS files!
+      for (const failFilename of [OPFS_BG_PROBE_FILENAME, OPFS_BG_MEDIAN_FILENAME]) {
+        sys.faults.failWriteByFilename = new Map([
+          [failFilename, new DOMException('OPFS quota full', 'QuotaExceededError')],
+        ]);
+        await expectPipelineError(
+          pipeline.stitch(
+            {
+              cropTop: topChromeH,
+              cropBottom: topChromeH + activeBandH,
+              trimStartSec: 0,
+              trimEndSec: 2.0,
+              exportFormat: 'png',
+              jpegQuality: 85,
+              scalePreset: 'full',
+              backgroundMode: 'mirror',
+            },
+            () => false,
+          ),
+          'STORAGE_QUOTA_EXCEEDED',
+        );
+        expect(sys.hasAnyOpenSyncHandles()).toBe(false);
+        expect(sys.listDir('jobs/bg-modes')).toEqual([]);
+      }
+      sys.faults.failWriteByFilename = undefined;
+    } finally {
+      await pipeline.dispose();
+    }
+
+    // Separate video with only 2 distinct moving positions -> Mirror & Solid fail fast with
+    // INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND and leave zero stray OPFS files!
+    const fewSys = new FakeOpfsSystem();
+    const fewOpfs = await OpfsJobManager.create(
+      fewSys.createEnvironment({ jobId: 'bg-few-moving' }),
+    );
+    const fewDecoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames: [
+        { timestampSec: 0.0, scrollY: 0 },
+        { timestampSec: 0.5, scrollY: 0 },
+        { timestampSec: 1.0, scrollY: 90 },
+        { timestampSec: 1.5, scrollY: 90 },
+      ],
+      durationSec: 2.0,
+      renderBandOverride: renderPhotoBand,
+    });
+    const fewPipeline = new StitchPipeline({
+      opfs: fewOpfs,
+      openDecoder: async () => fewDecoder,
+      wasm: createRealWasmBackend(wasmModule),
+      yieldFn: async () => {},
+    });
+
+    try {
+      await fewPipeline.probe(new File([new Uint8Array([1])], 'few.mov'), () => false);
+      for (const mode of ['mirror', 'solid'] as const) {
+        await expectPipelineError(
+          fewPipeline.stitch(
+            {
+              cropTop: topChromeH,
+              cropBottom: topChromeH + activeBandH,
+              trimStartSec: 0,
+              trimEndSec: 2.0,
+              exportFormat: 'png',
+              jpegQuality: 85,
+              scalePreset: 'full',
+              backgroundMode: mode,
+            },
+            () => false,
+          ),
+          'INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND',
+        );
+        expect(fewSys.hasAnyOpenSyncHandles()).toBe(false);
+        expect(fewSys.listDir('jobs/bg-few-moving')).toEqual([]);
+      }
+    } finally {
+      await fewPipeline.dispose();
+    }
+  });
+
+  it('cleans up probe_bg.rgb on mid-sampleActiveBandsAt cancellation and clamps bg candidate timestamps to firstTimestampSec', async () => {
+    const sys = new FakeOpfsSystem();
+    const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'bg-cancel-offset' }));
+    let cancelled = false;
+
+    const decoder = new FakeScrollingDecoder({
+      firstTimestampSec: 0.6,
+      durationSec: 2.6,
+      frames: [
+        { timestampSec: 0.6, scrollY: 0 },
+        { timestampSec: 1.0, scrollY: 40 },
+        { timestampSec: 1.4, scrollY: 80 },
+        { timestampSec: 1.8, scrollY: 120 },
+        { timestampSec: 2.2, scrollY: 160 },
+      ],
+      faults: {
+        cancelOnSampleActiveBandsIndex: {
+          index: 2,
+          onTrigger: () => {
+            cancelled = true;
+          },
+        },
+      },
+    });
+    const pipeline = new StitchPipeline({
+      opfs,
+      openDecoder: async () => decoder,
+      wasm: createRealWasmBackend(wasmModule),
+      yieldFn: async () => {},
+    });
+
+    try {
+      await pipeline.probe(new File([new Uint8Array([1])], 'offset.mov'), () => false);
+
+      // 1. Mid-sampleActiveBandsAt cancellation in Mirror & Solid deletes probe_bg.rgb with zero leaked handles.
+      for (const mode of ['mirror', 'solid'] as const) {
+        cancelled = false;
+        await expectPipelineError(
+          pipeline.stitch(
+            {
+              cropTop: 32,
+              cropBottom: 216,
+              trimStartSec: 0.0, // earlier than firstTimestampSec=0.6
+              trimEndSec: 2.6,
+              exportFormat: 'png',
+              jpegQuality: 85,
+              scalePreset: 'full',
+              backgroundMode: mode,
+            },
+            () => cancelled,
+          ),
+          'CANCELLED',
+        );
+        expect(sys.hasAnyOpenSyncHandles()).toBe(false);
+        expect(sys.listDir('jobs/bg-cancel-offset')).toEqual([]);
+        expect(decoder.lastBgCandidateTimestamps.length).toBeGreaterThan(0);
+        for (const ts of decoder.lastBgCandidateTimestamps) {
+          expect(ts).toBeGreaterThanOrEqual(0.6);
+          expect(ts).toBeLessThan(2.6);
+        }
+      }
+    } finally {
+      await pipeline.dispose();
+    }
+  });
+
+  it('invalidates cached StaticBgLuma when probing a second non-static video or when a subsequent probe fails', async () => {
+    const width = 160;
+    const topChromeH = 24;
+    const activeBandH = 220;
+    const bottomChromeH = 20;
+
+    const wallpaper = new Uint8Array(width * activeBandH * 4);
+    for (let y = 0; y < activeBandH; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        const grad = Math.floor((y * 130) / activeBandH);
+        const wave = ((x * 11 + y * 5) % 48) - 24;
+        wallpaper[idx] = Math.max(15, Math.min(215, 50 + grad + wave));
+        wallpaper[idx + 1] = Math.max(15, Math.min(215, 65 + grad - Math.floor(wave / 2)));
+        wallpaper[idx + 2] = Math.max(15, Math.min(215, 90 + grad + Math.floor(wave / 3)));
+        wallpaper[idx + 3] = 255;
+      }
+    }
+
+    const renderPhotoBand = (scrollY: number): Uint8Array => {
+      const band = new Uint8Array(wallpaper);
+      for (let y = 0; y < activeBandH; y++) {
+        const docY = scrollY + y;
+        if (docY % 110 >= 36) continue;
+        for (let x = 24; x < width - 24; x++) {
+          const idx = (y * width + x) * 4;
+          band[idx] = 248;
+          band[idx + 1] = 248;
+          band[idx + 2] = 252;
+          band[idx + 3] = 255;
+        }
+      }
+      return band;
+    };
+
+    const frames: FakeFrameSpec[] = [
+      { timestampSec: 0.0, scrollY: 0 },
+      { timestampSec: 0.25, scrollY: 45 },
+      { timestampSec: 0.5, scrollY: 90 },
+      { timestampSec: 0.75, scrollY: 135 },
+      { timestampSec: 1.0, scrollY: 180 },
+      { timestampSec: 1.25, scrollY: 225 },
+    ];
+
+    const staticPhotoDecoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames,
+      durationSec: 1.5,
+      renderBandOverride: renderPhotoBand,
+    });
+    const normalScrollingDecoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames,
+      durationSec: 1.5,
+    });
+    const failingProbeDecoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames,
+      durationSec: 1.5,
+      faults: { overrideProbeSampleCount: 1 },
+    });
+
+    let activeDecoder: FakeScrollingDecoder = staticPhotoDecoder;
+    let analyzeCropCalls = 0;
+    const realWasm = createRealWasmBackend(wasmModule);
+    const spyWasm: WasmBackend = {
+      ...realWasm,
+      analyzeStaticBgCrop: (...args) => {
+        analyzeCropCalls += 1;
+        return realWasm.analyzeStaticBgCrop(...args);
+      },
+    };
+
+    const sys = new FakeOpfsSystem();
+    const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'bg-cache-inval' }));
+    const pipeline = new StitchPipeline({
+      opfs,
+      openDecoder: async () => activeDecoder,
+      wasm: spyWasm,
+      yieldFn: async () => {},
+    });
+
+    try {
+      // 1. Probe static photo bg video -> detected === true.
+      const p1 = await pipeline.probe(new File([new Uint8Array([1])], 'photo.mov'), () => false);
+      expect(p1.staticBackground.detected).toBe(true);
+      const s1 = await pipeline.stitch(
+        {
+          cropTop: topChromeH,
+          cropBottom: topChromeH + activeBandH,
+          trimStartSec: 0,
+          trimEndSec: 1.5,
+          exportFormat: 'png',
+          jpegQuality: 85,
+          scalePreset: 'full',
+          backgroundMode: 'crossfade',
+        },
+        () => false,
+      );
+      expect(s1.stitch.staticBackground.detected).toBe(true);
+      expect(analyzeCropCalls).toBe(1);
+
+      // 2. Probe a second normal scrolling video of identical dimensions -> cache replaced, detected === false!
+      activeDecoder = normalScrollingDecoder;
+      const p2 = await pipeline.probe(new File([new Uint8Array([2])], 'normal.mov'), () => false);
+      expect(p2.staticBackground.detected).toBe(false);
+      const s2 = await pipeline.stitch(
+        {
+          cropTop: topChromeH,
+          cropBottom: topChromeH + activeBandH,
+          trimStartSec: 0,
+          trimEndSec: 1.5,
+          exportFormat: 'png',
+          jpegQuality: 85,
+          scalePreset: 'full',
+          backgroundMode: 'crossfade',
+        },
+        () => false,
+      );
+      expect(s2.stitch.staticBackground.detected).toBe(false);
+      expect(analyzeCropCalls).toBe(2);
+
+      // 3. Re-probe static photo bg video, then run a failing probe -> cachedStaticBg & retainedFile cleared!
+      activeDecoder = staticPhotoDecoder;
+      const p3 = await pipeline.probe(new File([new Uint8Array([3])], 'photo2.mov'), () => false);
+      expect(p3.staticBackground.detected).toBe(true);
+
+      activeDecoder = failingProbeDecoder;
+      await expectPipelineError(
+        pipeline.probe(new File([new Uint8Array([4])], 'broken.mov'), () => false),
+        'UNSUPPORTED_MEDIA',
+      );
+      expect(pipeline.hasRetainedMedia()).toBe(false);
+      await expectPipelineError(
+        pipeline.stitch(
+          {
+            cropTop: topChromeH,
+            cropBottom: topChromeH + activeBandH,
+            trimStartSec: 0,
+            trimEndSec: 1.5,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: 'crossfade',
+          },
+          () => false,
+        ),
+        'UNSUPPORTED_MEDIA',
+      );
+    } finally {
+      await pipeline.dispose();
+    }
+  });
+
+  it('computes exact deterministic stitchBreakdown sub-timings via TimedSyncAccessHandle', async () => {
+    const sys = new FakeOpfsSystem();
+    const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'exact-timings' }));
+
+    let clockMs = 0;
+    const decoder = new FakeScrollingDecoder({
+      frames: [
+        { timestampSec: 0.0, scrollY: 0 },
+        { timestampSec: 0.25, scrollY: 40 },
+        { timestampSec: 0.5, scrollY: 80 },
+      ],
+      faults: {
+        overrideStreamTimingsMs: {
+          decodeDrawMs: 42.5,
+          getImageDataMs: 17.25,
+        },
+      },
+    });
+
+    // Wrap real backend's probe/encode while using a deterministic timed stitch session to verify
+    // exact wasmMatchMs = max(0, totalWasmMs - opfsWriteMs) arithmetic.
+    const realWasm = createRealWasmBackend(wasmModule);
+    const timedWasm: WasmBackend = {
+      ...realWasm,
+      createStitchSession: (stripHandle) => {
+        // createStitchSession: 5ms compute + 1 OPFS write (4ms)
+        clockMs += 5;
+        stripHandle.write(new Uint8Array([1, 2, 3, 4]), { at: 0 });
+        return {
+          pushInitialFrameRgba: () => {
+            clockMs += 10; // 10ms pure WASM compute
+            stripHandle.write(new Uint8Array([5, 6]), { at: 4 });
+          },
+          pushActiveBandRgba: () => {
+            clockMs += 15; // 15ms pure WASM compute per frame (2 frames -> 30ms)
+            stripHandle.write(new Uint8Array([7, 8]), { at: 6 });
+            return 'Committed';
+          },
+          currentOutputHeight: () => 320,
+          finalizeRgba: () => {
+            clockMs += 8; // 8ms pure WASM compute
+            stripHandle.flush();
+            return {
+              stitchedWidth: 120,
+              stitchedHeight: 320,
+              seams: [],
+              trace: [],
+              stats: {
+                framesProcessed: 3,
+                framesSkipped: 0,
+                confidentMatches: 2,
+                gapCount: 0,
+                upwardCorrections: 0,
+                outputWidth: 120,
+                outputHeight: 320,
+                stripBytesWritten: 8,
+                meanConfidence: 0.99,
+              },
+            };
+          },
+          free: () => {},
+        };
+      },
+      createPngEncodeJob: () => ({
+        step: () => ({ rowsWritten: 320, totalRows: 320, done: true }),
+        finish: () => ({ width: 120, height: 320, bytesWritten: 64 }),
+        abort: () => {},
+        free: () => {},
+      }),
+    };
+
+    // Advance fake clock by exactly 4ms on every underlying SyncAccessHandle write/flush!
+    const origOpenStrip = opfs.openStripHandle.bind(opfs);
+    opfs.openStripHandle = async (opts) => {
+      const h = await origOpenStrip(opts);
+      const rawWrite = h.write.bind(h);
+      const rawFlush = h.flush.bind(h);
+      h.write = (buf, o) => {
+        clockMs += 4;
+        return rawWrite(buf, o);
+      };
+      h.flush = () => {
+        clockMs += 2;
+        return rawFlush();
+      };
+      return h;
+    };
+
+    const pipeline = new StitchPipeline({
+      opfs,
+      openDecoder: async () => decoder,
+      wasm: timedWasm,
+      nowMs: () => clockMs,
+      yieldFn: async () => {},
+    });
+
+    try {
+      await pipeline.probe(new File([new Uint8Array([1])], 'timed.mov'), () => false);
+      const run = await pipeline.stitch(
+        {
+          cropTop: 32,
+          cropBottom: 216,
+          trimStartSec: 0,
+          trimEndSec: decoder.durationSec,
+          exportFormat: 'png',
+          jpegQuality: 85,
+          scalePreset: 'full',
+          backgroundMode: 'crossfade',
+        },
+        () => false,
+      );
+
+      // Exact expected accounting:
+      // - 4 writes × 4ms = 16ms + 1 flush × 2ms = 2ms => opfsWriteMs === 18
+      // - Pure WASM compute: 5 (init) + 10 (frame0) + 2*15 (frame1..2) + 8 (finalize) = 53ms
+      // - totalWasmMs = 53 + 18 = 71ms => wasmMatchMs = 71 - 18 = 53ms!
+      expect(run.stitch.stitchBreakdown).toEqual({
+        decodeDrawMs: 42.5,
+        getImageDataMs: 17.25,
+        opfsWriteMs: 18,
+        wasmMatchMs: 53,
+      });
     } finally {
       await pipeline.dispose();
     }

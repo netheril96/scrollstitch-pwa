@@ -54,6 +54,10 @@ function mapErrorCodeToMessage(code: ErrorCode): string {
       return 'The stitch session was already finalized.';
     case 'ENCODE_ERROR':
       return 'Failed to encode the output image. Try switching format or export scale.';
+    case 'INVALID_CONFIG':
+      return 'Invalid stitching configuration was provided. Please check your settings and try again.';
+    case 'INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND':
+      return 'Mirror and Solid background modes require at least 3 distinct scrolling frames to extract the background. Try Crossfade mode or widen the trim range.';
     case 'CANCELLED':
       return 'Operation cancelled.';
     case 'INTERNAL_ERROR':

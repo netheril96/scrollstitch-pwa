@@ -66,6 +66,19 @@ function makeDummyStitchComplete(): StitchCompleteEvent {
       stripBytesWritten: 158432,
       meanConfidence: 0.99,
     },
+    staticBackground: {
+      detected: false,
+      coverageFraction: 0,
+      bgSpatialStd: 0,
+      foregroundFraction: 1,
+    },
+    backgroundMode: 'crossfade',
+    stitchBreakdown: {
+      decodeDrawMs: 8,
+      getImageDataMs: 3,
+      wasmMatchMs: 6,
+      opfsWriteMs: 3,
+    },
     opfsStripBytes: 158432,
     wasmMemoryBytes: 65536,
     probeMs: 5,
@@ -84,6 +97,19 @@ function makeFakePipeline(overrides: Partial<WorkerPipelineLike> = {}): WorkerPi
       autoCropBottom: 216,
       movingPairs: 5,
       totalPairs: 5,
+      autoTrimStartSec: 0,
+      autoTrimEndSec: 1.5,
+      trimStartReason: 'none',
+      trimEndReason: 'none',
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      probePairs: [],
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
       previewRgba: new Uint8Array([1, 2, 3, 255]),
       previewWidth: 1,
       previewHeight: 1,
@@ -239,6 +265,7 @@ describe('WorkerCoordinator', () => {
       exportFormat: 'png',
       jpegQuality: 85,
       scalePreset: 'full',
+      backgroundMode: 'crossfade',
     });
     await stitchStarted.promise;
 
@@ -371,6 +398,7 @@ describe('WorkerCoordinator', () => {
       exportFormat: 'png',
       jpegQuality: 85,
       scalePreset: 'full',
+      backgroundMode: 'mirror',
     });
     await stitchStarted.promise;
 
@@ -439,5 +467,51 @@ describe('WorkerCoordinator', () => {
     const postGrowRes = toOwnedTransferable(postGrowView, wasmMem);
     expect(postGrowRes.transfer[0]).not.toBe(wasmMem.buffer);
     expect(postGrowRes.view[0]).toBe(0xcd);
+  });
+
+  it('forwards backgroundMode in stitch requests to the underlying pipeline', async () => {
+    const receivedModes: string[] = [];
+    const events: WorkerEvent[] = [];
+
+    const fakePipeline = makeFakePipeline({
+      stitch: async (params, _isCancelled, _onProgress, onStitchComplete) => {
+        receivedModes.push(params.backgroundMode);
+        const stitch: StitchCompleteEvent = {
+          ...makeDummyStitchComplete(),
+          backgroundMode: params.backgroundMode,
+        };
+        onStitchComplete?.(stitch);
+        return { stitch, encode: makeDummyEncodeComplete(1) };
+      },
+    });
+
+    const coordinator = new WorkerCoordinator({
+      initPipeline: async () => fakePipeline,
+      postMessage: (ev) => events.push(ev),
+    });
+
+    coordinator.handleMessage({ type: 'init' });
+    await coordinator.whenIdle();
+
+    for (const mode of ['crossfade', 'mirror', 'solid'] as const) {
+      coordinator.handleMessage({
+        type: 'stitch',
+        cropTop: 32,
+        cropBottom: 216,
+        trimStartSec: 0,
+        trimEndSec: 1.5,
+        exportFormat: 'png',
+        jpegQuality: 85,
+        scalePreset: 'full',
+        backgroundMode: mode,
+      });
+    }
+    await coordinator.whenIdle();
+
+    expect(receivedModes).toEqual(['crossfade', 'mirror', 'solid']);
+    const stitchCompletes = events.filter(
+      (ev): ev is StitchCompleteEvent => ev.type === 'stitchComplete',
+    );
+    expect(stitchCompletes.map((e) => e.backgroundMode)).toEqual(['crossfade', 'mirror', 'solid']);
   });
 });

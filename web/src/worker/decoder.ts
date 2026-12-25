@@ -28,6 +28,12 @@ import {
 
 const YIELD_FRAME_INTERVAL = 4;
 
+function defaultNowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 function toSafeMicrosecondTimestamp(timestampSec: number): number {
   if (!Number.isFinite(timestampSec) || timestampSec <= 0) {
     return 0;
@@ -88,6 +94,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
   private readonly sink: VideoSampleSink;
   private readonly canvas: OffscreenCanvas;
   private readonly ctx: OffscreenCanvasRenderingContext2D;
+  private readonly nowMs: () => number;
   private previewCanvas: OffscreenCanvas | null = null;
   private previewCtx: OffscreenCanvasRenderingContext2D | null = null;
   private disposed = false;
@@ -101,6 +108,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
     height: number,
     durationSec: number,
     firstTimestampSec: number,
+    nowMs: () => number,
   ) {
     this.input = input;
     this.sink = sink;
@@ -110,9 +118,13 @@ export class MediabunnyDecoderSession implements MediaDecoder {
     this.height = height;
     this.durationSec = durationSec;
     this.firstTimestampSec = firstTimestampSec;
+    this.nowMs = nowMs;
   }
 
-  static async open(file: File): Promise<MediabunnyDecoderSession> {
+  static async open(
+    file: File,
+    nowMs: () => number = defaultNowMs,
+  ): Promise<MediabunnyDecoderSession> {
     if (typeof OffscreenCanvas === 'undefined') {
       throw new PipelineError(
         'UNSUPPORTED_BROWSER',
@@ -190,6 +202,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
         height,
         durationSec,
         Number.isFinite(firstTimestampSec) ? Math.max(0, firstTimestampSec) : 0,
+        nowMs,
       );
     } catch (err) {
       if (canvas !== null) {
@@ -263,6 +276,73 @@ export class MediabunnyDecoderSession implements MediaDecoder {
     return sampleCount;
   }
 
+  async sampleActiveBandsAt(
+    timestampsSec: readonly number[],
+    cropBand: CropBandSelection,
+    onBand: (rgba: Uint8Array, index: number, timestampSec: number) => boolean | void,
+    isCancelled: () => boolean,
+  ): Promise<number> {
+    this.assertNotDisposed('stitch');
+
+    const activeBandHeight = cropBand.bottom - cropBand.top;
+    const iter = this.sink.samplesAtTimestamps(timestampsSec);
+    let sampleCount = 0;
+
+    try {
+      while (true) {
+        if (isCancelled()) {
+          throw new PipelineError('CANCELLED', 'stitch', 'Background sampling cancelled');
+        }
+
+        const next = await iter.next();
+        if (next.done) {
+          break;
+        }
+
+        const sample = next.value;
+        if (sample === null) {
+          continue;
+        }
+
+        let keepGoing = true;
+        try {
+          if (isCancelled()) {
+            throw new PipelineError('CANCELLED', 'stitch', 'Background sampling cancelled');
+          }
+          this.assertSampleDimensions(sample, 'stitch');
+          sample.draw(this.ctx, 0, 0, this.width, this.height);
+          const bandImg = this.ctx.getImageData(0, cropBand.top, this.width, activeBandHeight);
+          const rgba = new Uint8Array(
+            bandImg.data.buffer,
+            bandImg.data.byteOffset,
+            bandImg.data.byteLength,
+          );
+          const decision = onBand(rgba, sampleCount, sample.timestamp);
+          if (decision === false) {
+            keepGoing = false;
+          }
+          sampleCount += 1;
+        } finally {
+          sample.close();
+        }
+
+        if (!keepGoing) {
+          break;
+        }
+
+        if (sampleCount % YIELD_FRAME_INTERVAL === 0) {
+          await yieldToMacrotask();
+        }
+      }
+    } catch (err) {
+      throw wrapDecodeError(err, 'stitch');
+    } finally {
+      await iter.return?.().catch(() => {});
+    }
+
+    return sampleCount;
+  }
+
   async sampleAt(
     timestampSec: number,
     maxPreviewWidth: number = DEFAULT_PREVIEW_MAX_WIDTH,
@@ -321,6 +401,8 @@ export class MediabunnyDecoderSession implements MediaDecoder {
     const endArg = trimEndSec >= this.durationSec - 1e-6 ? undefined : trimEndSec;
     const iter = this.sink.samples(trimStartSec, endArg);
     let frameCount = 0;
+    let decodeDrawMs = 0;
+    let getImageDataMs = 0;
 
     try {
       while (true) {
@@ -328,7 +410,9 @@ export class MediabunnyDecoderSession implements MediaDecoder {
           throw new PipelineError('CANCELLED', 'stitch', 'Stitch cancelled');
         }
 
+        const tNext0 = this.nowMs();
         const next = await iter.next();
+        decodeDrawMs += Math.max(0, this.nowMs() - tNext0);
         if (next.done) {
           break;
         }
@@ -345,9 +429,12 @@ export class MediabunnyDecoderSession implements MediaDecoder {
           }
 
           this.assertSampleDimensions(sample, 'stitch');
+          const tDraw0 = this.nowMs();
           sample.draw(this.ctx, 0, 0, this.width, this.height);
+          decodeDrawMs += Math.max(0, this.nowMs() - tDraw0);
 
           isInitial = frameCount === 0;
+          const tRead0 = this.nowMs();
           if (isInitial) {
             const fullImg = this.ctx.getImageData(0, 0, this.width, this.height);
             rgba = new Uint8Array(
@@ -365,6 +452,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
             );
             frameHeight = activeBandHeight;
           }
+          getImageDataMs += Math.max(0, this.nowMs() - tRead0);
 
           timestampUs = toSafeMicrosecondTimestamp(sample.timestamp);
         } finally {
@@ -395,7 +483,9 @@ export class MediabunnyDecoderSession implements MediaDecoder {
       let bottomChromeRgba: Uint8Array | null = null;
       if (frameCount >= 2 && cropBand.bottom < this.height) {
         const bottomHeight = this.height - cropBand.bottom;
+        const tBot0 = this.nowMs();
         const bottomImg = this.ctx.getImageData(0, cropBand.bottom, this.width, bottomHeight);
+        getImageDataMs += Math.max(0, this.nowMs() - tBot0);
         bottomChromeRgba = new Uint8Array(
           bottomImg.data.buffer,
           bottomImg.data.byteOffset,
@@ -403,7 +493,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
         );
       }
 
-      return { frameCount, bottomChromeRgba };
+      return { frameCount, bottomChromeRgba, decodeDrawMs, getImageDataMs };
     } catch (err) {
       throw wrapDecodeError(err, 'stitch');
     } finally {

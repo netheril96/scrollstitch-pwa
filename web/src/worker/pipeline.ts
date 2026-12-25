@@ -6,25 +6,36 @@ import {
   PipelineError,
   getErrorMessage,
   getErrorName,
+  isBackgroundMode,
   normalizePipelineError,
+  type BackgroundMode,
+  type ChromeStopReason,
   type EncodeCompleteEvent,
   type ExportFormat,
   type FrameTraceSample,
   type OutputMimeType,
   type PipelineStage,
   type PreviewTileEvent,
+  type ProbePairMetrics,
   type ProbeResultEvent,
   type ProgressEvent,
   type ScalePreset,
   type SeamRecord,
+  type StaticBgSummary,
+  type StitchBreakdownMs,
   type StitchCompleteEvent,
   type StitchStats,
+  type TrimReason,
 } from '../protocol.ts';
 import type { OpfsJobManager, SyncAccessHandleLike } from './opfs.ts';
 
-export const DEFAULT_PROBE_SAMPLE_COUNT = 12;
+export const MAX_PROBE_SAMPLES = 24;
 export const DEFAULT_PREVIEW_MAX_WIDTH = 480;
 export const DEFAULT_PNG_STEP_ROWS = 256;
+export const BG_MEDIAN_MAX_CANDIDATES = 15;
+export const BG_MEDIAN_MAX_FRAMES = 9;
+const MIN_PROBE_SAMPLE_GAP_SEC = 0.08;
+const PROBE_END_SAFETY_MARGIN_SEC = 0.02;
 
 export function yieldToMacrotask(): Promise<void> {
   return new Promise((resolve) => {
@@ -64,6 +75,8 @@ export interface StreamFramesResult {
   readonly frameCount: number;
   /** Bottom chrome RGBA from the final valid frame when cropBottom < frameHeight; null otherwise. */
   readonly bottomChromeRgba: Uint8Array | null;
+  readonly decodeDrawMs: number;
+  readonly getImageDataMs: number;
 }
 
 export interface PreviewFrame {
@@ -82,6 +95,13 @@ export interface MediaDecoder {
   probeSamples(
     timestampsSec: readonly number[],
     onSample: (rgba: Uint8Array, index: number, timestampSec: number) => void,
+    isCancelled: () => boolean,
+  ): Promise<number>;
+
+  sampleActiveBandsAt(
+    timestampsSec: readonly number[],
+    cropBand: CropBandSelection,
+    onBand: (rgba: Uint8Array, index: number, timestampSec: number) => boolean | void,
     isCancelled: () => boolean,
   ): Promise<number>;
 
@@ -108,9 +128,51 @@ export interface WasmChromeDetectionResult {
   readonly totalPairs: number;
 }
 
+export interface WasmProbeV2Result {
+  readonly cropTop: number;
+  readonly cropBottom: number;
+  readonly frameHeight: number;
+  readonly movingPairs: number;
+  readonly totalPairs: number;
+  readonly autoTrimStartUs: number;
+  readonly autoTrimEndUs: number;
+  readonly trimStartReason: TrimReason;
+  readonly trimEndReason: TrimReason;
+  readonly chromeTopStopReason: ChromeStopReason | null | undefined;
+  readonly chromeBottomStopReason: ChromeStopReason | null | undefined;
+  readonly probePairs: ProbePairMetrics[];
+  readonly staticBg: StaticBgSummary;
+}
+
+export interface CachedStaticBgLuma {
+  readonly sourceWidth: number;
+  readonly dsWidth: number;
+  readonly height: number;
+  readonly movingPairs: number;
+  readonly bgLuma: Uint8Array;
+  readonly inlierMask: Uint8Array;
+}
+
 export interface WasmChromeProbeLike {
+  pushFrameRgbaAt(rgba: Uint8Array, timestampUs: number): void;
   pushFrameRgba(rgba: Uint8Array): void;
   detect(): WasmChromeDetectionResult;
+  detectV2(firstTsUs: number, durationUs: number): WasmProbeV2Result;
+  exportStaticBgLuma(): CachedStaticBgLuma;
+  free(): void;
+}
+
+export interface WasmBgMedianResult {
+  readonly width: number;
+  readonly height: number;
+  readonly frameCount: number;
+  readonly solidColorRgb: number[];
+}
+
+export interface WasmBgMedianBuilderLike {
+  pushCandidateFrameRgba(rgba: Uint8Array): boolean;
+  acceptedFrames(): number;
+  buildMedian(bgMedianHandle: SyncAccessHandleLike): WasmBgMedianResult;
   free(): void;
 }
 
@@ -159,6 +221,22 @@ export interface WasmPreviewTileResult {
 
 export interface WasmBackend {
   createChromeProbe(width: number, height: number): WasmChromeProbeLike;
+  analyzeStaticBgCrop(
+    bgLuma: Uint8Array,
+    inlierMask: Uint8Array,
+    sourceWidth: number,
+    frameHeight: number,
+    movingPairs: number,
+    cropTop: number,
+    cropBottom: number,
+  ): StaticBgSummary;
+  createBgMedianBuilder(
+    probeBgHandle: SyncAccessHandleLike,
+    width: number,
+    bandHeight: number,
+    maxFrames: number,
+    maxOpfsBytes: number,
+  ): WasmBgMedianBuilderLike;
   createStitchSession(
     stripHandle: SyncAccessHandleLike,
     width: number,
@@ -167,6 +245,10 @@ export interface WasmBackend {
     cropBottom: number,
     maxHeightPx: number,
     maxOpfsBytes: number,
+    backgroundMode: BackgroundMode,
+    staticBg: CachedStaticBgLuma | null,
+    bgMedianHandle: SyncAccessHandleLike | null,
+    solidRgb: Uint8Array | null,
   ): WasmStitchSessionLike;
   createPngEncodeJob(
     stripHandle: SyncAccessHandleLike,
@@ -194,15 +276,48 @@ export interface WasmBackend {
 /** Structural contract matching the generated `stitch_wasm.js` module exports. */
 export interface WasmModuleExportsLike {
   readonly WasmChromeProbe: new (width: number, height: number) => WasmChromeProbeLike;
-  readonly WasmStitchSession: new (
-    stripHandle: SyncAccessHandleLike,
-    width: number,
-    height: number,
+  readonly analyzeStaticBgCrop: (
+    bgLumaBytes: Uint8Array,
+    inlierMaskBytes: Uint8Array,
+    sourceWidth: number,
+    frameHeight: number,
+    movingPairs: number,
     cropTop: number,
     cropBottom: number,
-    maxHeightPx: number,
+  ) => StaticBgSummary;
+  readonly WasmBgMedianBuilder: new (
+    probeBgHandle: SyncAccessHandleLike,
+    width: number,
+    bandHeight: number,
+    maxFrames: number,
     maxOpfsBytes: number,
-  ) => WasmStitchSessionLike;
+  ) => WasmBgMedianBuilderLike;
+  readonly WasmStitchSession: {
+    new (
+      stripHandle: SyncAccessHandleLike,
+      width: number,
+      height: number,
+      cropTop: number,
+      cropBottom: number,
+      maxHeightPx: number,
+      maxOpfsBytes: number,
+    ): WasmStitchSessionLike;
+    newWithBackground(
+      stripHandle: SyncAccessHandleLike,
+      width: number,
+      height: number,
+      cropTop: number,
+      cropBottom: number,
+      maxHeightPx: number,
+      maxOpfsBytes: number,
+      backgroundMode: string,
+      staticBgLuma: Uint8Array | null | undefined,
+      staticBgInlierMask: Uint8Array | null | undefined,
+      staticBgMovingPairs: number,
+      bgMedianHandle?: SyncAccessHandleLike | null,
+      solidRgb?: Uint8Array | null,
+    ): WasmStitchSessionLike;
+  };
   readonly WasmPngEncodeJob: new (
     stripHandle: SyncAccessHandleLike,
     outHandle: SyncAccessHandleLike,
@@ -229,6 +344,26 @@ export interface WasmModuleExportsLike {
 export function createRealWasmBackend(mod: WasmModuleExportsLike): WasmBackend {
   return {
     createChromeProbe: (width, height) => new mod.WasmChromeProbe(width, height),
+    analyzeStaticBgCrop: (
+      bgLuma,
+      inlierMask,
+      sourceWidth,
+      frameHeight,
+      movingPairs,
+      cropTop,
+      cropBottom,
+    ) =>
+      mod.analyzeStaticBgCrop(
+        bgLuma,
+        inlierMask,
+        sourceWidth,
+        frameHeight,
+        movingPairs,
+        cropTop,
+        cropBottom,
+      ),
+    createBgMedianBuilder: (probeBgHandle, width, bandHeight, maxFrames, maxOpfsBytes) =>
+      new mod.WasmBgMedianBuilder(probeBgHandle, width, bandHeight, maxFrames, maxOpfsBytes),
     createStitchSession: (
       stripHandle,
       width,
@@ -237,8 +372,12 @@ export function createRealWasmBackend(mod: WasmModuleExportsLike): WasmBackend {
       cropBottom,
       maxHeightPx,
       maxOpfsBytes,
+      backgroundMode,
+      staticBg,
+      bgMedianHandle,
+      solidRgb,
     ) =>
-      new mod.WasmStitchSession(
+      mod.WasmStitchSession.newWithBackground(
         stripHandle,
         width,
         height,
@@ -246,6 +385,12 @@ export function createRealWasmBackend(mod: WasmModuleExportsLike): WasmBackend {
         cropBottom,
         maxHeightPx,
         maxOpfsBytes,
+        backgroundMode,
+        staticBg?.bgLuma ?? null,
+        staticBg?.inlierMask ?? null,
+        staticBg?.movingPairs ?? 0,
+        bgMedianHandle,
+        solidRgb,
       ),
     createPngEncodeJob: (stripHandle, outHandle, scalePreset, maxOutputBytes) =>
       new mod.WasmPngEncodeJob(stripHandle, outHandle, scalePreset, maxOutputBytes),
@@ -279,6 +424,7 @@ export interface StitchParams {
   readonly exportFormat: ExportFormat;
   readonly jpegQuality: number;
   readonly scalePreset: ScalePreset;
+  readonly backgroundMode: BackgroundMode;
 }
 
 export interface EncodeParams {
@@ -297,7 +443,6 @@ export interface StitchPipelineDeps {
   readonly maxStitchedHeightPx?: number;
   readonly maxOpfsBytes?: number;
   readonly pngStepRows?: number;
-  readonly probeSampleCount?: number;
   readonly yieldFn?: () => Promise<void>;
 }
 
@@ -306,17 +451,101 @@ export interface StitchRunResult {
   readonly encode: EncodeCompleteEvent;
 }
 
+class TimedSyncAccessHandle implements SyncAccessHandleLike {
+  private readonly inner: SyncAccessHandleLike;
+  private readonly nowMs: () => number;
+  private readonly onElapsed: (ms: number) => void;
+
+  constructor(
+    inner: SyncAccessHandleLike,
+    nowMs: () => number,
+    onElapsed: (ms: number) => void,
+  ) {
+    this.inner = inner;
+    this.nowMs = nowMs;
+    this.onElapsed = onElapsed;
+  }
+
+  read(buffer: Uint8Array, options?: { at?: number }): number {
+    const t0 = this.nowMs();
+    try {
+      return this.inner.read(buffer, options);
+    } finally {
+      this.onElapsed(Math.max(0, this.nowMs() - t0));
+    }
+  }
+
+  write(buffer: Uint8Array, options?: { at?: number }): number {
+    const t0 = this.nowMs();
+    try {
+      return this.inner.write(buffer, options);
+    } finally {
+      this.onElapsed(Math.max(0, this.nowMs() - t0));
+    }
+  }
+
+  getSize(): number {
+    const t0 = this.nowMs();
+    try {
+      return this.inner.getSize();
+    } finally {
+      this.onElapsed(Math.max(0, this.nowMs() - t0));
+    }
+  }
+
+  truncate(newSize: number): void {
+    const t0 = this.nowMs();
+    try {
+      this.inner.truncate(newSize);
+    } finally {
+      this.onElapsed(Math.max(0, this.nowMs() - t0));
+    }
+  }
+
+  flush(): void {
+    const t0 = this.nowMs();
+    try {
+      this.inner.flush();
+    } finally {
+      this.onElapsed(Math.max(0, this.nowMs() - t0));
+    }
+  }
+
+  close(): void {
+    this.inner.close();
+  }
+}
+
 function defaultNowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
     : Date.now();
 }
 
-function buildProbeTimestamps(
-  firstTimestampSec: number,
-  durationSec: number,
-  sampleCount: number,
-): number[] {
+function toSafeMicrosecondTimestamp(timestampSec: number): number {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) {
+    return 0;
+  }
+  const us = Math.round(timestampSec * 1_000_000);
+  if (!Number.isSafeInteger(us) || us < 0) {
+    return 0;
+  }
+  return us;
+}
+
+/**
+ * Generates denser start/end probe timestamps anchored at `firstTimestampSec` and strictly
+ * `< durationSec` (up to 6 leading, 10 middle, 8 trailing; sorted, deduplicated `>= 0.08s`,
+ * capped at 24 samples).
+ */
+export function buildProbeTimestamps(firstTimestampSec: number, durationSec: number): number[] {
+  if (!Number.isFinite(firstTimestampSec) || !Number.isFinite(durationSec)) {
+    throw new PipelineError(
+      'UNSUPPORTED_MEDIA',
+      'probe',
+      'Video has non-finite timestamps or duration',
+    );
+  }
   const start = Math.max(0, firstTimestampSec);
   const span = durationSec - start;
   if (!Number.isFinite(span) || span <= 0) {
@@ -326,10 +555,75 @@ function buildProbeTimestamps(
       'Video has zero or invalid duration',
     );
   }
-  const count = Math.max(2, Math.floor(sampleCount));
+
+  const end = Math.max(start, durationSec - PROBE_END_SAFETY_MARGIN_SEC);
+  if (end <= start) {
+    return [start, start + span * 0.5];
+  }
+
+  const effSpan = end - start;
+  const leadSpan = Math.min(2.0, effSpan * 0.25);
+  const leadEnd = start + leadSpan;
+  const trailSpan = Math.min(2.5, effSpan * 0.25);
+  const trailStart = end - trailSpan;
+
+  const raw: number[] = [];
+  // Up to 6 leading samples in [start, leadEnd]
+  for (let i = 0; i < 6; i++) {
+    raw.push(start + (leadSpan * i) / 5);
+  }
+  // Up to 10 middle samples strictly inside (leadEnd, trailStart)
+  if (trailStart > leadEnd) {
+    const midSpan = trailStart - leadEnd;
+    for (let i = 1; i <= 10; i++) {
+      raw.push(leadEnd + (midSpan * i) / 11);
+    }
+  }
+  // Up to 8 trailing samples in [trailStart, end]
+  for (let i = 0; i < 8; i++) {
+    raw.push(trailStart + (trailSpan * i) / 7);
+  }
+
+  raw.sort((a, b) => a - b);
+
+  const deduped: number[] = [start];
+  for (const ts of raw) {
+    if (ts < start || ts >= durationSec) {
+      continue;
+    }
+    const prev = deduped[deduped.length - 1]!;
+    if (ts - prev >= MIN_PROBE_SAMPLE_GAP_SEC - 1e-9) {
+      deduped.push(ts);
+    }
+  }
+
+  if (deduped.length < 2) {
+    deduped.push(end);
+  } else if (end > deduped[deduped.length - 1]!) {
+    deduped[deduped.length - 1] = end;
+  }
+
+  return deduped.slice(0, MAX_PROBE_SAMPLES);
+}
+
+function buildBgCandidateTimestamps(
+  firstTimestampSec: number,
+  trimStartSec: number,
+  trimEndSec: number,
+  durationSec: number,
+): number[] {
+  const safeEnd =
+    trimEndSec >= durationSec - PROBE_END_SAFETY_MARGIN_SEC
+      ? Math.max(trimStartSec, durationSec - PROBE_END_SAFETY_MARGIN_SEC)
+      : trimEndSec;
+  const safeStart = Math.min(safeEnd, Math.max(trimStartSec, firstTimestampSec));
+  if (safeEnd <= safeStart) {
+    return [safeStart];
+  }
   const timestamps: number[] = [];
+  const count = BG_MEDIAN_MAX_CANDIDATES;
   for (let i = 0; i < count; i++) {
-    timestamps.push(start + (span * i) / count);
+    timestamps.push(safeStart + ((safeEnd - safeStart) * i) / (count - 1));
   }
   return timestamps;
 }
@@ -409,11 +703,11 @@ export class StitchPipeline {
   private readonly maxStitchedHeightPx: number;
   private readonly maxOpfsBytes: number;
   private readonly pngStepRows: number;
-  private readonly probeSampleCount: number;
   private readonly yieldFn: () => Promise<void>;
 
   private retainedFile: File | null = null;
   private decoder: MediaDecoder | null = null;
+  private cachedStaticBg: CachedStaticBgLuma | null = null;
   private lastProbeMs = 0;
   private hasFinalizedStrip = false;
   private disposed = false;
@@ -426,7 +720,6 @@ export class StitchPipeline {
     this.maxStitchedHeightPx = deps.maxStitchedHeightPx ?? MAX_STITCHED_HEIGHT_PX;
     this.maxOpfsBytes = deps.maxOpfsBytes ?? MAX_OPFS_BYTES;
     this.pngStepRows = deps.pngStepRows ?? DEFAULT_PNG_STEP_ROWS;
-    this.probeSampleCount = deps.probeSampleCount ?? DEFAULT_PROBE_SAMPLE_COUNT;
     this.yieldFn = deps.yieldFn ?? yieldToMacrotask;
   }
 
@@ -448,6 +741,7 @@ export class StitchPipeline {
 
     this.disposeDecoderOnly();
     this.retainedFile = null;
+    this.cachedStaticBg = null;
     this.hasFinalizedStrip = false;
 
     let decoder: MediaDecoder | null = null;
@@ -459,19 +753,28 @@ export class StitchPipeline {
       decoder = await this.openDecoder(file);
       this.validateMediaGeometry(decoder.width, decoder.height, decoder.durationSec, 'probe');
 
-      const timestamps = buildProbeTimestamps(
-        decoder.firstTimestampSec,
-        decoder.durationSec,
-        this.probeSampleCount,
+      const timestamps = buildProbeTimestamps(decoder.firstTimestampSec, decoder.durationSec);
+      const firstTsUs = toSafeMicrosecondTimestamp(decoder.firstTimestampSec);
+      const durationUs = Math.max(
+        firstTsUs + 1,
+        toSafeMicrosecondTimestamp(decoder.durationSec),
       );
 
       const chromeProbe = this.wasm.createChromeProbe(decoder.width, decoder.height);
-      let det: WasmChromeDetectionResult;
+      let det: WasmProbeV2Result;
+      let exportedStaticBg: CachedStaticBgLuma;
       try {
+        let lastSampleTsUs = firstTsUs;
         const sampleCount = await decoder.probeSamples(
           timestamps,
-          (rgba, idx) => {
-            chromeProbe.pushFrameRgba(rgba);
+          (rgba, idx, timestampSec) => {
+            const clampedTsUs = Math.max(
+              firstTsUs,
+              Math.min(durationUs, toSafeMicrosecondTimestamp(timestampSec)),
+            );
+            const sampleTsUs = Math.max(lastSampleTsUs, clampedTsUs);
+            lastSampleTsUs = sampleTsUs;
+            chromeProbe.pushFrameRgbaAt(rgba, sampleTsUs);
             onProgress?.({
               type: 'progress',
               stage: 'probe',
@@ -493,7 +796,8 @@ export class StitchPipeline {
           );
         }
 
-        det = chromeProbe.detect();
+        det = chromeProbe.detectV2(firstTsUs, durationUs);
+        exportedStaticBg = chromeProbe.exportStaticBgLuma();
       } finally {
         chromeProbe.free();
       }
@@ -502,10 +806,17 @@ export class StitchPipeline {
         throw new PipelineError('CANCELLED', 'probe', 'Probe cancelled');
       }
 
-      const preview = await decoder.sampleAt(
-        Math.max(0, decoder.firstTimestampSec),
-        DEFAULT_PREVIEW_MAX_WIDTH,
-      );
+      const autoTrimStartSec =
+        det.autoTrimStartUs === firstTsUs
+          ? Math.max(0, decoder.firstTimestampSec)
+          : Math.max(0, Math.min(decoder.durationSec, det.autoTrimStartUs / 1_000_000));
+      const autoTrimEndSec =
+        det.autoTrimEndUs === durationUs
+          ? decoder.durationSec
+          : Math.max(autoTrimStartSec, Math.min(decoder.durationSec, det.autoTrimEndUs / 1_000_000));
+
+      // Sample initial CropEditor preview frame at autoTrimStartSec so leading Control Center isn't shown.
+      const preview = await decoder.sampleAt(autoTrimStartSec, DEFAULT_PREVIEW_MAX_WIDTH);
 
       if (isCancelled()) {
         throw new PipelineError('CANCELLED', 'probe', 'Probe cancelled');
@@ -514,6 +825,7 @@ export class StitchPipeline {
       this.retainedFile = file;
       this.decoder = decoder;
       decoder = null;
+      this.cachedStaticBg = exportedStaticBg;
       this.lastProbeMs = Math.max(0, this.nowMs() - t0);
 
       return {
@@ -525,11 +837,20 @@ export class StitchPipeline {
         autoCropBottom: det.cropBottom,
         movingPairs: det.movingPairs,
         totalPairs: det.totalPairs,
+        autoTrimStartSec,
+        autoTrimEndSec,
+        trimStartReason: det.trimStartReason,
+        trimEndReason: det.trimEndReason,
+        chromeTopStopReason: det.chromeTopStopReason ?? null,
+        chromeBottomStopReason: det.chromeBottomStopReason ?? null,
+        probePairs: det.probePairs,
+        staticBackground: det.staticBg,
         previewRgba: preview.rgba,
         previewWidth: preview.width,
         previewHeight: preview.height,
       };
     } catch (err) {
+      this.cachedStaticBg = null;
       if (decoder !== null) {
         decoder.dispose();
       }
@@ -572,6 +893,16 @@ export class StitchPipeline {
       decoder.durationSec,
     );
     validateExportParams(params, 'stitch');
+    if (!isBackgroundMode(params.backgroundMode)) {
+      throw new PipelineError(
+        'INVALID_CONFIG',
+        'stitch',
+        `Unsupported background mode '${String(params.backgroundMode)}'`,
+      );
+    }
+    if (isCancelled()) {
+      throw new PipelineError('CANCELLED', 'stitch', 'Stitch cancelled');
+    }
 
     // Purge any prior job artifacts before re-stitching.
     this.hasFinalizedStrip = false;
@@ -581,19 +912,129 @@ export class StitchPipeline {
     const trimDurationUs = Math.max(1, Math.round((endSec - startSec) * 1_000_000));
     const startUs = Math.max(0, Math.round(startSec * 1_000_000));
 
+    const matchingStaticBg =
+      this.cachedStaticBg !== null &&
+      this.cachedStaticBg.sourceWidth === decoder.width &&
+      this.cachedStaticBg.height === decoder.height
+        ? this.cachedStaticBg
+        : null;
+
+    const needsBgMedian = params.backgroundMode === 'mirror' || params.backgroundMode === 'solid';
+    let staticBackground: StaticBgSummary;
+    let solidColorRgb: Uint8Array | null = null;
     let finalizeResult: WasmStitchFinalizeResult;
+    let decodeDrawMs = 0;
+    let getImageDataMs = 0;
+    let opfsWriteMs = 0;
+    let totalWasmMs = 0;
+
     try {
-      const stripHandle = await this.opfs.openStripHandle({ create: true });
+      // Evaluate static-background summary on the user's chosen [cropTop..cropBottom) band.
+      staticBackground =
+        matchingStaticBg !== null
+          ? this.wasm.analyzeStaticBgCrop(
+              matchingStaticBg.bgLuma,
+              matchingStaticBg.inlierMask,
+              matchingStaticBg.sourceWidth,
+              matchingStaticBg.height,
+              matchingStaticBg.movingPairs,
+              params.cropTop,
+              params.cropBottom,
+            )
+          : {
+              detected: false,
+              coverageFraction: 0,
+              bgSpatialStd: 0,
+              foregroundFraction: 0,
+            };
+
+      if (needsBgMedian) {
+        const bandHeight = params.cropBottom - params.cropTop;
+        const candidateTs = buildBgCandidateTimestamps(
+          decoder.firstTimestampSec,
+          startSec,
+          endSec,
+          decoder.durationSec,
+        );
+        const probeBgHandle = await this.opfs.openBgProbeHandle();
+        let builder: WasmBgMedianBuilderLike | null = null;
+        try {
+          builder = this.wasm.createBgMedianBuilder(
+            probeBgHandle,
+            decoder.width,
+            bandHeight,
+            BG_MEDIAN_MAX_FRAMES,
+            this.maxOpfsBytes,
+          );
+          await decoder.sampleActiveBandsAt(
+            candidateTs,
+            { top: params.cropTop, bottom: params.cropBottom },
+            (rgba) => {
+              if (isCancelled()) {
+                throw new PipelineError('CANCELLED', 'stitch', 'Background sampling cancelled');
+              }
+              builder!.pushCandidateFrameRgba(rgba);
+              if (builder!.acceptedFrames() >= BG_MEDIAN_MAX_FRAMES) {
+                return false;
+              }
+              return true;
+            },
+            isCancelled,
+          );
+
+          if (isCancelled()) {
+            throw new PipelineError('CANCELLED', 'stitch', 'Background extraction cancelled');
+          }
+
+          const bgMedianWriteHandle = await this.opfs.openBgMedianHandle({ create: true });
+          try {
+            const medRes = builder.buildMedian(bgMedianWriteHandle);
+            bgMedianWriteHandle.flush();
+            solidColorRgb = new Uint8Array(medRes.solidColorRgb);
+          } finally {
+            this.opfs.closeBgMedianHandle();
+          }
+        } catch (err) {
+          await this.opfs.closeAndDeleteBgMedian('stitch').catch(() => {});
+          throw err;
+        } finally {
+          builder?.free();
+          // Always close and delete temporary probe_bg.rgb immediately after median build.
+          await this.opfs.closeAndDeleteBgProbe('stitch').catch(() => {});
+        }
+      }
+
+      const addOpfsMs = (ms: number): void => {
+        opfsWriteMs += ms;
+      };
+
       try {
+        const stripHandle = await this.opfs.openStripHandle({ create: true });
+        const bgMedianReadHandle = needsBgMedian
+          ? await this.opfs.openBgMedianHandle({ create: false })
+          : null;
+        const timedStripHandle = new TimedSyncAccessHandle(stripHandle, this.nowMs, addOpfsMs);
+        const timedBgMedianHandle =
+          bgMedianReadHandle !== null
+            ? new TimedSyncAccessHandle(bgMedianReadHandle, this.nowMs, addOpfsMs)
+            : null;
+
+        const tInit0 = this.nowMs();
         const session = this.wasm.createStitchSession(
-          stripHandle,
+          timedStripHandle,
           decoder.width,
           decoder.height,
           params.cropTop,
           params.cropBottom,
           this.maxStitchedHeightPx,
           this.maxOpfsBytes,
+          params.backgroundMode,
+          matchingStaticBg,
+          timedBgMedianHandle,
+          params.backgroundMode === 'solid' ? solidColorRgb : null,
         );
+        totalWasmMs += Math.max(0, this.nowMs() - tInit0);
+
         try {
           let processedFrames = 0;
           const streamRes = await decoder.streamFrames(
@@ -605,11 +1046,13 @@ export class StitchPipeline {
                 throw new PipelineError('CANCELLED', 'stitch', 'Stitch cancelled');
               }
 
+              const tWasm0 = this.nowMs();
               if (frame.isInitial) {
                 session.pushInitialFrameRgba(frame.rgba, frame.timestampUs);
               } else {
                 session.pushActiveBandRgba(frame.rgba, frame.timestampUs);
               }
+              totalWasmMs += Math.max(0, this.nowMs() - tWasm0);
 
               processedFrames += 1;
               const elapsedMs = this.nowMs() - stitchStartMs;
@@ -629,6 +1072,9 @@ export class StitchPipeline {
             isCancelled,
           );
 
+          decodeDrawMs = Math.max(0, streamRes.decodeDrawMs);
+          getImageDataMs = Math.max(0, streamRes.getImageDataMs);
+
           if (isCancelled()) {
             throw new PipelineError('CANCELLED', 'stitch', 'Stitch cancelled');
           }
@@ -640,21 +1086,37 @@ export class StitchPipeline {
             );
           }
 
+          const tFin0 = this.nowMs();
           finalizeResult = session.finalizeRgba(streamRes.bottomChromeRgba);
+          totalWasmMs += Math.max(0, this.nowMs() - tFin0);
         } finally {
           session.free();
         }
       } finally {
         this.opfs.closeStripHandle();
+        // Always close and delete bg_median.rgb before Stage 2 encode (reencode only reads strips.rgb).
+        await this.opfs.closeAndDeleteBgMedian('stitch').catch(() => {});
       }
     } catch (err) {
-      // Fail-closed cleanup: handles are guaranteed closed above; remove partial strips.rgb.
+      // Fail-closed cleanup: handles are guaranteed closed above; remove partial strips.rgb & temp bg files.
       await this.opfs.purgeJobFiles().catch(() => {});
       this.hasFinalizedStrip = false;
       throw normalizePipelineError(err, 'stitch', 'DECODE_ERROR');
     }
 
     const stitchMs = Math.max(0, this.nowMs() - stitchStartMs);
+    // `stitchBreakdown` measures the main Stage 1 stitch pass (`decodeDrawMs`, `getImageDataMs`,
+    // `wasmMatchMs`, `opfsWriteMs`), whereas `stitchMs` covers total Stage 1 wall time (including
+    // any `Mirror`/`Solid` background-median extraction pre-pass).
+    const stitchBreakdown: StitchBreakdownMs = {
+      decodeDrawMs: Number.isFinite(decodeDrawMs) ? Math.max(0, decodeDrawMs) : 0,
+      getImageDataMs: Number.isFinite(getImageDataMs) ? Math.max(0, getImageDataMs) : 0,
+      wasmMatchMs: Number.isFinite(totalWasmMs - opfsWriteMs)
+        ? Math.max(0, totalWasmMs - opfsWriteMs)
+        : 0,
+      opfsWriteMs: Number.isFinite(opfsWriteMs) ? Math.max(0, opfsWriteMs) : 0,
+    };
+
     this.hasFinalizedStrip = true;
     const usage = await this.opfs.measureStripAndOutputBytes('stitch');
 
@@ -671,6 +1133,9 @@ export class StitchPipeline {
       seams: finalizeResult.seams,
       trace: finalizeResult.trace,
       stats: finalizeResult.stats,
+      staticBackground,
+      backgroundMode: params.backgroundMode,
+      stitchBreakdown,
       opfsStripBytes: usage.stripBytes,
       wasmMemoryBytes: this.wasm.wasmMemoryBytes(),
       probeMs: this.lastProbeMs,
@@ -867,6 +1332,7 @@ export class StitchPipeline {
     this.disposed = true;
     this.disposeDecoderOnly();
     this.retainedFile = null;
+    this.cachedStaticBg = null;
     this.hasFinalizedStrip = false;
     await this.opfs.dispose();
   }

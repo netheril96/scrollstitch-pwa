@@ -49,14 +49,62 @@ function makeSampleBundleInput(
       totalPairs: 11,
       filename: 'private-bank-statement.mov',
     },
+    probe: {
+      autoTrimStartSec: 0,
+      autoTrimEndSec: 11.2,
+      trimStartReason: 'none',
+      trimEndReason: 'globalDimming',
+      chromeTopStopReason: {
+        y: 140,
+        pixelMad: 18.4,
+        staticPixelFraction: 0.42,
+        edgeMad: 6.2,
+        edgeEnergy: 12.1,
+      },
+      chromeBottomStopReason: {
+        y: 2379,
+        pixelMad: 22.0,
+        staticPixelFraction: 0.35,
+        edgeMad: 8.5,
+        edgeEnergy: 14.3,
+      },
+      pairs: [
+        {
+          t0Us: 0,
+          t1Us: 500_000,
+          centralMad: 12.5,
+          topMad: 0.4,
+          bottomMad: 0.3,
+          lumaShift: 0.8,
+          isSceneCut: false,
+        },
+        {
+          t0Us: 11_200_000,
+          t1Us: 11_800_000,
+          centralMad: 48.2,
+          topMad: 52.1,
+          bottomMad: 60.4,
+          lumaShift: -42.5,
+          isSceneCut: true,
+        },
+      ],
+    },
+    staticBackground: {
+      detected: true,
+      coverageFraction: 0.64,
+      bgSpatialStd: 28.5,
+      foregroundFraction: 0.36,
+      mode: 'crossfade',
+    },
     settings: {
       cropTop: 140,
       cropBottom: 2380,
       trimStartSec: 0,
-      trimEndSec: 12.4,
+      trimEndSec: 11.2,
       exportFormat: 'png',
       jpegQuality: 85,
       scalePreset: 'full',
+      backgroundMode: 'crossfade',
     },
     output: {
       stitchedWidth: 1170,
@@ -70,6 +118,12 @@ function makeSampleBundleInput(
       probeMs: 82,
       stitchMs: 1420,
       encodeMs: 630,
+      stitchBreakdown: {
+        decodeDrawMs: 740,
+        getImageDataMs: 210,
+        wasmMatchMs: 320,
+        opfsWriteMs: 150,
+      },
     },
     storage: {
       opfsStripBytes: 29_554_232,
@@ -95,6 +149,10 @@ function makeSampleBundleInput(
         dy: 120,
         confidence: 0.97,
         kind: 'Confident',
+        seamSourceY: 640,
+        featherRows: 128,
+        seamJumpRatio: 1.05,
+        runnerUpConfidence: 0.31,
       },
     ],
     trace: [
@@ -106,6 +164,17 @@ function makeSampleBundleInput(
         committedMaxY: 0,
         confidence: 1,
         action: 'Initial',
+        repeatCount: 1,
+      },
+      {
+        frameIndex: 1,
+        timestampUs: 16_667,
+        dy: 0,
+        virtualY: 0,
+        committedMaxY: 0,
+        confidence: 1,
+        action: 'SkippedStatic',
+        repeatCount: 14,
       },
     ],
     ...overrides,
@@ -181,39 +250,84 @@ describe('debug configuration & diagnostic bundle', () => {
     expect(persistDebugEnabled(true, quotaStorage)).toBe(false);
   });
 
-  it('serializes diagnostic bundle without raw pixels and omits filename by default unless explicitly opted in', () => {
+  it('serializes schemaVersion 2 diagnostic bundle without raw pixels/luma and omits filename by default unless explicitly opted in', () => {
     // Default build omits source.filename even when provided on input.
     const defaultBundle = buildDiagnosticBundle(makeSampleBundleInput());
+    expect(defaultBundle.schemaVersion).toBe(2);
     expect(defaultBundle.schemaVersion).toBe(DIAGNOSTIC_BUNDLE_VERSION);
     expect('filename' in defaultBundle.source).toBe(false);
 
     const defaultJson = serializeDiagnosticBundle(defaultBundle);
     expect(defaultJson).not.toContain('private-bank-statement.mov');
     const parsedDefault = JSON.parse(defaultJson) as DiagnosticBundle;
+    expect(parsedDefault.schemaVersion).toBe(2);
     expect(parsedDefault.source.width).toBe(1170);
     expect(parsedDefault.output.stitchedHeight).toBe(8420);
-    expect(parsedDefault.timingsMs).toEqual({ probeMs: 82, stitchMs: 1420, encodeMs: 630 });
+    expect(parsedDefault.probe.autoTrimEndSec).toBe(11.2);
+    expect(parsedDefault.probe.trimEndReason).toBe('globalDimming');
+    expect(parsedDefault.probe.chromeTopStopReason?.y).toBe(140);
+    expect(parsedDefault.probe.pairs).toHaveLength(2);
+    expect(parsedDefault.staticBackground).toEqual({
+      detected: true,
+      coverageFraction: 0.64,
+      bgSpatialStd: 28.5,
+      foregroundFraction: 0.36,
+      mode: 'crossfade',
+    });
+    expect(parsedDefault.settings.backgroundMode).toBe('crossfade');
+    expect(parsedDefault.timingsMs).toEqual({
+      probeMs: 82,
+      stitchMs: 1420,
+      encodeMs: 630,
+      stitchBreakdown: {
+        decodeDrawMs: 740,
+        getImageDataMs: 210,
+        wasmMatchMs: 320,
+        opfsWriteMs: 150,
+      },
+    });
+    expect(parsedDefault.seams[0]).toMatchObject({
+      seamSourceY: 640,
+      featherRows: 128,
+      seamJumpRatio: 1.05,
+      runnerUpConfidence: 0.31,
+    });
+    expect(parsedDefault.trace[1]?.repeatCount).toBe(14);
 
     // Explicit includeFilename: true retains source.filename.
     const optInBundle = buildDiagnosticBundle(makeSampleBundleInput({ includeFilename: true }));
     expect(optInBundle.source.filename).toBe('private-bank-statement.mov');
     expect(serializeDiagnosticBundle(optInBundle)).toContain('private-bank-statement.mov');
 
-    // Extra pixel properties attached to input objects are stripped by allowlist copy.
+    // Extra pixel/luma properties attached to input objects are stripped by allowlist copy.
     const noisyInput = makeSampleBundleInput();
     (noisyInput.source as unknown as Record<string, unknown>).previewRgba = new Uint8Array([
       255, 0, 0, 255,
     ]);
+    (noisyInput.staticBackground as unknown as Record<string, unknown>).bgLuma = new Uint8Array([
+      12, 34, 56,
+    ]);
+    (noisyInput.staticBackground as unknown as Record<string, unknown>).inlierMask = new Uint8Array([
+      1, 0, 1,
+    ]);
     const cleanBundle = buildDiagnosticBundle(noisyInput);
     expect('previewRgba' in cleanBundle.source).toBe(false);
+    expect('bgLuma' in cleanBundle.staticBackground).toBe(false);
+    expect('inlierMask' in cleanBundle.staticBackground).toBe(false);
     expect(() => serializeDiagnosticBundle(cleanBundle)).not.toThrow();
 
-    // Direct serialization of a tampered bundle containing raw pixels or BigInt fails closed.
+    // Direct serialization of a tampered bundle containing raw pixels, bgLuma, or BigInt fails closed.
     const withPixels = {
       ...defaultBundle,
       rgba: new Uint8Array([1, 2, 3, 4]),
     } as unknown as DiagnosticBundle;
     expect(() => serializeDiagnosticBundle(withPixels)).toThrow(/pixel|binary/i);
+
+    const withBgLuma = {
+      ...defaultBundle,
+      staticBackground: { ...defaultBundle.staticBackground, bgLuma: [1, 2, 3] },
+    } as unknown as DiagnosticBundle;
+    expect(() => serializeDiagnosticBundle(withBgLuma)).toThrow(/pixel/i);
 
     const withBigInt = {
       ...defaultBundle,

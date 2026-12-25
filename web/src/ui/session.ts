@@ -202,6 +202,7 @@ export class UiSessionController {
       exportFormat: this.exportFormat,
       jpegQuality: this.jpegQuality,
       scalePreset: this.scalePreset,
+      backgroundMode: 'crossfade',
     });
   }
 

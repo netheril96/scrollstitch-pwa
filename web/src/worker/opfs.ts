@@ -1,4 +1,6 @@
 import {
+  OPFS_BG_MEDIAN_FILENAME,
+  OPFS_BG_PROBE_FILENAME,
   OPFS_JOB_LOCK_PREFIX,
   OPFS_JOBS_DIR,
   OPFS_STRIP_FILENAME,
@@ -229,6 +231,8 @@ export class OpfsJobManager {
   private readonly lastGcReport: OrphanGcReport;
 
   private stripHandle: SyncAccessHandleLike | null = null;
+  private bgProbeHandle: SyncAccessHandleLike | null = null;
+  private bgMedianHandle: SyncAccessHandleLike | null = null;
   private readonly openOutputs = new Map<string, SyncAccessHandleLike>();
   private nextGeneration = 1;
   private activeOutput: ActiveOutputRecord | null = null;
@@ -403,31 +407,9 @@ export class OpfsJobManager {
     }
 
     const shouldCreate = options?.create ?? false;
-    let existedBefore = false;
-    if (shouldCreate) {
-      try {
-        await this.jobDir.getFileHandle(OPFS_STRIP_FILENAME, { create: false });
-        existedBefore = true;
-      } catch {
-        existedBefore = false;
-      }
-    }
-
-    let createdNewFile = false;
-    try {
-      const fileHandle = await this.jobDir.getFileHandle(OPFS_STRIP_FILENAME, {
-        create: shouldCreate,
-      });
-      createdNewFile = shouldCreate && !existedBefore;
-      const syncHandle = await fileHandle.createSyncAccessHandle();
-      this.stripHandle = syncHandle;
-      return syncHandle;
-    } catch (err) {
-      if (createdNewFile) {
-        await this.jobDir.removeEntry(OPFS_STRIP_FILENAME).catch(() => {});
-      }
-      throw mapOpfsError(err, 'stitch');
-    }
+    const syncHandle = await this.openAuxiliaryHandle(OPFS_STRIP_FILENAME, shouldCreate, 'stitch');
+    this.stripHandle = syncHandle;
+    return syncHandle;
   }
 
   closeStripHandle(): void {
@@ -435,6 +417,79 @@ export class OpfsJobManager {
       const handle = this.stripHandle;
       this.stripHandle = null;
       handle.close();
+    }
+  }
+
+  async openBgProbeHandle(): Promise<SyncAccessHandleLike> {
+    this.assertNotDisposed('stitch');
+    if (this.bgProbeHandle !== null) {
+      throw new PipelineError(
+        'STORAGE_IO_ERROR',
+        'stitch',
+        `${OPFS_BG_PROBE_FILENAME} SyncAccessHandle is already open`,
+      );
+    }
+
+    const syncHandle = await this.openAuxiliaryHandle(OPFS_BG_PROBE_FILENAME, true, 'stitch');
+    this.bgProbeHandle = syncHandle;
+    return syncHandle;
+  }
+
+  async closeAndDeleteBgProbe(stage: PipelineStage = 'stitch'): Promise<void> {
+    if (this.bgProbeHandle !== null) {
+      const handle = this.bgProbeHandle;
+      this.bgProbeHandle = null;
+      try {
+        handle.close();
+      } catch {
+        // Proceed with best-effort file removal even if close() throws.
+      }
+    }
+    if (!this.disposed) {
+      await this.safeRemoveFile(OPFS_BG_PROBE_FILENAME, stage);
+    }
+  }
+
+  async openBgMedianHandle(options?: { create?: boolean }): Promise<SyncAccessHandleLike> {
+    this.assertNotDisposed('stitch');
+    if (this.bgMedianHandle !== null) {
+      throw new PipelineError(
+        'STORAGE_IO_ERROR',
+        'stitch',
+        `${OPFS_BG_MEDIAN_FILENAME} SyncAccessHandle is already open`,
+      );
+    }
+
+    const shouldCreate = options?.create ?? false;
+    const syncHandle = await this.openAuxiliaryHandle(
+      OPFS_BG_MEDIAN_FILENAME,
+      shouldCreate,
+      'stitch',
+    );
+    this.bgMedianHandle = syncHandle;
+    return syncHandle;
+  }
+
+  closeBgMedianHandle(): void {
+    if (this.bgMedianHandle !== null) {
+      const handle = this.bgMedianHandle;
+      this.bgMedianHandle = null;
+      handle.close();
+    }
+  }
+
+  async closeAndDeleteBgMedian(stage: PipelineStage = 'stitch'): Promise<void> {
+    if (this.bgMedianHandle !== null) {
+      const handle = this.bgMedianHandle;
+      this.bgMedianHandle = null;
+      try {
+        handle.close();
+      } catch {
+        // Proceed with best-effort file removal even if close() throws.
+      }
+    }
+    if (!this.disposed) {
+      await this.safeRemoveFile(OPFS_BG_MEDIAN_FILENAME, stage);
     }
   }
 
@@ -537,10 +592,10 @@ export class OpfsJobManager {
       return;
     }
 
-    const names: string[] = [];
+    const names = new Set<string>([OPFS_BG_PROBE_FILENAME, OPFS_BG_MEDIAN_FILENAME]);
     try {
       for await (const [entryName] of this.jobDir.entries()) {
-        names.push(entryName);
+        names.add(entryName);
       }
     } catch (err) {
       throw mapOpfsError(err, 'stitch');
@@ -592,12 +647,60 @@ export class OpfsJobManager {
     }
   }
 
+  private async openAuxiliaryHandle(
+    filename: string,
+    shouldCreate: boolean,
+    stage: PipelineStage,
+  ): Promise<SyncAccessHandleLike> {
+    let existedBefore = false;
+    if (shouldCreate) {
+      try {
+        await this.jobDir.getFileHandle(filename, { create: false });
+        existedBefore = true;
+      } catch {
+        existedBefore = false;
+      }
+    }
+
+    let createdNewFile = false;
+    try {
+      const fileHandle = await this.jobDir.getFileHandle(filename, {
+        create: shouldCreate,
+      });
+      createdNewFile = shouldCreate && !existedBefore;
+      return await fileHandle.createSyncAccessHandle();
+    } catch (err) {
+      if (createdNewFile) {
+        await this.jobDir.removeEntry(filename).catch(() => {});
+      }
+      throw mapOpfsError(err, stage);
+    }
+  }
+
   private safeCloseAllHandles(): void {
     if (this.stripHandle !== null) {
       const strip = this.stripHandle;
       this.stripHandle = null;
       try {
         strip.close();
+      } catch {
+        // Isolate handle close failures so remaining handles and lock release always run.
+      }
+    }
+    if (this.bgProbeHandle !== null) {
+      const bgProbe = this.bgProbeHandle;
+      this.bgProbeHandle = null;
+      try {
+        bgProbe.close();
+      } catch {
+        // Isolate handle close failures so remaining handles and lock release always run.
+      }
+    }
+    if (this.bgMedianHandle !== null) {
+      const bgMedian = this.bgMedianHandle;
+      this.bgMedianHandle = null;
+      try {
+        bgMedian.close();
       } catch {
         // Isolate handle close failures so remaining handles and lock release always run.
       }

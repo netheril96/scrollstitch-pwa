@@ -592,6 +592,19 @@ export class ScrollStitchApp {
         totalPairs: snap.probeResult.totalPairs,
         ...(snap.selectedFilename ? { filename: snap.selectedFilename } : {}),
       },
+      probe: {
+        autoTrimStartSec: snap.probeResult.autoTrimStartSec,
+        autoTrimEndSec: snap.probeResult.autoTrimEndSec,
+        trimStartReason: snap.probeResult.trimStartReason,
+        trimEndReason: snap.probeResult.trimEndReason,
+        chromeTopStopReason: snap.probeResult.chromeTopStopReason,
+        chromeBottomStopReason: snap.probeResult.chromeBottomStopReason,
+        pairs: snap.probeResult.probePairs,
+      },
+      staticBackground: {
+        ...snap.stitchResult.staticBackground,
+        mode: snap.stitchResult.backgroundMode,
+      },
       includeFilename: false,
       settings: {
         cropTop: snap.lastCropTrim.cropTop,
@@ -601,6 +614,7 @@ export class ScrollStitchApp {
         exportFormat: snap.exportFormat,
         jpegQuality: snap.jpegQuality,
         scalePreset: snap.scalePreset,
+        backgroundMode: snap.stitchResult.backgroundMode,
       },
       output: {
         stitchedWidth: snap.stitchResult.stitchedWidth,
@@ -616,6 +630,7 @@ export class ScrollStitchApp {
         probeMs: snap.stitchResult.probeMs,
         stitchMs: snap.stitchResult.stitchMs,
         encodeMs: snap.encodeResult?.encodeMs ?? 0,
+        stitchBreakdown: snap.stitchResult.stitchBreakdown,
       },
       storage: {
         opfsStripBytes: snap.stitchResult.opfsStripBytes,

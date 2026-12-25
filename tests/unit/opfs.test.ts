@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  OPFS_BG_MEDIAN_FILENAME,
+  OPFS_BG_PROBE_FILENAME,
   OPFS_JOB_LOCK_PREFIX,
   PipelineError,
 } from '../../web/src/protocol.ts';
@@ -320,8 +322,101 @@ describe('OpfsJobManager', () => {
 
     // Post-dispose operations fail fast with STORAGE_UNAVAILABLE.
     await expectPipelineError(mgr.openStripHandle({ create: false }), 'STORAGE_UNAVAILABLE');
+    await expectPipelineError(mgr.openBgProbeHandle(), 'STORAGE_UNAVAILABLE');
+    await expectPipelineError(mgr.openBgMedianHandle({ create: true }), 'STORAGE_UNAVAILABLE');
     await expectPipelineError(mgr.allocateOutputGeneration('png'), 'STORAGE_UNAVAILABLE');
     await expectPipelineError(mgr.commitOutputGeneration(1, 'output-1.png'), 'STORAGE_UNAVAILABLE');
     await expectPipelineError(mgr.gcOrphanJobs(), 'STORAGE_UNAVAILABLE');
+  });
+
+  it('manages probe_bg.rgb & bg_median.rgb handles, excludes them from strip/output byte counts, and cleans up on purge/dispose/quota', async () => {
+    const sys = new FakeOpfsSystem();
+    const mgr = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'bg-lifecycle' }));
+
+    try {
+      // 1. Open probe_bg.rgb and bg_median.rgb alongside strips.rgb.
+      const strip = await mgr.openStripHandle({ create: true });
+      strip.write(new Uint8Array([1, 2, 3, 4]), { at: 0 });
+      const bgProbe = await mgr.openBgProbeHandle();
+      bgProbe.write(new Uint8Array(64).fill(7), { at: 0 });
+      bgProbe.flush();
+
+      // Double-opening probe_bg.rgb fails cleanly.
+      await expectPipelineError(mgr.openBgProbeHandle(), 'STORAGE_IO_ERROR');
+
+      const bgMed = await mgr.openBgMedianHandle({ create: true });
+      bgMed.write(new Uint8Array([10, 20, 30, 40, 50]), { at: 0 });
+      bgMed.flush();
+
+      // Double-opening bg_median.rgb fails cleanly.
+      await expectPipelineError(mgr.openBgMedianHandle({ create: false }), 'STORAGE_IO_ERROR');
+
+      // measureStripAndOutputBytes must strictly measure strips.rgb & active output, ignoring bg temp files!
+      expect(await mgr.measureStripAndOutputBytes('stitch')).toEqual({
+        stripBytes: 4,
+        outputBytes: 0,
+      });
+
+      // closeAndDeleteBgProbe closes and deletes probe_bg.rgb while leaving bg_median.rgb intact.
+      await mgr.closeAndDeleteBgProbe('stitch');
+      expect(sys.readFileBytes(`jobs/bg-lifecycle/${OPFS_BG_PROBE_FILENAME}`)).toBeNull();
+
+      // Closing and reopening bg_median.rgb read-only reads back exact bytes.
+      mgr.closeBgMedianHandle();
+      const bgMedRead = await mgr.openBgMedianHandle({ create: false });
+      const readBuf = new Uint8Array(5);
+      expect(bgMedRead.read(readBuf, { at: 0 })).toBe(5);
+      expect(readBuf).toEqual(new Uint8Array([10, 20, 30, 40, 50]));
+
+      // closeAndDeleteBgMedian closes and deletes bg_median.rgb.
+      await mgr.closeAndDeleteBgMedian('stitch');
+      expect(sys.readFileBytes(`jobs/bg-lifecycle/${OPFS_BG_MEDIAN_FILENAME}`)).toBeNull();
+
+      // 2. Re-open both bg handles alongside strips.rgb & output-1.png; purgeJobFiles() closes ALL
+      //    handles via safeCloseAllHandles() so WebKit never hits NoModificationAllowedError!
+      await mgr.openBgProbeHandle();
+      await mgr.openBgMedianHandle({ create: true });
+      await mgr.allocateOutputGeneration('png');
+      expect(sys.hasAnyOpenSyncHandles()).toBe(true);
+
+      await mgr.purgeJobFiles();
+      expect(sys.hasAnyOpenSyncHandles()).toBe(false);
+      expect(sys.listDir('jobs/bg-lifecycle')).toEqual([]);
+
+      // 3. QuotaExceededError while opening probe_bg.rgb or bg_median.rgb cleans up newly created empty files!
+      sys.faults.failCreateSyncAccessHandleWith = new DOMException(
+        'Quota exceeded opening bg handle',
+        'QuotaExceededError',
+      );
+      await expectPipelineError(mgr.openBgProbeHandle(), 'STORAGE_QUOTA_EXCEEDED');
+      await expectPipelineError(
+        mgr.openBgMedianHandle({ create: true }),
+        'STORAGE_QUOTA_EXCEEDED',
+      );
+      expect(sys.listDir('jobs/bg-lifecycle')).toEqual([]);
+      sys.faults.failCreateSyncAccessHandleWith = undefined;
+
+      // 4. dispose() with open bg handles (even when close() throws on probe_bg.rgb) releases all remaining
+      //    handles and Web Lock cleanly.
+      const bgProbe2 = await mgr.openBgProbeHandle();
+      bgProbe2.write(new Uint8Array([1, 2]), { at: 0 });
+      const bgMed2 = await mgr.openBgMedianHandle({ create: true });
+      bgMed2.write(new Uint8Array([3, 4]), { at: 0 });
+
+      sys.faults.failCloseByFilename = new Map([
+        [
+          OPFS_BG_PROBE_FILENAME,
+          new DOMException('Simulated bg probe close failure', 'InvalidStateError'),
+        ],
+      ]);
+
+      await mgr.dispose();
+      expect(sys.locks.isHeld(`${OPFS_JOB_LOCK_PREFIX}bg-lifecycle`)).toBe(false);
+      expect(() => bgMed2.write(new Uint8Array([5]), { at: 0 })).toThrow();
+    } finally {
+      sys.faults.failCloseByFilename = undefined;
+      sys.faults.failCreateSyncAccessHandleWith = undefined;
+      await mgr.dispose();
+    }
   });
 });
