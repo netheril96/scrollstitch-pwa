@@ -1,0 +1,11 @@
+target/
+dist/
+dist.tmp/
+dist.old/
+web/src/wasm-pkg/
+web/src/.wasm-pkg.tmp/
+web/src/.wasm-pkg.old/
+test-results/
+playwright-report/
+.DS_Store
+node_modules/

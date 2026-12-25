@@ -1,0 +1,9 @@
+FROM docker.io/library/node:22-slim
+
+ARG PNPM_VERSION=12.30.1
+LABEL org.scrollstitch.pnpm-version="${PNPM_VERSION}"
+
+RUN npm install -g "pnpm@${PNPM_VERSION}" \
+    && chmod -R a+rX /usr/local/lib/node_modules/pnpm \
+    && chmod a+rx /usr/local/bin/pnpm \
+    && pnpm --version

@@ -1,0 +1,16 @@
+#![deny(warnings)]
+
+/// Returns the crate version string for workspace wiring verification.
+pub const fn crate_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crate_version;
+
+    #[test]
+    fn crate_version_is_non_empty() {
+        assert!(!crate_version().is_empty());
+    }
+}

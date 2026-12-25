@@ -1,0 +1,25 @@
+{
+  "name": "scrollstitch-pwa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.30.1",
+  "scripts": {
+    "dev": "vite --config web/vite.config.ts --host 0.0.0.0 --port 5173",
+    "build": "vite build --config web/vite.config.ts",
+    "preview": "vite preview --config web/vite.config.ts --host 0.0.0.0 --port 4173",
+    "tsc": "tsc --noEmit",
+    "test:unit": "vitest run --config web/vitest.config.ts tests/unit",
+    "test:wasm": "vitest run --config web/vitest.config.ts tests/wasm"
+  },
+  "dependencies": {
+    "mediabunny": "1.66.8"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}
