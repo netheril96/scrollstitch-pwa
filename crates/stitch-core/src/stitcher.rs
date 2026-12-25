@@ -414,7 +414,11 @@ impl<S: ByteStore> ScrollStitcher<S> {
                 });
                 FrameAction::SkippedStatic
             }
-            MatchOutcome::Matched { dy, confidence } => {
+            MatchOutcome::Matched {
+                dy,
+                confidence,
+                runner_up_confidence,
+            } => {
                 let st = self.state.as_mut().expect("checked above");
                 let virtual_y = ref_y.saturating_add(i64::from(dy));
                 st.virtual_y = virtual_y;
@@ -442,7 +446,7 @@ impl<S: ByteStore> ScrollStitcher<S> {
                             seam_source_y: start_row as u32,
                             feather_rows: 0,
                             seam_jump_ratio: 0.0,
-                            runner_up_confidence: 0.0,
+                            runner_up_confidence,
                         });
                         self.confident_matches += 1;
 

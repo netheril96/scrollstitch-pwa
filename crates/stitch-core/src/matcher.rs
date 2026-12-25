@@ -1,3 +1,4 @@
+use crate::background::StaticBgBand;
 use crate::chrome::downsample_interleaved_row_to_roi_luma;
 use crate::types::{
     BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, MIN_OVERLAP_PX, MatchOutcome, RoiHorizontalLayout,
@@ -13,6 +14,18 @@ pub const STATIC_MAD_EPS: f32 = 1.5;
 /// Minimum pixel variance (`sigma^2`) required before computing NCC; prevents `0 / 0 = NaN`
 /// on uniform/flat white or dark-mode OLED regions.
 pub const VAR_EPS: f64 = 4.0;
+
+/// Minimum absolute luma difference from the static background to classify a pixel as foreground.
+const FG_DIFF_THRESHOLD: u8 = 10;
+
+/// Minimum number of overlapping foreground pixels required for a valid foreground-masked shift score.
+pub const MIN_MASKED_OVERLAP_PIXELS: u64 = 64;
+
+/// Minimum vertical separation (`|dy - best_dy| >= 16` px) for computing `runner_up_confidence`.
+const RUNNER_UP_MIN_SEPARATION_PX: u32 = 16;
+
+/// Coarse 1D profile penalty applied when one frame has foreground in a bucket and the other is pure background.
+const COARSE_OCCUPANCY_MISMATCH_PENALTY: u64 = 64;
 
 /// Number of horizontal profile buckets per row used in the fast coarse 1D search.
 const PROFILE_BUCKETS: usize = 8;
@@ -287,11 +300,60 @@ pub fn patch_stats(a: &[u8], b: &[u8]) -> PatchStats {
     }
 }
 
+/// Computes exact integer [`PatchStats`] strictly over pixels where `mask_a[i] != 0 || mask_b[i] != 0`.
+pub fn patch_stats_masked(a: &[u8], b: &[u8], mask_a: &[u8], mask_b: &[u8]) -> PatchStats {
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len(), mask_a.len());
+    debug_assert_eq!(a.len(), mask_b.len());
+    let len = a.len().min(b.len()).min(mask_a.len()).min(mask_b.len());
+
+    let mut count: u64 = 0;
+    let mut sum_a: u64 = 0;
+    let mut sum_b: u64 = 0;
+    let mut sum_aa: u64 = 0;
+    let mut sum_bb: u64 = 0;
+    let mut sum_ab: u64 = 0;
+    let mut sum_abs_diff: u64 = 0;
+
+    for i in 0..len {
+        if mask_a[i] != 0 || mask_b[i] != 0 {
+            let pa = a[i];
+            let pb = b[i];
+            let ua = u64::from(pa);
+            let ub = u64::from(pb);
+            count += 1;
+            sum_a += ua;
+            sum_b += ub;
+            sum_aa += ua * ua;
+            sum_bb += ub * ub;
+            sum_ab += ua * ub;
+            sum_abs_diff += u64::from(pa.abs_diff(pb));
+        }
+    }
+
+    PatchStats {
+        count,
+        sum_a,
+        sum_b,
+        sum_aa,
+        sum_bb,
+        sum_ab,
+        sum_abs_diff,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FgRowProfile {
+    means: [u8; PROFILE_BUCKETS],
+    occ_mask: u8,
+}
+
 /// Compact downscaled grayscale active-band representation held as the stitcher's anchor.
 ///
 /// Excludes the left/right 5% horizontal margin (when `width >= 40`) to ignore the iOS
 /// scrollbar, downscales horizontally by `4×`, preserves full vertical resolution for exact
-/// 1-pixel `dy` alignment, and precomputes an 8-bucket per-row profile for fast coarse search.
+/// 1-pixel `dy` alignment, and precomputes an 8-bucket per-row profile (plus optional
+/// foreground mask and foreground-only coarse profile when a textured static background is active).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownscaledBand {
     source_width: u32,
@@ -299,17 +361,40 @@ pub struct DownscaledBand {
     height: u32,
     luma: Vec<u8>,
     row_profile: Vec<[u8; PROFILE_BUCKETS]>,
+    fg_mask: Option<Vec<u8>>,
+    fg_pixel_count: u64,
+    fg_row_profile: Option<Vec<FgRowProfile>>,
 }
 
 impl DownscaledBand {
     /// Builds a [`DownscaledBand`] from a packed RGB24 active-band buffer (`width * height * 3`).
     pub fn from_rgb24(rgb: &[u8], width: u32, height: u32) -> Result<Self, StitchError> {
-        Self::from_interleaved(rgb, width, height, BYTES_PER_RGB_PIXEL as usize)
+        Self::from_rgb24_with_bg(rgb, width, height, None)
     }
 
     /// Builds a [`DownscaledBand`] from a packed RGBA32 active-band buffer (`width * height * 4`).
     pub fn from_rgba32(rgba: &[u8], width: u32, height: u32) -> Result<Self, StitchError> {
-        Self::from_interleaved(rgba, width, height, BYTES_PER_RGBA_PIXEL as usize)
+        Self::from_rgba32_with_bg(rgba, width, height, None)
+    }
+
+    /// Builds a [`DownscaledBand`] from packed RGB24 with an optional active-band static background model.
+    pub fn from_rgb24_with_bg(
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        static_bg: Option<&StaticBgBand>,
+    ) -> Result<Self, StitchError> {
+        Self::from_interleaved(rgb, width, height, BYTES_PER_RGB_PIXEL as usize, static_bg)
+    }
+
+    /// Builds a [`DownscaledBand`] from packed RGBA32 with an optional active-band static background model.
+    pub fn from_rgba32_with_bg(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        static_bg: Option<&StaticBgBand>,
+    ) -> Result<Self, StitchError> {
+        Self::from_interleaved(rgba, width, height, BYTES_PER_RGBA_PIXEL as usize, static_bg)
     }
 
     fn from_interleaved(
@@ -317,6 +402,7 @@ impl DownscaledBand {
         width: u32,
         height: u32,
         channels: usize,
+        static_bg: Option<&StaticBgBand>,
     ) -> Result<Self, StitchError> {
         if width == 0 || height == 0 {
             return Err(StitchError::InvalidDimension { width, height });
@@ -332,6 +418,17 @@ impl DownscaledBand {
         }
 
         let layout = RoiHorizontalLayout::for_width(width)?;
+        if let Some(bg) = static_bg
+            && (bg.layout() != layout || bg.height() != height)
+        {
+            return Err(StitchError::ResolutionChangedMidStream {
+                expected_width: bg.layout().source_width(),
+                expected_height: bg.height(),
+                actual_width: width,
+                actual_height: height,
+            });
+        }
+
         let src_w = width as usize;
         let h = height as usize;
         let ds_w = layout.ds_width() as usize;
@@ -348,7 +445,9 @@ impl DownscaledBand {
             let prof = &mut row_profile[y];
             for (b_idx, slot) in prof.iter_mut().enumerate() {
                 let bx0 = (b_idx * ds_w) / PROFILE_BUCKETS;
-                let bx1 = (((b_idx + 1) * ds_w) / PROFILE_BUCKETS).max(bx0 + 1).min(ds_w);
+                let bx1 = (((b_idx + 1) * ds_w) / PROFILE_BUCKETS)
+                    .max(bx0 + 1)
+                    .min(ds_w);
                 let mut b_acc: u32 = 0;
                 for &v in &dst_row[bx0..bx1] {
                     b_acc += u32::from(v);
@@ -358,12 +457,28 @@ impl DownscaledBand {
             }
         }
 
+        let (fg_mask, fg_pixel_count, fg_row_profile) = match static_bg {
+            Some(bg) if bg.is_detected() => {
+                let (mask, count, fg_prof) = build_foreground_mask_and_profile(
+                    &luma,
+                    bg.bg_luma(),
+                    ds_w,
+                    h,
+                );
+                (Some(mask), count, Some(fg_prof))
+            }
+            _ => (None, 0, None),
+        };
+
         Ok(Self {
             source_width: width,
             width: ds_w as u32,
             height,
             luma,
             row_profile,
+            fg_mask,
+            fg_pixel_count,
+            fg_row_profile,
         })
     }
 
@@ -382,6 +497,89 @@ impl DownscaledBand {
     pub fn luma(&self) -> &[u8] {
         &self.luma
     }
+
+    pub fn has_fg_mask(&self) -> bool {
+        self.fg_mask.is_some()
+    }
+
+    pub const fn fg_pixel_count(&self) -> u64 {
+        self.fg_pixel_count
+    }
+
+    pub fn fg_mask(&self) -> Option<&[u8]> {
+        self.fg_mask.as_deref()
+    }
+}
+
+/// Computes a 1-pass separable 3×3 dilated binary foreground mask (`|luma - bg_luma| > 10`)
+/// and an 8-bucket per-row foreground-only coarse profile `(means, occupancy_bitmask)`.
+fn build_foreground_mask_and_profile(
+    luma: &[u8],
+    bg_luma: &[u8],
+    ds_w: usize,
+    h: usize,
+) -> (Vec<u8>, u64, Vec<FgRowProfile>) {
+    debug_assert_eq!(luma.len(), ds_w * h);
+    debug_assert_eq!(bg_luma.len(), ds_w * h);
+
+    // 1. Threshold + horizontal 1x3 dilation.
+    let mut h_dilated = vec![0u8; ds_w * h];
+    let mut raw_row = vec![0u8; ds_w];
+    for y in 0..h {
+        let row_off = y * ds_w;
+        for x in 0..ds_w {
+            raw_row[x] = u8::from(luma[row_off + x].abs_diff(bg_luma[row_off + x]) > FG_DIFF_THRESHOLD);
+        }
+        let h_row = &mut h_dilated[row_off..row_off + ds_w];
+        for (x, dst) in h_row.iter_mut().enumerate() {
+            *dst = raw_row[x.saturating_sub(1)] | raw_row[x] | raw_row[(x + 1).min(ds_w - 1)];
+        }
+    }
+
+    // 2. Vertical 3x1 dilation + per-row foreground-only coarse 8-bucket profile.
+    let mut fg_mask = vec![0u8; ds_w * h];
+    let mut fg_row_profile = vec![FgRowProfile::default(); h];
+    let mut fg_pixel_count = 0u64;
+
+    for y in 0..h {
+        let y_prev = y.saturating_sub(1);
+        let y_next = (y + 1).min(h - 1);
+        let prev_row = &h_dilated[y_prev * ds_w..(y_prev + 1) * ds_w];
+        let curr_row = &h_dilated[y * ds_w..(y + 1) * ds_w];
+        let next_row = &h_dilated[y_next * ds_w..(y_next + 1) * ds_w];
+
+        let dst_mask = &mut fg_mask[y * ds_w..(y + 1) * ds_w];
+        for x in 0..ds_w {
+            let v = prev_row[x] | curr_row[x] | next_row[x];
+            dst_mask[x] = v;
+            fg_pixel_count += u64::from(v);
+        }
+
+        let src_luma = &luma[y * ds_w..(y + 1) * ds_w];
+        let prof = &mut fg_row_profile[y];
+        let mut occ = 0u8;
+        for (b_idx, slot) in prof.means.iter_mut().enumerate() {
+            let bx0 = (b_idx * ds_w) / PROFILE_BUCKETS;
+            let bx1 = (((b_idx + 1) * ds_w) / PROFILE_BUCKETS)
+                .max(bx0 + 1)
+                .min(ds_w);
+            let mut acc: u32 = 0;
+            let mut cnt: u32 = 0;
+            for x in bx0..bx1 {
+                if dst_mask[x] != 0 {
+                    acc += u32::from(src_luma[x]);
+                    cnt += 1;
+                }
+            }
+            if let Some(mean) = (acc + cnt / 2).checked_div(cnt) {
+                *slot = mean as u8;
+                occ |= 1u8 << b_idx;
+            }
+        }
+        prof.occ_mask = occ;
+    }
+
+    (fg_mask, fg_pixel_count, fg_row_profile)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -391,7 +589,25 @@ struct ShiftScore {
     mad: f32,
 }
 
-fn eval_shift_stats(anchor: &DownscaledBand, curr: &DownscaledBand, dy: i32) -> PatchStats {
+/// Decides ONCE per matching call whether to run foreground-masked matching.
+///
+/// Using `||` on the minimum foreground pixel count ensures that if one frame has scrolling
+/// foreground content and the other is pure static wallpaper (`0` foreground pixels), we stay
+/// in masked mode and emit `LowConfidenceGap` instead of falsely locking onto the static photo
+/// at `dy = 0`, while two 100%-background frames still fall through cleanly to `Static`.
+fn should_use_masked(anchor: &DownscaledBand, curr: &DownscaledBand) -> bool {
+    anchor.has_fg_mask()
+        && curr.has_fg_mask()
+        && (anchor.fg_pixel_count() >= MIN_MASKED_OVERLAP_PIXELS
+            || curr.fg_pixel_count() >= MIN_MASKED_OVERLAP_PIXELS)
+}
+
+fn eval_shift_stats_mode(
+    anchor: &DownscaledBand,
+    curr: &DownscaledBand,
+    dy: i32,
+    use_masked: bool,
+) -> PatchStats {
     let w = anchor.width as usize;
     let h = anchor.height as usize;
     let abs_dy = dy.unsigned_abs() as usize;
@@ -400,24 +616,60 @@ fn eval_shift_stats(anchor: &DownscaledBand, curr: &DownscaledBand, dy: i32) -> 
     let overlap_rows = h - abs_dy;
     let overlap_bytes = overlap_rows * w;
 
-    let (a_slice, b_slice) = if dy >= 0 {
-        let a_start = abs_dy * w;
-        (&anchor.luma[a_start..a_start + overlap_bytes], &curr.luma[..overlap_bytes])
+    let (a_start, b_start) = if dy >= 0 {
+        (abs_dy * w, 0usize)
     } else {
-        let b_start = abs_dy * w;
-        (&anchor.luma[..overlap_bytes], &curr.luma[b_start..b_start + overlap_bytes])
+        (0usize, abs_dy * w)
     };
 
-    patch_stats(a_slice, b_slice)
+    let a_slice = &anchor.luma[a_start..a_start + overlap_bytes];
+    let b_slice = &curr.luma[b_start..b_start + overlap_bytes];
+
+    if use_masked {
+        let mask_a = anchor
+            .fg_mask
+            .as_deref()
+            .expect("use_masked requires anchor fg_mask");
+        let mask_b = curr
+            .fg_mask
+            .as_deref()
+            .expect("use_masked requires curr fg_mask");
+        patch_stats_masked(
+            a_slice,
+            b_slice,
+            &mask_a[a_start..a_start + overlap_bytes],
+            &mask_b[b_start..b_start + overlap_bytes],
+        )
+    } else {
+        patch_stats(a_slice, b_slice)
+    }
 }
 
-fn eval_shift(anchor: &DownscaledBand, curr: &DownscaledBand, dy: i32) -> ShiftScore {
-    let stats = eval_shift_stats(anchor, curr, dy);
-    ShiftScore {
-        dy,
-        ncc: stats.ccc(),
-        mad: stats.mad(),
+fn score_from_stats(stats: PatchStats, dy: i32, use_masked: bool) -> ShiftScore {
+    if use_masked && stats.count < MIN_MASKED_OVERLAP_PIXELS {
+        // Never fall back to unmasked per shift; insufficient foreground overlap scores 0.0.
+        ShiftScore {
+            dy,
+            ncc: 0.0,
+            mad: 255.0,
+        }
+    } else {
+        ShiftScore {
+            dy,
+            ncc: stats.ccc(),
+            mad: stats.mad(),
+        }
     }
+}
+
+fn eval_shift_mode(
+    anchor: &DownscaledBand,
+    curr: &DownscaledBand,
+    dy: i32,
+    use_masked: bool,
+) -> ShiftScore {
+    let stats = eval_shift_stats_mode(anchor, curr, dy, use_masked);
+    score_from_stats(stats, dy, use_masked)
 }
 
 fn coarse_profile_mad(anchor: &DownscaledBand, curr: &DownscaledBand, dy: i32, row_step: usize) -> f32 {
@@ -445,6 +697,91 @@ fn coarse_profile_mad(anchor: &DownscaledBand, curr: &DownscaledBand, dy: i32, r
     } else {
         (diff_sum as f64 / (rows_sampled * PROFILE_BUCKETS as u64) as f64) as f32
     }
+}
+
+fn coarse_profile_mad_masked(
+    anchor: &DownscaledBand,
+    curr: &DownscaledBand,
+    dy: i32,
+    row_step: usize,
+) -> f32 {
+    let a_prof = anchor
+        .fg_row_profile
+        .as_deref()
+        .expect("masked coarse search requires anchor fg_row_profile");
+    let b_prof = curr
+        .fg_row_profile
+        .as_deref()
+        .expect("masked coarse search requires curr fg_row_profile");
+
+    let h = anchor.height as usize;
+    let abs_dy = dy.unsigned_abs() as usize;
+    let overlap_rows = h - abs_dy;
+    let (a_off, b_off) = if dy >= 0 { (abs_dy, 0) } else { (0, abs_dy) };
+
+    let mut diff_sum: u64 = 0;
+    let mut active_buckets: u64 = 0;
+    let mut both_buckets: u64 = 0;
+    let mut r = 0usize;
+    while r < overlap_rows {
+        let pa = a_prof[a_off + r];
+        let pb = b_prof[b_off + r];
+        let either = pa.occ_mask | pb.occ_mask;
+        if either != 0 {
+            let both = pa.occ_mask & pb.occ_mask;
+            for i in 0..PROFILE_BUCKETS {
+                let bit = 1u8 << i;
+                if (both & bit) != 0 {
+                    diff_sum += u64::from(pa.means[i].abs_diff(pb.means[i]));
+                    active_buckets += 1;
+                    both_buckets += 1;
+                } else if (either & bit) != 0 {
+                    diff_sum += COARSE_OCCUPANCY_MISMATCH_PENALTY;
+                    active_buckets += 1;
+                }
+            }
+        }
+        r += row_step;
+    }
+
+    if active_buckets == 0 || both_buckets == 0 {
+        f32::MAX
+    } else {
+        (diff_sum as f64 / active_buckets as f64) as f32
+    }
+}
+
+fn compute_runner_up_confidence(scores: &[ShiftScore], best_dy: i32) -> f32 {
+    scores
+        .iter()
+        .filter(|s| s.dy.abs_diff(best_dy) >= RUNNER_UP_MIN_SEPARATION_PX)
+        .map(|s| s.ncc)
+        .fold(0.0f32, f32::max)
+}
+
+fn validate_band_pair(anchor: &DownscaledBand, curr: &DownscaledBand) -> Result<(), StitchError> {
+    if anchor.source_width != curr.source_width
+        || anchor.width != curr.width
+        || anchor.height != curr.height
+    {
+        return Err(StitchError::ResolutionChangedMidStream {
+            expected_width: anchor.source_width,
+            expected_height: anchor.height,
+            actual_width: curr.source_width,
+            actual_height: curr.height,
+        });
+    }
+
+    if anchor.height < MIN_OVERLAP_PX {
+        return Err(StitchError::InvalidCropBand {
+            top: 0,
+            bottom: anchor.height,
+            frame_height: anchor.height,
+            min_active_band_px: MIN_OVERLAP_PX,
+        });
+    }
+
+    Ok(())
 }
 
 /// Strict total ordering on [`ShiftScore`] (descending NCC, then ascending MAD, then smaller `|dy|`).
@@ -496,35 +833,19 @@ fn max_vertical_shift(height: u32) -> i32 {
 /// - `MatchOutcome::Static`: stationary frame (`dy == 0` with `MAD < STATIC_MAD_EPS`).
 /// - `MatchOutcome::LowConfidenceGap`: best alignment confidence is below [`CONFIDENCE_THRESHOLD`].
 pub fn match_bands(anchor: &DownscaledBand, curr: &DownscaledBand) -> Result<MatchOutcome, StitchError> {
-    if anchor.source_width != curr.source_width
-        || anchor.width != curr.width
-        || anchor.height != curr.height
-    {
-        return Err(StitchError::ResolutionChangedMidStream {
-            expected_width: anchor.source_width,
-            expected_height: anchor.height,
-            actual_width: curr.source_width,
-            actual_height: curr.height,
-        });
-    }
-
-    if anchor.height < MIN_OVERLAP_PX {
-        return Err(StitchError::InvalidCropBand {
-            top: 0,
-            bottom: anchor.height,
-            frame_height: anchor.height,
-            min_active_band_px: MIN_OVERLAP_PX,
-        });
-    }
+    validate_band_pair(anchor, curr)?;
 
     let h = anchor.height;
     let max_shift = max_vertical_shift(h);
+    let use_masked = should_use_masked(anchor, curr);
 
     // Fast path for stationary frames and identical flat frames.
-    let stats0 = eval_shift_stats(anchor, curr, 0);
-    let mad0 = stats0.mad();
-    let ncc0 = stats0.ccc();
-    if mad0 < STATIC_MAD_EPS && (stats0.is_flat() || ncc0 >= 0.995) {
+    let stats0 = eval_shift_stats_mode(anchor, curr, 0, use_masked);
+    let score0 = score_from_stats(stats0, 0, use_masked);
+    if score0.mad < STATIC_MAD_EPS
+        && (!use_masked || stats0.count >= MIN_MASKED_OVERLAP_PIXELS)
+        && (stats0.is_flat() || score0.ncc >= 0.995)
+    {
         return Ok(MatchOutcome::Static);
     }
 
@@ -536,7 +857,12 @@ pub fn match_bands(anchor: &DownscaledBand, curr: &DownscaledBand) -> Result<Mat
         Vec::with_capacity(((2 * max_shift) / shift_step + 2) as usize);
     let mut dy = -max_shift;
     while dy <= max_shift {
-        coarse_scores.push((dy, coarse_profile_mad(anchor, curr, dy, row_step)));
+        let coarse_mad = if use_masked {
+            coarse_profile_mad_masked(anchor, curr, dy, row_step)
+        } else {
+            coarse_profile_mad(anchor, curr, dy, row_step)
+        };
+        coarse_scores.push((dy, coarse_mad));
         dy += shift_step;
     }
 
@@ -554,15 +880,11 @@ pub fn match_bands(anchor: &DownscaledBand, curr: &DownscaledBand) -> Result<Mat
         }
     }
 
-    // Fine 2D NCC evaluation of coarse candidates.
+    // Fine 2D CCC evaluation of coarse candidates.
     let mut fine_scores: Vec<ShiftScore> = Vec::with_capacity(candidates.len() + 24);
-    fine_scores.push(ShiftScore {
-        dy: 0,
-        ncc: ncc0,
-        mad: mad0,
-    });
+    fine_scores.push(score0);
     for &cand_dy in candidates.iter().skip(1) {
-        fine_scores.push(eval_shift(anchor, curr, cand_dy));
+        fine_scores.push(eval_shift_mode(anchor, curr, cand_dy, use_masked));
     }
 
     // Refine ±3 px around the top 3 fine candidates using a strict total order.
@@ -579,11 +901,12 @@ pub fn match_bands(anchor: &DownscaledBand, curr: &DownscaledBand) -> Result<Mat
             if fine_scores.iter().any(|s| s.dy == cand_dy) {
                 continue;
             }
-            fine_scores.push(eval_shift(anchor, curr, cand_dy));
+            fine_scores.push(eval_shift_mode(anchor, curr, cand_dy, use_masked));
         }
     }
 
     let best = select_best_shift(&fine_scores);
+    let runner_up_confidence = compute_runner_up_confidence(&fine_scores, best.dy);
 
     if best.dy == 0 && best.mad < STATIC_MAD_EPS {
         Ok(MatchOutcome::Static)
@@ -591,6 +914,51 @@ pub fn match_bands(anchor: &DownscaledBand, curr: &DownscaledBand) -> Result<Mat
         Ok(MatchOutcome::Matched {
             dy: best.dy,
             confidence: best.ncc,
+            runner_up_confidence,
+        })
+    } else {
+        Ok(MatchOutcome::LowConfidenceGap {
+            best_dy: best.dy,
+            confidence: best.ncc,
+        })
+    }
+}
+
+/// Evaluates shifts strictly inside `[center_dy - radius ..= center_dy + radius]` clamped to
+/// `[-max_shift ..= +max_shift]` using the same single-mode masked/unmasked rule as [`match_bands`].
+///
+/// Used at large-stride commits to refine `commit_delta` directly against `prev_committed_band`
+/// and eliminate cumulative drift across intermediate tracking anchor hops.
+pub fn match_bands_local(
+    anchor: &DownscaledBand,
+    curr: &DownscaledBand,
+    center_dy: i32,
+    radius: u32,
+) -> Result<MatchOutcome, StitchError> {
+    validate_band_pair(anchor, curr)?;
+
+    let max_shift = max_vertical_shift(anchor.height);
+    let min_s = -i64::from(max_shift);
+    let max_s = i64::from(max_shift);
+    let lo = (i64::from(center_dy) - i64::from(radius)).clamp(min_s, max_s) as i32;
+    let hi = (i64::from(center_dy) + i64::from(radius)).clamp(min_s, max_s) as i32;
+
+    let use_masked = should_use_masked(anchor, curr);
+    let mut scores = Vec::with_capacity((hi - lo + 1) as usize);
+    for dy in lo..=hi {
+        scores.push(eval_shift_mode(anchor, curr, dy, use_masked));
+    }
+
+    let best = select_best_shift(&scores);
+    let runner_up_confidence = compute_runner_up_confidence(&scores, best.dy);
+
+    if best.dy == 0 && best.mad < STATIC_MAD_EPS {
+        Ok(MatchOutcome::Static)
+    } else if best.ncc >= CONFIDENCE_THRESHOLD {
+        Ok(MatchOutcome::Matched {
+            dy: best.dy,
+            confidence: best.ncc,
+            runner_up_confidence,
         })
     } else {
         Ok(MatchOutcome::LowConfidenceGap {
@@ -644,8 +1012,9 @@ mod tests {
 
     fn match_bands_bruteforce_ref(anchor: &DownscaledBand, curr: &DownscaledBand) -> ShiftScore {
         let max_shift = max_vertical_shift(anchor.height);
+        let use_masked = should_use_masked(anchor, curr);
         let scores: Vec<ShiftScore> = (-max_shift..=max_shift)
-            .map(|dy| eval_shift(anchor, curr, dy))
+            .map(|dy| eval_shift_mode(anchor, curr, dy, use_masked))
             .collect();
         select_best_shift(&scores)
     }
@@ -669,6 +1038,7 @@ mod tests {
                 MatchOutcome::Matched {
                     dy: found_dy,
                     confidence,
+                    ..
                 } => {
                     assert_eq!(found_dy, dy, "expected exact dy={dy}, got {found_dy}");
                     assert!(confidence > 0.95, "expected high confidence, got {confidence}");
@@ -742,7 +1112,7 @@ mod tests {
         let b = DownscaledBand::from_rgb24(&curr_rgb, width as u32, band_h as u32).unwrap();
 
         match match_bands(&a, &b).unwrap() {
-            MatchOutcome::Matched { dy, confidence } => {
+            MatchOutcome::Matched { dy, confidence, .. } => {
                 assert_eq!(dy, 42);
                 assert!(confidence > 0.95);
             }
@@ -896,7 +1266,7 @@ mod tests {
                 assert_eq!(fast, MatchOutcome::Static);
             } else {
                 match fast {
-                    MatchOutcome::Matched { dy, confidence } => {
+                    MatchOutcome::Matched { dy, confidence, .. } => {
                         assert_eq!(dy, ref_best.dy, "coarse-to-fine diverged from brute-force for true_dy={true_dy}");
                         assert_eq!(dy, true_dy);
                         assert!((confidence - ref_best.ncc).abs() < 1e-5);
@@ -998,6 +1368,7 @@ mod tests {
                 MatchOutcome::Matched {
                     dy: found,
                     confidence,
+                    ..
                 } => {
                     assert_eq!(found, dy);
                     assert!(confidence > 0.95);
@@ -1077,5 +1448,457 @@ mod tests {
 
         // max_vertical_shift overflow safety on extreme u32::MAX.
         assert_eq!(max_vertical_shift(u32::MAX), i32::MAX);
+    }
+
+    /// Renders a textured scenic RGB24 wallpaper (`width x band_h`) with strong 2D gradients
+    /// and waves (spatial std ~ 45) to simulate a static chat/app photo background.
+    fn make_scenic_wallpaper_rgb(width: usize, band_h: usize) -> Vec<u8> {
+        let mut bg = vec![0u8; width * band_h * 3];
+        for y in 0..band_h {
+            for x in 0..width {
+                let idx = (y * width + x) * 3;
+                let grad = (y * 140 / band_h.max(1)) as i32;
+                let hwave = (((x * 11 + y * 5) % 56) as i32) - 28;
+                let vwave = (((x * 3 + y * 9) % 44) as i32) - 22;
+                bg[idx] = (55 + grad + hwave).clamp(15, 220) as u8;
+                bg[idx + 1] = (65 + grad + vwave).clamp(15, 220) as u8;
+                bg[idx + 2] = (85 + grad - hwave / 2).clamp(15, 220) as u8;
+            }
+        }
+        bg
+    }
+
+    /// Renders a scrolling frame over a static wallpaper (`~70%` static photo, `~30%` unique
+    /// bright/dark foreground cards with distinct widths, positions, and internal text stripes).
+    fn render_frame_over_static_wallpaper(
+        wallpaper: &[u8],
+        width: usize,
+        band_h: usize,
+        scroll_y: usize,
+    ) -> Vec<u8> {
+        let mut frame = wallpaper.to_vec();
+        // Cards placed every 130px in virtual document space, height 42px, width ~50..70% of row
+        // -> ~20-25% total foreground coverage over ~75-80% static photo wallpaper.
+        let card_pitch = 130usize;
+        let card_h = 42usize;
+
+        for y in 0..band_h {
+            let doc_y = scroll_y + y;
+            let card_id = (doc_y / card_pitch) as u32;
+            let local_y = doc_y % card_pitch;
+            if local_y >= card_h {
+                continue;
+            }
+            // Unique horizontal span and polarity per card so different scroll positions never alias.
+            let span_w = (width * (38 + ((card_id.wrapping_mul(37) % 24) as usize))) / 100;
+            let x0 = (width / 10)
+                + ((card_id.wrapping_mul(53) as usize) % width.saturating_sub(span_w + width / 5).max(1));
+            let x1 = (x0 + span_w).min(width - width / 12);
+
+            for x in x0..x1 {
+                let idx = (y * width + x) * 3;
+                let is_text = (local_y % 11) >= 3
+                    && (local_y % 11) <= 7
+                    && x > x0 + 6
+                    && x + 6 < x1
+                    && (((x as u32).wrapping_mul(13) ^ card_id.wrapping_mul(71) ^ (local_y as u32 * 29)) & 7) < 4;
+                if is_text {
+                    let dark = 12u8 + ((card_id * 17) % 24) as u8;
+                    frame[idx] = dark;
+                    frame[idx + 1] = dark;
+                    frame[idx + 2] = dark + 10;
+                } else {
+                    // Crisp white/off-white card bubble contrasting strongly against the photo wallpaper.
+                    let card_v = if card_id.is_multiple_of(3) { 248u8 } else { 238u8 };
+                    frame[idx] = card_v;
+                    frame[idx + 1] = card_v;
+                    frame[idx + 2] = 252;
+                }
+            }
+        }
+        frame
+    }
+
+    fn build_static_bg_band_from_rgb_frames(
+        width: u32,
+        band_h: u32,
+        rgb_frames: &[Vec<u8>],
+    ) -> StaticBgBand {
+        let dims = crate::types::FrameDims::new(width, band_h).unwrap();
+        let mut layout_opt = None;
+        let mut luma_frames = Vec::with_capacity(rgb_frames.len());
+        for rgb in rgb_frames {
+            let (layout, luma) = crate::chrome::rgb_to_roi_downscaled_luma(rgb, dims).unwrap();
+            layout_opt = Some(layout);
+            luma_frames.push(luma);
+        }
+        let refs: Vec<&[u8]> = luma_frames.iter().map(Vec::as_slice).collect();
+        let bg_luma = crate::background::StaticBgLuma::from_probe_frames(
+            layout_opt.unwrap(),
+            band_h,
+            &refs,
+            rgb_frames.len() - 1,
+        )
+        .unwrap();
+        let crop = crate::types::CropBand::full_frame(band_h).unwrap();
+        bg_luma.slice_crop_band(crop).unwrap()
+    }
+
+    #[test]
+    fn static_photo_bg_large_dy_beats_unmasked_wallpaper_lock() {
+        let width = 200usize;
+        let band_h = 1400usize;
+        let wallpaper = make_scenic_wallpaper_rgb(width, band_h);
+
+        // Probe frames scrolling across the static wallpaper to learn StaticBgBand.
+        let probe_frames: Vec<Vec<u8>> = (0..8)
+            .map(|i| render_frame_over_static_wallpaper(&wallpaper, width, band_h, i * 180))
+            .collect();
+        let bg_band = build_static_bg_band_from_rgb_frames(width as u32, band_h as u32, &probe_frames);
+        assert!(
+            bg_band.is_detected(),
+            "70% scenic wallpaper should be detected: {:?}",
+            bg_band.summary()
+        );
+
+        let anchor_rgb = render_frame_over_static_wallpaper(&wallpaper, width, band_h, 200);
+        let anchor_unmasked =
+            DownscaledBand::from_rgb24(&anchor_rgb, width as u32, band_h as u32).unwrap();
+        let anchor_masked = DownscaledBand::from_rgb24_with_bg(
+            &anchor_rgb,
+            width as u32,
+            band_h as u32,
+            Some(&bg_band),
+        )
+        .unwrap();
+        assert!(anchor_masked.has_fg_mask());
+
+        for &true_dy in &[400i32, 1000i32] {
+            let curr_rgb = render_frame_over_static_wallpaper(
+                &wallpaper,
+                width,
+                band_h,
+                200 + (true_dy as usize),
+            );
+
+            // Unmasked dense matcher is fooled by the 70% static photo wallpaper (biases to dy=0 or fails!).
+            let curr_unmasked =
+                DownscaledBand::from_rgb24(&curr_rgb, width as u32, band_h as u32).unwrap();
+            let unmasked_outcome = match_bands(&anchor_unmasked, &curr_unmasked).unwrap();
+            assert!(
+                !matches!(unmasked_outcome, MatchOutcome::Matched { dy, .. } if dy == true_dy),
+                "expected unmasked matcher to be biased by 70% static wallpaper at dy={true_dy}, got {unmasked_outcome:?}"
+            );
+
+            // Foreground-masked matcher nails exact dy with high confidence!
+            let curr_masked = DownscaledBand::from_rgb24_with_bg(
+                &curr_rgb,
+                width as u32,
+                band_h as u32,
+                Some(&bg_band),
+            )
+            .unwrap();
+            match match_bands(&anchor_masked, &curr_masked).unwrap() {
+                MatchOutcome::Matched {
+                    dy,
+                    confidence,
+                    runner_up_confidence,
+                } => {
+                    assert_eq!(dy, true_dy, "masked matcher must find exact dy={true_dy}");
+                    assert!(
+                        confidence > CONFIDENCE_THRESHOLD,
+                        "expected confident masked match (> {CONFIDENCE_THRESHOLD}), got {confidence}"
+                    );
+                    assert!(runner_up_confidence.is_finite());
+                }
+                other => panic!("expected masked Matched({true_dy}), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn differential_masked_matching_matches_bruteforce_and_avoids_dy0_inversion() {
+        let width = 160usize;
+        let band_h = 260usize;
+        let wallpaper = make_scenic_wallpaper_rgb(width, band_h);
+
+        // Probe frames shifted by 45px across 130px card pitch so every wallpaper pixel
+        // is exposed in >= 65% of probe frames (true median recovers the exact wallpaper).
+        let probe_frames: Vec<Vec<u8>> = (0..10)
+            .map(|i| render_frame_over_static_wallpaper(&wallpaper, width, band_h, i * 45))
+            .collect();
+        let bg_band = build_static_bg_band_from_rgb_frames(width as u32, band_h as u32, &probe_frames);
+        assert!(bg_band.is_detected());
+
+        let mut rng: u64 = 0xD1FF_9876_5432_10AB;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let max_shift = max_vertical_shift(band_h as u32);
+        for _ in 0..16 {
+            let base_y = 300 + (next_u64() as usize % 400);
+            // Keep shift within range that leaves at least one foreground card in the overlap.
+            let span = (2 * (max_shift / 2) + 1) as u64;
+            let true_dy = (next_u64() % span) as i32 - (max_shift / 2);
+            let curr_y = (base_y as i32 + true_dy) as usize;
+
+            let a_rgb = render_frame_over_static_wallpaper(&wallpaper, width, band_h, base_y);
+            let b_rgb = render_frame_over_static_wallpaper(&wallpaper, width, band_h, curr_y);
+            let a = DownscaledBand::from_rgb24_with_bg(&a_rgb, width as u32, band_h as u32, Some(&bg_band))
+                .unwrap();
+            let b = DownscaledBand::from_rgb24_with_bg(&b_rgb, width as u32, band_h as u32, Some(&bg_band))
+                .unwrap();
+
+            let ref_best = match_bands_bruteforce_ref(&a, &b);
+            let fast = match_bands(&a, &b).unwrap();
+
+            if true_dy == 0 {
+                assert_eq!(fast, MatchOutcome::Static);
+            } else {
+                match fast {
+                    MatchOutcome::Matched { dy, confidence, .. } => {
+                        assert_eq!(dy, ref_best.dy, "masked coarse-to-fine diverged from brute force");
+                        assert_eq!(dy, true_dy);
+                        assert!((confidence - ref_best.ncc).abs() < 1e-5);
+                    }
+                    other => panic!("expected masked Matched({true_dy}), got {other:?}"),
+                }
+            }
+        }
+
+        // Sparse foreground case: small card near top of frame A (y = 10..40) and a DIFFERENT
+        // small card near bottom of frame B (y = 210..240) -> no true match, and shifts with
+        // < MIN_MASKED_OVERLAP_PIXELS must score 0.0 (never invert to dy = 0 via unmasked fallback!).
+        let mut sparse_a = wallpaper.clone();
+        let mut sparse_b = wallpaper.clone();
+        for y in 10..40 {
+            for x in 40..120 {
+                let idx = (y * width + x) * 3;
+                sparse_a[idx..idx + 3].copy_from_slice(&[245, 245, 250]);
+            }
+        }
+        for y in 210..240 {
+            for x in 40..120 {
+                let idx = (y * width + x) * 3;
+                sparse_b[idx..idx + 3].copy_from_slice(&[20, 20, 25]);
+            }
+        }
+        let ba_sparse =
+            DownscaledBand::from_rgb24_with_bg(&sparse_a, width as u32, band_h as u32, Some(&bg_band))
+                .unwrap();
+        let bb_sparse =
+            DownscaledBand::from_rgb24_with_bg(&sparse_b, width as u32, band_h as u32, Some(&bg_band))
+                .unwrap();
+        assert!(ba_sparse.fg_pixel_count() >= MIN_MASKED_OVERLAP_PIXELS);
+        assert!(bb_sparse.fg_pixel_count() >= MIN_MASKED_OVERLAP_PIXELS);
+        match match_bands(&ba_sparse, &bb_sparse).unwrap() {
+            MatchOutcome::LowConfidenceGap { confidence, .. } => {
+                assert!(confidence.is_finite());
+                assert!(confidence < CONFIDENCE_THRESHOLD);
+            }
+            other => panic!("expected LowConfidenceGap for disjoint sparse cards, got {other:?}"),
+        }
+
+        // 100%-background frames:
+        // (1) Identical 100%-background frames -> Static (no NaN).
+        let pure_bg = DownscaledBand::from_rgb24_with_bg(
+            &wallpaper,
+            width as u32,
+            band_h as u32,
+            Some(&bg_band),
+        )
+        .unwrap();
+        assert_eq!(pure_bg.fg_pixel_count(), 0);
+        assert_eq!(match_bands(&pure_bg, &pure_bg).unwrap(), MatchOutcome::Static);
+
+        // (2) Foreground frame vs 100%-background frame -> LowConfidenceGap (NOT false dy = 0!).
+        match match_bands(&ba_sparse, &pure_bg).unwrap() {
+            MatchOutcome::LowConfidenceGap { confidence, .. } => {
+                assert!(confidence.is_finite());
+                assert!(confidence < CONFIDENCE_THRESHOLD);
+            }
+            other => panic!("expected LowConfidenceGap for fg->pure_bg, got {other:?}"),
+        }
+
+        // Mismatched StaticBgBand dimensions rejected fail-fast.
+        assert!(matches!(
+            DownscaledBand::from_rgb24_with_bg(&wallpaper[..width * 100 * 3], width as u32, 100, Some(&bg_band)),
+            Err(StitchError::ResolutionChangedMidStream { .. })
+        ));
+    }
+
+    #[test]
+    fn match_bands_local_accuracy_clamping_and_masked_parity() {
+        let width = 180usize;
+        let band_h = 300usize;
+        let page = make_rgb_page(width, 1200, 0x7777);
+
+        let a = DownscaledBand::from_rgb24(&slice_band_rgb(&page, width, 300, band_h), width as u32, band_h as u32).unwrap();
+        let b = DownscaledBand::from_rgb24(&slice_band_rgb(&page, width, 385, band_h), width as u32, band_h as u32).unwrap();
+
+        // True dy = +85; local refinement centered at 85 with radius 12 (< 16) finds exact +85
+        // and reports runner_up_confidence == 0.0 (no shift >= 16 px away from best_dy).
+        match match_bands_local(&a, &b, 85, 12).unwrap() {
+            MatchOutcome::Matched {
+                dy,
+                confidence,
+                runner_up_confidence,
+            } => {
+                assert_eq!(dy, 85);
+                assert!(confidence > 0.95);
+                assert!(runner_up_confidence.is_finite());
+                assert_eq!(runner_up_confidence, 0.0);
+            }
+            other => panic!("expected local Matched(85), got {other:?}"),
+        }
+
+        // Local refinement centered off by 7px (center=78, radius=12) also recovers exact +85.
+        match match_bands_local(&a, &b, 78, 12).unwrap() {
+            MatchOutcome::Matched { dy, confidence, .. } => {
+                assert_eq!(dy, 85);
+                assert!(confidence > 0.95);
+            }
+            other => panic!("expected local Matched(85), got {other:?}"),
+        }
+
+        // Mismatched dimensions fail fast with ResolutionChangedMidStream.
+        let smaller = DownscaledBand::from_rgb24(
+            &slice_band_rgb(&page, width, 0, band_h - 20),
+            width as u32,
+            (band_h - 20) as u32,
+        )
+        .unwrap();
+        assert!(matches!(
+            match_bands_local(&a, &smaller, 0, 12),
+            Err(StitchError::ResolutionChangedMidStream { .. })
+        ));
+
+        // Sub-minimum height (< MIN_OVERLAP_PX) fails fast with InvalidCropBand.
+        let h31 = MIN_OVERLAP_PX - 1;
+        let tiny = DownscaledBand::from_rgb24(&make_rgb_page(80, h31 as usize, 9), 80, h31).unwrap();
+        assert_eq!(
+            match_bands_local(&tiny, &tiny, 0, 4),
+            Err(StitchError::InvalidCropBand {
+                top: 0,
+                bottom: h31,
+                frame_height: h31,
+                min_active_band_px: MIN_OVERLAP_PX,
+            })
+        );
+
+        // Identical frames with 0 inside local window -> Static.
+        assert_eq!(match_bands_local(&a, &a, 4, 6).unwrap(), MatchOutcome::Static);
+
+        // Clamping extreme center_dy beyond ±max_shift and radius = 0 does not panic.
+        let extreme_hi = match_bands_local(&a, &b, 10_000, 12).unwrap();
+        assert!(matches!(extreme_hi, MatchOutcome::LowConfidenceGap { .. }));
+        let extreme_lo = match_bands_local(&a, &b, -10_000, 0).unwrap();
+        assert!(matches!(extreme_lo, MatchOutcome::LowConfidenceGap { .. }));
+
+        // Local masked matching over a 70% static photo wallpaper recovers exact dy.
+        let wallpaper = make_scenic_wallpaper_rgb(width, band_h);
+        let probe: Vec<Vec<u8>> = (0..10)
+            .map(|i| render_frame_over_static_wallpaper(&wallpaper, width, band_h, i * 45))
+            .collect();
+        let bg_band = build_static_bg_band_from_rgb_frames(width as u32, band_h as u32, &probe);
+        let ma = DownscaledBand::from_rgb24_with_bg(
+            &render_frame_over_static_wallpaper(&wallpaper, width, band_h, 100),
+            width as u32,
+            band_h as u32,
+            Some(&bg_band),
+        )
+        .unwrap();
+        let mb = DownscaledBand::from_rgb24_with_bg(
+            &render_frame_over_static_wallpaper(&wallpaper, width, band_h, 210),
+            width as u32,
+            band_h as u32,
+            Some(&bg_band),
+        )
+        .unwrap();
+        match match_bands_local(&ma, &mb, 102, 12).unwrap() {
+            MatchOutcome::Matched { dy, confidence, .. } => {
+                assert_eq!(dy, 110);
+                assert!(confidence > 0.80, "expected high local masked confidence, got {confidence}");
+            }
+            other => panic!("expected local masked Matched(110), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runner_up_confidence_distinguishes_unique_from_periodic_patterns() {
+        let width = 160usize;
+        let band_h = 280usize;
+
+        // 1. Unique varied page -> runner_up_confidence is low (< 0.45).
+        let unique_page = make_varied_rgb_page(width, 900, 0x1357_2468_9ACE_BDF0);
+        let ua = DownscaledBand::from_rgb24(
+            &slice_band_rgb(&unique_page, width, 100, band_h),
+            width as u32,
+            band_h as u32,
+        )
+        .unwrap();
+        let ub = DownscaledBand::from_rgb24(
+            &slice_band_rgb(&unique_page, width, 160, band_h),
+            width as u32,
+            band_h as u32,
+        )
+        .unwrap();
+        match match_bands(&ua, &ub).unwrap() {
+            MatchOutcome::Matched {
+                dy,
+                confidence,
+                runner_up_confidence,
+            } => {
+                assert_eq!(dy, 60);
+                assert!(confidence > 0.95);
+                assert!(
+                    runner_up_confidence < 0.45,
+                    "expected low runner_up_confidence on unique content, got {runner_up_confidence}"
+                );
+            }
+            other => panic!("expected Matched(60) on unique page, got {other:?}"),
+        }
+
+        // 2. Strictly periodic repeating card list (period = 48 px >= 16 px separation) ->
+        // runner_up_confidence is high (> 0.85), surfacing shift ambiguity cleanly!
+        let period = 48usize;
+        let tile = make_varied_rgb_page(width, period, 0xAAAA_5555_1111_2222);
+        let mut periodic_page = Vec::with_capacity(width * 900 * 3);
+        for y in 0..900 {
+            let ty = y % period;
+            periodic_page.extend_from_slice(&tile[ty * width * 3..(ty + 1) * width * 3]);
+        }
+        let pa = DownscaledBand::from_rgb24(
+            &slice_band_rgb(&periodic_page, width, 100, band_h),
+            width as u32,
+            band_h as u32,
+        )
+        .unwrap();
+        // Shift by half a period (24 px) so dy = +24, -24, +72, ... all align identically
+        // (avoiding dy = 48 == period which is identical to dy = 0 / Static).
+        let pb = DownscaledBand::from_rgb24(
+            &slice_band_rgb(&periodic_page, width, 124, band_h),
+            width as u32,
+            band_h as u32,
+        )
+        .unwrap();
+        match match_bands(&pa, &pb).unwrap() {
+            MatchOutcome::Matched {
+                confidence,
+                runner_up_confidence,
+                ..
+            } => {
+                assert!(confidence > 0.95);
+                assert!(
+                    runner_up_confidence > 0.85,
+                    "expected elevated runner_up_confidence on periodic content, got {runner_up_confidence}"
+                );
+            }
+            other => panic!("expected Matched on periodic page, got {other:?}"),
+        }
     }
 }

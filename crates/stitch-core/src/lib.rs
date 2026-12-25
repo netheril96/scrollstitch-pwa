@@ -1,5 +1,6 @@
 #![deny(warnings)]
 
+pub mod background;
 pub mod chrome;
 pub mod encoder;
 pub mod matcher;

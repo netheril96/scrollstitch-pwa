@@ -600,8 +600,15 @@ impl Default for StripLimits {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MatchOutcome {
     Static,
-    Matched { dy: i32, confidence: f32 },
-    LowConfidenceGap { best_dy: i32, confidence: f32 },
+    Matched {
+        dy: i32,
+        confidence: f32,
+        runner_up_confidence: f32,
+    },
+    LowConfidenceGap {
+        best_dy: i32,
+        confidence: f32,
+    },
 }
 
 /// Classification of a committed stitch seam in the output strip.
