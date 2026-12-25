@@ -1,4 +1,6 @@
+import './ui/styles.css';
 import { registerServiceWorker } from './sw-register.ts';
+import { ScrollStitchApp } from './ui/app.ts';
 
 export function createStitchWorker(): Worker {
   return new Worker(new URL('./worker/stitch.worker.ts', import.meta.url), {
@@ -8,16 +10,10 @@ export function createStitchWorker(): Worker {
 
 const appRoot = document.getElementById('app');
 if (appRoot) {
-  appRoot.dataset.ready = 'true';
-  // Keep a lazy reference to the worker factory on the root controller hook so Vite
-  // emits the worker + WASM chunks cleanly without spawning a worker during bootstrap.
-  appRoot.addEventListener(
-    'scrollstitch:init-worker',
-    () => {
-      createStitchWorker();
-    },
-    { once: true },
-  );
+  new ScrollStitchApp({
+    root: appRoot,
+    createWorker: createStitchWorker,
+  });
 }
 
 void registerServiceWorker();

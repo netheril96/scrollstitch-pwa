@@ -318,6 +318,7 @@ describe('PWA production bundle, CSP, manifest, and Service Worker precache', ()
       expect(addedUrls).not.toContain(`https://scrollstitch.example/${SW_FILENAME}`);
 
       expect(addedUrls.some((u) => u.endsWith('.html'))).toBe(true);
+      expect(addedUrls.some((u) => u.endsWith('.css'))).toBe(true);
       expect(addedUrls.some((u) => u.endsWith('.webmanifest'))).toBe(true);
       expect(addedUrls.some((u) => u.endsWith('.png'))).toBe(true);
       expect(addedUrls.some((u) => u.endsWith('.svg'))).toBe(true);
