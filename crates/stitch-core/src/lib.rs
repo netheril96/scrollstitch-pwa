@@ -2,6 +2,7 @@
 
 pub mod chrome;
 pub mod matcher;
+pub mod stitcher;
 pub mod store;
 pub mod types;
 

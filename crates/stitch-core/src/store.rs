@@ -28,6 +28,28 @@ pub trait ByteStore {
     }
 }
 
+impl<S: ByteStore + ?Sized> ByteStore for &mut S {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
+        (**self).read_exact_at(offset, buf)
+    }
+
+    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), StoreError> {
+        (**self).write_all_at(offset, buf)
+    }
+
+    fn len(&mut self) -> Result<u64, StoreError> {
+        (**self).len()
+    }
+
+    fn truncate(&mut self, len: u64) -> Result<(), StoreError> {
+        (**self).truncate(len)
+    }
+
+    fn flush(&mut self) -> Result<(), StoreError> {
+        (**self).flush()
+    }
+}
+
 /// Computes the byte stride of one RGB24 row (`width * 3`) using checked `u64` arithmetic.
 pub fn row_stride_bytes(width: u32) -> Result<u64, StoreError> {
     u64::from(width)
