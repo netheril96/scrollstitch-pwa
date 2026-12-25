@@ -1,7 +1,9 @@
 #![deny(warnings)]
 
 pub mod chrome;
+pub mod encoder;
 pub mod matcher;
+pub mod scaler;
 pub mod stitcher;
 pub mod store;
 pub mod types;
