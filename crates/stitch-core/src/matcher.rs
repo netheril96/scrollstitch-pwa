@@ -1,6 +1,7 @@
-use crate::chrome::rgb_pixel_luma;
+use crate::chrome::downsample_interleaved_row_to_roi_luma;
 use crate::types::{
-    BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, MIN_OVERLAP_PX, MatchOutcome, StitchError,
+    BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, MIN_OVERLAP_PX, MatchOutcome, RoiHorizontalLayout,
+    StitchError,
 };
 
 /// Minimum normalized cross-correlation required for a confident vertical scroll match.
@@ -330,40 +331,19 @@ impl DownscaledBand {
             return Err(StitchError::InvalidBufferLength { expected, actual });
         }
 
+        let layout = RoiHorizontalLayout::for_width(width)?;
         let src_w = width as usize;
         let h = height as usize;
-        let margin = if src_w >= 40 { src_w / 20 } else { 0 };
-        let roi_start = margin;
-        let roi_w = src_w - 2 * margin;
-        let ds_w = (roi_w / 4).max(1);
+        let ds_w = layout.ds_width() as usize;
 
-        let mut luma = vec![0u8; ds_w * h];
+        let mut luma = vec![0u8; layout.luma_len(height)?];
         let mut row_profile = vec![[0u8; PROFILE_BUCKETS]; h];
 
         let row_stride = src_w * channels;
         for y in 0..h {
             let src_row = &bytes[y * row_stride..(y + 1) * row_stride];
             let dst_row = &mut luma[y * ds_w..(y + 1) * ds_w];
-
-            for (dx, dst_px) in dst_row.iter_mut().enumerate() {
-                let x_begin = roi_start + dx * 4;
-                let x_end = if dx + 1 == ds_w {
-                    roi_start + roi_w
-                } else {
-                    (x_begin + 4).min(roi_start + roi_w)
-                };
-                let mut acc: u32 = 0;
-                let count = (x_end - x_begin) as u32;
-                for x in x_begin..x_end {
-                    let base = x * channels;
-                    acc += u32::from(rgb_pixel_luma(
-                        src_row[base],
-                        src_row[base + 1],
-                        src_row[base + 2],
-                    ));
-                }
-                *dst_px = ((acc + count / 2) / count) as u8;
-            }
+            downsample_interleaved_row_to_roi_luma(src_row, channels, layout, dst_row);
 
             let prof = &mut row_profile[y];
             for (b_idx, slot) in prof.iter_mut().enumerate() {

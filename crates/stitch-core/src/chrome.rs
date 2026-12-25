@@ -1,41 +1,120 @@
 use crate::types::{
-    BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, CropBand, FrameDims, MIN_ACTIVE_BAND_PX,
-    StitchError,
+    BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, ChromeStopReason, CropBand, FrameDims,
+    MIN_ACTIVE_BAND_PX, ProbePairMetrics, RoiHorizontalLayout, StitchError, TrimReason,
 };
 
 /// Minimum central-band MAD between consecutive probe frames required to classify
-/// a pair as a moving pair (filters out stationary pauses at recording start/end).
-const PAIR_MOTION_THRESHOLD: f32 = 2.5;
+/// a pair as a moving pair (filters out stationary pauses while remaining sensitive
+/// to slow scrolling over static photo backgrounds).
+const PAIR_MOTION_THRESHOLD: f32 = 1.5;
 
-/// Maximum aggregated per-row pixel MAD for opaque static chrome (status bar, solid nav/tab bars).
+/// Maximum median per-row pixel MAD for opaque static chrome (status bar, solid nav/tab bars).
 const OPAQUE_ROW_MAD_THRESHOLD: f32 = 2.5;
+
+/// Maximum per-pixel luma difference (`|a - b| <= 4`) considered unchanged when computing
+/// per-row `static_pixel_fraction`.
+const OPAQUE_STATIC_PIXEL_DIFF: u8 = 4;
+
+/// Minimum 20th-percentile `static_pixel_fraction` across moving pairs for opaque static chrome
+/// (ignores pulsing status-bar recording indicators and ticking clocks without swallowing
+/// sparse scrolling chat rows).
+const OPAQUE_STATIC_FRACTION_THRESHOLD: f32 = 0.85;
 
 /// Maximum aggregated per-row pixel MAD permitted for a translucent/frosted iOS chrome row
 /// whose blurred background tint shifts while foreground text/icons stay pinned.
 const FROSTED_MAX_PIXEL_MAD: f32 = 36.0;
 
-/// Minimum mean horizontal-edge energy (`|I(x+1) - I(x)|`) required to identify pinned
-/// foreground structure (text/icons) on a translucent/frosted bar.
+/// Full-width frosted chrome thresholds.
 const FROSTED_MIN_EDGE_ENERGY: f32 = 4.0;
-
-/// Maximum aggregated horizontal-edge diff for a frosted bar row (also bounded to 25% of edge energy).
 const FROSTED_MAX_EDGE_MAD: f32 = 3.5;
-
-/// Maximum horizontal-edge diff for blurred frosted padding adjacent to a pinned frosted anchor.
 const FROSTED_PADDING_EDGE_MAD: f32 = 2.0;
 
+/// `4×`-horizontally-downscaled ROI frosted chrome thresholds.
+const FROSTED_MIN_EDGE_ENERGY_DS: f32 = 2.0;
+const FROSTED_MAX_EDGE_MAD_DS: f32 = 2.0;
+const FROSTED_PADDING_EDGE_MAD_DS: f32 = 1.5;
+
+/// Auto-trim vertical border fractions and thresholds.
+const AUTOTRIM_TOP_BORDER_PCT: u64 = 12;
+const AUTOTRIM_BOTTOM_BORDER_PCT: u64 = 15;
+const AUTOTRIM_MAX_TRIM_PCT: u128 = 35;
+const AUTOTRIM_BORDER_STABLE_MAD: f32 = 6.0;
+const AUTOTRIM_GLOBAL_DIM_THRESHOLD: f32 = 18.0;
+const AUTOTRIM_BOTH_BORDERS_MIN_MAD: f32 = 18.0;
+const AUTOTRIM_BOTH_BORDERS_SCALE: f32 = 3.0;
+const AUTOTRIM_SINGLE_BORDER_SPIKE_MAD: f32 = 32.0;
+
+/// Borrowed `4×`-horizontally-downscaled ROI luma probe frame paired with its presentation timestamp.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeLumaFrame<'a> {
+    pub timestamp_us: u64,
+    pub luma: &'a [u8],
+}
+
+/// Result of automatic start/end scene-cut trimming across sparse probe frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoTrimResult {
+    pub trim_start_us: u64,
+    pub trim_end_us: u64,
+    pub start_reason: TrimReason,
+    pub end_reason: TrimReason,
+    pub clean_start_idx: usize,
+    pub clean_end_idx: usize,
+    pub pairs: Vec<ProbePairMetrics>,
+}
+
 /// Result of sparse-probe static chrome detection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChromeDetection {
     pub crop: CropBand,
     pub moving_pairs: usize,
     pub total_pairs: usize,
+    pub top_stop_reason: Option<ChromeStopReason>,
+    pub bottom_stop_reason: Option<ChromeStopReason>,
 }
 
 /// Converts a single sRGB pixel `(r, g, b)` to BT.601 integer luma.
 #[inline]
 pub(crate) fn rgb_pixel_luma(r: u8, g: u8, b: u8) -> u8 {
     ((77u32 * u32::from(r) + 150u32 * u32::from(g) + 29u32 * u32::from(b) + 128) >> 8) as u8
+}
+
+/// Downscales one interleaved RGB24 or RGBA32 scanline to `layout.ds_width` BT.601 luma
+/// samples using exact `4×` horizontal box averaging over `[roi_start .. roi_start + roi_width)`.
+///
+/// Shared by probe luma extraction, `StaticBgLuma`, and `DownscaledBand` so pixel coordinates
+/// match 1-to-1 across the entire pipeline.
+#[inline]
+pub(crate) fn downsample_interleaved_row_to_roi_luma(
+    src_row: &[u8],
+    channels: usize,
+    layout: RoiHorizontalLayout,
+    dst_row: &mut [u8],
+) {
+    let roi_start = layout.roi_start() as usize;
+    let roi_end = roi_start + (layout.roi_width() as usize);
+    let ds_w = layout.ds_width() as usize;
+    debug_assert_eq!(dst_row.len(), ds_w);
+
+    for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+        let x_begin = roi_start + dx * 4;
+        let x_end = if dx + 1 == ds_w {
+            roi_end
+        } else {
+            (x_begin + 4).min(roi_end)
+        };
+        let mut acc: u32 = 0;
+        let count = (x_end - x_begin) as u32;
+        for x in x_begin..x_end {
+            let base = x * channels;
+            acc += u32::from(rgb_pixel_luma(
+                src_row[base],
+                src_row[base + 1],
+                src_row[base + 2],
+            ));
+        }
+        *dst_px = ((acc + count / 2) / count) as u8;
+    }
 }
 
 /// Converts a full-frame packed RGBA32 buffer (`width * height * 4`) to BT.601 grayscale luma.
@@ -82,6 +161,72 @@ pub fn rgb_to_luma(rgb: &[u8], dims: FrameDims) -> Result<Vec<u8>, StitchError> 
     Ok(out)
 }
 
+fn interleaved_to_roi_downscaled_luma(
+    bytes: &[u8],
+    dims: FrameDims,
+    channels: usize,
+) -> Result<(RoiHorizontalLayout, Vec<u8>), StitchError> {
+    let expected = dims.pixel_count() * (channels as u64);
+    let actual = bytes.len() as u64;
+    if actual != expected {
+        return Err(StitchError::InvalidBufferLength { expected, actual });
+    }
+
+    let layout = RoiHorizontalLayout::for_width(dims.width())?;
+    let ds_w = layout.ds_width() as usize;
+    let h = dims.height() as usize;
+    let out_len = layout.luma_len(dims.height())?;
+    let mut out = vec![0u8; out_len];
+
+    let src_row_bytes = (dims.width() as usize) * channels;
+    for y in 0..h {
+        let src_row = &bytes[y * src_row_bytes..(y + 1) * src_row_bytes];
+        let dst_row = &mut out[y * ds_w..(y + 1) * ds_w];
+        downsample_interleaved_row_to_roi_luma(src_row, channels, layout, dst_row);
+    }
+
+    Ok((layout, out))
+}
+
+/// Converts a full-frame packed RGBA32 buffer (`width * height * 4`) to a `4×`-horizontally-
+/// downscaled ROI grayscale luma buffer (`layout.ds_width × height`).
+pub fn rgba_to_roi_downscaled_luma(
+    rgba: &[u8],
+    dims: FrameDims,
+) -> Result<(RoiHorizontalLayout, Vec<u8>), StitchError> {
+    interleaved_to_roi_downscaled_luma(rgba, dims, BYTES_PER_RGBA_PIXEL as usize)
+}
+
+/// Converts a full-frame packed RGB24 buffer (`width * height * 3`) to a `4×`-horizontally-
+/// downscaled ROI grayscale luma buffer (`layout.ds_width × height`).
+pub fn rgb_to_roi_downscaled_luma(
+    rgb: &[u8],
+    dims: FrameDims,
+) -> Result<(RoiHorizontalLayout, Vec<u8>), StitchError> {
+    interleaved_to_roi_downscaled_luma(rgb, dims, BYTES_PER_RGB_PIXEL as usize)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrostedThresholds {
+    min_edge_energy: f32,
+    max_edge_mad: f32,
+    padding_edge_mad: f32,
+}
+
+impl FrostedThresholds {
+    const FULL_WIDTH: Self = Self {
+        min_edge_energy: FROSTED_MIN_EDGE_ENERGY,
+        max_edge_mad: FROSTED_MAX_EDGE_MAD,
+        padding_edge_mad: FROSTED_PADDING_EDGE_MAD,
+    };
+
+    const ROI_DOWNSCALED: Self = Self {
+        min_edge_energy: FROSTED_MIN_EDGE_ENERGY_DS,
+        max_edge_mad: FROSTED_MAX_EDGE_MAD_DS,
+        padding_edge_mad: FROSTED_PADDING_EDGE_MAD_DS,
+    };
+}
+
 #[derive(Debug, Clone, Copy)]
 enum RowKind {
     OpaqueStatic,
@@ -93,24 +238,39 @@ enum RowKind {
 #[derive(Debug, Clone, Copy)]
 struct RowMetrics {
     pixel_mad: f32,
+    static_pixel_fraction: f32,
     edge_mad: f32,
     edge_energy: f32,
 }
 
-fn horizontal_roi(width: usize) -> (usize, usize) {
-    let margin = if width >= 40 { width / 20 } else { 0 };
-    (margin, width - margin)
+impl RowMetrics {
+    const fn to_stop_reason(self, y: u32) -> ChromeStopReason {
+        ChromeStopReason {
+            y,
+            pixel_mad: self.pixel_mad,
+            static_pixel_fraction: self.static_pixel_fraction,
+            edge_mad: self.edge_mad,
+            edge_energy: self.edge_energy,
+        }
+    }
 }
 
-fn central_band_mad(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
-    let (x0, x1) = horizontal_roi(width);
-    let y0 = height / 4;
-    let y1 = ((height * 3) / 4).max(y0 + 1).min(height);
+fn central_band_mad_roi(
+    a: &[u8],
+    b: &[u8],
+    frame_width: usize,
+    x0: usize,
+    x1: usize,
+    height: usize,
+) -> f32 {
+    let h_u64 = height as u64;
+    let y0 = (h_u64 / 4) as usize;
+    let y1 = ((h_u64 * 3) / 4).max((y0 as u64) + 1).min(h_u64) as usize;
 
     let mut sum_diff: u64 = 0;
     let mut count: u64 = 0;
     for y in y0..y1 {
-        let row_start = y * width;
+        let row_start = y * frame_width;
         let ra = &a[row_start + x0..row_start + x1];
         let rb = &b[row_start + x0..row_start + x1];
         for (&pa, &pb) in ra.iter().zip(rb.iter()) {
@@ -126,25 +286,383 @@ fn central_band_mad(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
     }
 }
 
-fn high_percentile(values: &mut [f32]) -> f32 {
+fn median_f32(values: &mut [f32]) -> f32 {
     debug_assert!(!values.is_empty());
     values.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((values.len() * 4) / 5).min(values.len() - 1);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+fn percentile_20_f32(values: &mut [f32]) -> f32 {
+    debug_assert!(!values.is_empty());
+    values.sort_by(|a, b| a.total_cmp(b));
+    let idx = (values.len() / 5).min(values.len() - 1);
     values[idx]
 }
 
-fn classify_row(m: RowMetrics) -> RowKind {
-    if m.pixel_mad <= OPAQUE_ROW_MAD_THRESHOLD {
+fn median_u8(values: &mut [u8]) -> u8 {
+    debug_assert!(!values.is_empty());
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        ((u16::from(values[mid - 1]) + u16::from(values[mid])) / 2) as u8
+    }
+}
+
+fn slice_mad(a: &[u8], b: &[u8]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len().min(b.len());
+    if len == 0 {
+        return 0.0;
+    }
+    let mut sum: u64 = 0;
+    for (&pa, &pb) in a[..len].iter().zip(b[..len].iter()) {
+        sum += u64::from(pa.abs_diff(pb));
+    }
+    (sum as f64 / len as f64) as f32
+}
+
+fn frame_mean_luma(luma: &[u8]) -> f32 {
+    if luma.is_empty() {
+        return 0.0;
+    }
+    let sum: u64 = luma.iter().map(|&v| u64::from(v)).sum();
+    (sum as f64 / luma.len() as f64) as f32
+}
+
+fn compute_median_region(
+    frames: &[ProbeLumaFrame<'_>],
+    indices: &[usize],
+    byte_start: usize,
+    byte_len: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; byte_len];
+    let mut samples = Vec::with_capacity(indices.len());
+    for (offset, dst) in out.iter_mut().enumerate() {
+        samples.clear();
+        let idx = byte_start + offset;
+        for &fi in indices {
+            samples.push(frames[fi].luma[idx]);
+        }
+        *dst = median_u8(&mut samples);
+    }
+    out
+}
+
+/// Automatically detects leading/trailing out-of-session scene cuts (e.g. Control Center
+/// dismissal or dimmed "Stop Recording" sheet) on `4×`-downscaled ROI probe frames.
+///
+/// - Selects canonical middle-session frames strictly by timestamp fraction `[0.25..0.75]`.
+/// - Preserves legitimate light↔dark scrolling content when static borders remain intact.
+/// - Never trims `> 35%` from either end and always preserves at least `2` clean frames.
+pub fn detect_auto_trim(
+    layout: RoiHorizontalLayout,
+    height: u32,
+    frames: &[ProbeLumaFrame<'_>],
+    first_ts_us: u64,
+    duration_us: u64,
+) -> Result<AutoTrimResult, StitchError> {
+    if height == 0 {
+        return Err(StitchError::InvalidDimension {
+            width: layout.ds_width(),
+            height,
+        });
+    }
+    if first_ts_us >= duration_us {
+        return Err(StitchError::InvalidTrimRange {
+            start_us: first_ts_us,
+            end_us: duration_us,
+            duration_us,
+        });
+    }
+    if frames.len() < 2 {
+        return Err(StitchError::InsufficientFramesInTrimRange {
+            frame_count: frames.len() as u32,
+        });
+    }
+    if frames.windows(2).any(|w| w[0].timestamp_us > w[1].timestamp_us) {
+        return Err(StitchError::InvalidConfig(
+            "probe frame timestamps must be monotonically non-decreasing".to_owned(),
+        ));
+    }
+
+    let expected_len = layout.luma_len(height)?;
+    for frame in frames {
+        if frame.luma.len() != expected_len {
+            return Err(StitchError::InvalidBufferLength {
+                expected: expected_len as u64,
+                actual: frame.luma.len() as u64,
+            });
+        }
+    }
+
+    let w = layout.ds_width() as usize;
+    let h = height as usize;
+    let h_u64 = u64::from(height);
+    let top_h = ((h_u64 * AUTOTRIM_TOP_BORDER_PCT) / 100).max(1).min(h_u64) as usize;
+    let bottom_h = ((h_u64 * AUTOTRIM_BOTTOM_BORDER_PCT) / 100)
+        .max(1)
+        .min(h_u64) as usize;
+    let top_bytes = top_h * w;
+    let bottom_start = (h - bottom_h) * w;
+    let bottom_bytes = bottom_h * w;
+    let central_y0 = (h_u64 / 4) as usize;
+    let central_y1 = ((h_u64 * 3) / 4)
+        .max((central_y0 as u64) + 1)
+        .min(h_u64) as usize;
+    let central_start = central_y0 * w;
+    let central_end = central_y1 * w;
+
+    // 1. Select canonical middle-session frames strictly by timestamp fraction [0.25..0.75].
+    let span_us = duration_us - first_ts_us;
+    let mid_start_us = first_ts_us + span_us / 4;
+    let mid_end_us = first_ts_us + ((u128::from(span_us) * 3) / 4) as u64;
+
+    let mut mid_indices: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| {
+            if f.timestamp_us >= mid_start_us && f.timestamp_us <= mid_end_us {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if mid_indices.len() < 2 {
+        let mid_us = first_ts_us + span_us / 2;
+        let mut by_dist: Vec<(u64, usize)> = frames
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| (f.timestamp_us.abs_diff(mid_us), idx))
+            .collect();
+        by_dist.sort_by_key(|&(dist, idx)| (dist, idx));
+        mid_indices.clear();
+        mid_indices.push(by_dist[0].1);
+        mid_indices.push(by_dist[1].1);
+        mid_indices.sort_unstable();
+    }
+
+    // 2. Compute per-frame mean luma and canonical middle-session references.
+    let mean_lumas: Vec<f32> = frames.iter().map(|f| frame_mean_luma(f.luma)).collect();
+    let mut mid_lumas: Vec<f32> = mid_indices.iter().map(|&i| mean_lumas[i]).collect();
+    let session_luma = median_f32(&mut mid_lumas);
+    let mut mid_luma_devs: Vec<f32> = mid_indices
+        .iter()
+        .map(|&i| (mean_lumas[i] - session_luma).abs())
+        .collect();
+    let session_luma_mad = median_f32(&mut mid_luma_devs);
+
+    let ref_top = compute_median_region(frames, &mid_indices, 0, top_bytes);
+    let ref_bottom = compute_median_region(frames, &mid_indices, bottom_start, bottom_bytes);
+
+    let mut mid_top_mads: Vec<f32> = mid_indices
+        .iter()
+        .map(|&i| slice_mad(&frames[i].luma[..top_bytes], &ref_top))
+        .collect();
+    let session_top_mad = median_f32(&mut mid_top_mads);
+
+    let mut mid_bottom_mads: Vec<f32> = mid_indices
+        .iter()
+        .map(|&i| slice_mad(&frames[i].luma[bottom_start..bottom_start + bottom_bytes], &ref_bottom))
+        .collect();
+    let session_bottom_mad = median_f32(&mut mid_bottom_mads);
+
+    let borders_stable_in_session = session_top_mad <= AUTOTRIM_BORDER_STABLE_MAD
+        && session_bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD;
+    let dim_threshold = AUTOTRIM_GLOBAL_DIM_THRESHOLD.max(2.5 * session_luma_mad);
+    let top_both_threshold =
+        AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_top_mad);
+    let bottom_both_threshold =
+        AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_bottom_mad);
+
+    // 3. Classify each frame against the canonical session.
+    let max_trim_us = ((u128::from(span_us) * AUTOTRIM_MAX_TRIM_PCT) / 100) as u64;
+    let max_lead_ts_us = first_ts_us.saturating_add(max_trim_us);
+    let min_trail_ts_us = duration_us.saturating_sub(max_trim_us);
+
+    let mut frame_reasons = vec![TrimReason::None; frames.len()];
+    for (k, frame) in frames.iter().enumerate() {
+        let in_boundary_window =
+            frame.timestamp_us <= max_lead_ts_us || frame.timestamp_us >= min_trail_ts_us;
+        if !in_boundary_window {
+            continue;
+        }
+
+        let top_ref_mad = slice_mad(&frame.luma[..top_bytes], &ref_top);
+        let bottom_ref_mad = slice_mad(
+            &frame.luma[bottom_start..bottom_start + bottom_bytes],
+            &ref_bottom,
+        );
+
+        // Light<->dark content guard: intact static borders guarantee in-session content
+        // regardless of global luma shifts.
+        if borders_stable_in_session
+            && top_ref_mad <= AUTOTRIM_BORDER_STABLE_MAD
+            && bottom_ref_mad <= AUTOTRIM_BORDER_STABLE_MAD
+        {
+            continue;
+        }
+
+        let luma_diff = (mean_lumas[k] - session_luma).abs();
+        let is_dimmed = luma_diff > dim_threshold;
+        let both_borders =
+            top_ref_mad > top_both_threshold && bottom_ref_mad > bottom_both_threshold;
+        let single_border = (top_ref_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD
+            && session_top_mad <= AUTOTRIM_BORDER_STABLE_MAD)
+            || (bottom_ref_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD
+                && session_bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD);
+
+        frame_reasons[k] = if is_dimmed {
+            TrimReason::GlobalDimming
+        } else if both_borders {
+            TrimReason::BothBordersChanged
+        } else if single_border {
+            TrimReason::BorderChange
+        } else {
+            TrimReason::None
+        };
+    }
+
+    // 4. Compute consecutive pair metrics for diagnostics.
+    let mut pairs = Vec::with_capacity(frames.len() - 1);
+    for i in 0..(frames.len() - 1) {
+        let a = frames[i].luma;
+        let b = frames[i + 1].luma;
+        let central_mad = slice_mad(&a[central_start..central_end], &b[central_start..central_end]);
+        let top_mad = slice_mad(&a[..top_bytes], &b[..top_bytes]);
+        let bottom_mad = slice_mad(
+            &a[bottom_start..bottom_start + bottom_bytes],
+            &b[bottom_start..bottom_start + bottom_bytes],
+        );
+        let luma_shift = mean_lumas[i + 1] - mean_lumas[i];
+
+        let transition_in_out =
+            (frame_reasons[i] != TrimReason::None) != (frame_reasons[i + 1] != TrimReason::None);
+        let borders_intact_pair = borders_stable_in_session
+            && top_mad <= AUTOTRIM_BORDER_STABLE_MAD
+            && bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD;
+        let sharp_pair_cut = !borders_intact_pair
+            && (luma_shift.abs() > dim_threshold
+                || (top_mad > top_both_threshold && bottom_mad > bottom_both_threshold));
+
+        pairs.push(ProbePairMetrics {
+            t0_us: frames[i].timestamp_us,
+            t1_us: frames[i + 1].timestamp_us,
+            central_mad,
+            top_mad,
+            bottom_mad,
+            luma_shift,
+            is_scene_cut: transition_in_out || sharp_pair_cut,
+        });
+    }
+
+    // 5. Walk inward from start and end, strictly enforcing <= 35% trim and >= 2 clean frames.
+    let mut clean_start_idx = 0usize;
+    let mut leading_trimmed = false;
+    let mut start_reason = TrimReason::None;
+    for (k, &reason) in frame_reasons.iter().enumerate() {
+        if reason == TrimReason::None {
+            break;
+        }
+        if frames[k].timestamp_us > max_lead_ts_us {
+            break;
+        }
+        if frames.len() - (k + 1) < 2 {
+            break;
+        }
+        if !leading_trimmed {
+            start_reason = reason;
+        }
+        leading_trimmed = true;
+        clean_start_idx = k + 1;
+    }
+
+    let mut clean_end_idx = frames.len();
+    let mut trailing_trimmed = false;
+    let mut end_reason = TrimReason::None;
+    for k in (0..frames.len()).rev() {
+        let reason = frame_reasons[k];
+        if reason == TrimReason::None {
+            break;
+        }
+        if frames[k].timestamp_us < min_trail_ts_us {
+            break;
+        }
+        if k < clean_start_idx + 2 {
+            break;
+        }
+        if !trailing_trimmed {
+            end_reason = reason;
+        }
+        trailing_trimmed = true;
+        clean_end_idx = k;
+    }
+
+    // Advance/back off by 1 extra safety margin frame when trimmed and still within limits.
+    if leading_trimmed
+        && clean_end_idx - clean_start_idx > 2
+        && frame_reasons[clean_start_idx + 1] == TrimReason::None
+        && frames[clean_start_idx + 1].timestamp_us <= max_lead_ts_us
+    {
+        clean_start_idx += 1;
+    }
+    if trailing_trimmed
+        && clean_end_idx - clean_start_idx > 2
+        && frame_reasons[clean_end_idx - 2] == TrimReason::None
+        && frames[clean_end_idx - 2].timestamp_us >= min_trail_ts_us
+    {
+        clean_end_idx -= 1;
+    }
+
+    let trim_start_us = if leading_trimmed {
+        frames[clean_start_idx]
+            .timestamp_us
+            .clamp(first_ts_us, max_lead_ts_us)
+    } else {
+        first_ts_us
+    };
+    let trim_end_us = if trailing_trimmed {
+        frames[clean_end_idx - 1]
+            .timestamp_us
+            .clamp(min_trail_ts_us, duration_us)
+    } else {
+        duration_us
+    };
+
+    debug_assert!(trim_start_us < trim_end_us);
+
+    Ok(AutoTrimResult {
+        trim_start_us,
+        trim_end_us,
+        start_reason,
+        end_reason,
+        clean_start_idx,
+        clean_end_idx,
+        pairs,
+    })
+}
+
+fn classify_row(m: RowMetrics, thresholds: FrostedThresholds) -> RowKind {
+    if m.pixel_mad <= OPAQUE_ROW_MAD_THRESHOLD
+        || m.static_pixel_fraction >= OPAQUE_STATIC_FRACTION_THRESHOLD
+    {
         return RowKind::OpaqueStatic;
     }
 
     if m.pixel_mad <= FROSTED_MAX_PIXEL_MAD {
-        if m.edge_energy >= FROSTED_MIN_EDGE_ENERGY
-            && m.edge_mad <= (m.edge_energy * 0.25).min(FROSTED_MAX_EDGE_MAD)
+        if m.edge_energy >= thresholds.min_edge_energy
+            && m.edge_mad <= (m.edge_energy * 0.25).min(thresholds.max_edge_mad)
         {
             return RowKind::FrostedAnchor;
         }
-        if m.edge_energy < FROSTED_MIN_EDGE_ENERGY && m.edge_mad <= FROSTED_PADDING_EDGE_MAD {
+        if m.edge_energy < thresholds.min_edge_energy && m.edge_mad <= thresholds.padding_edge_mad {
             return RowKind::FrostedBlurPadding;
         }
     }
@@ -195,21 +713,21 @@ fn scan_chrome_extent(kinds: impl Iterator<Item = RowKind>, max_rows: usize) -> 
     confirmed
 }
 
-/// Detects static top and bottom UI chrome from a sequence of sparse probe grayscale frames.
-///
-/// - Filters consecutive pairs to **moving pairs** so stationary pauses never dilute scrolling rows.
-/// - Handles both opaque chrome and translucent/frosted iOS nav/tab bars.
-/// - Allows `top == 0` and/or `bottom == height` (0-px chrome) and guarantees
-///   `bottom - top >= MIN_ACTIVE_BAND_PX`.
-pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetection, StitchError> {
-    let width = dims.width() as usize;
-    let height = dims.height() as usize;
+fn detect_chrome_internal(
+    frame_width: usize,
+    height_u32: u32,
+    x0: usize,
+    x1: usize,
+    frames: &[&[u8]],
+    thresholds: FrostedThresholds,
+) -> Result<ChromeDetection, StitchError> {
+    debug_assert!(frame_width > 0 && x0 < x1 && x1 <= frame_width);
 
-    if dims.height() < MIN_ACTIVE_BAND_PX {
+    if height_u32 < MIN_ACTIVE_BAND_PX {
         return Err(StitchError::InvalidCropBand {
             top: 0,
-            bottom: dims.height(),
-            frame_height: dims.height(),
+            bottom: height_u32,
+            frame_height: height_u32,
             min_active_band_px: MIN_ACTIVE_BAND_PX,
         });
     }
@@ -220,7 +738,13 @@ pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetectio
         });
     }
 
-    let expected_len = dims.pixel_count();
+    let height = height_u32 as usize;
+    let expected_len = (frame_width as u64)
+        .checked_mul(u64::from(height_u32))
+        .ok_or(StitchError::InvalidDimension {
+            width: frame_width as u32,
+            height: height_u32,
+        })?;
     for frame in frames {
         let actual = frame.len() as u64;
         if actual != expected_len {
@@ -234,7 +758,9 @@ pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetectio
     let total_pairs = frames.len() - 1;
     let mut moving_pair_indices = Vec::with_capacity(total_pairs);
     for i in 0..total_pairs {
-        if central_band_mad(frames[i], frames[i + 1], width, height) >= PAIR_MOTION_THRESHOLD {
+        if central_band_mad_roi(frames[i], frames[i + 1], frame_width, x0, x1, height)
+            >= PAIR_MOTION_THRESHOLD
+        {
             moving_pair_indices.push(i);
         }
     }
@@ -242,35 +768,46 @@ pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetectio
     let moving_pairs = moving_pair_indices.len();
     if moving_pairs == 0 {
         return Ok(ChromeDetection {
-            crop: CropBand::full_frame(dims.height())?,
+            crop: CropBand::full_frame(height_u32)?,
             moving_pairs: 0,
             total_pairs,
+            top_stop_reason: None,
+            bottom_stop_reason: None,
         });
     }
 
-    let (x0, x1) = horizontal_roi(width);
     let roi_w = x1 - x0;
     let edge_w = roi_w.saturating_sub(1);
 
     let mut pair_pix_mads = Vec::with_capacity(moving_pairs);
+    let mut pair_static_fracs = Vec::with_capacity(moving_pairs);
     let mut pair_edge_mads = Vec::with_capacity(moving_pairs);
+    let mut pair_edge_energies = Vec::with_capacity(moving_pairs);
+    let mut row_metrics = Vec::with_capacity(height);
     let mut row_kinds = Vec::with_capacity(height);
 
     for y in 0..height {
         pair_pix_mads.clear();
+        pair_static_fracs.clear();
         pair_edge_mads.clear();
-        let mut edge_energy_acc: f64 = 0.0;
-        let row_start = y * width;
+        pair_edge_energies.clear();
+        let row_start = y * frame_width;
 
         for &pair_idx in &moving_pair_indices {
             let ra = &frames[pair_idx][row_start + x0..row_start + x1];
             let rb = &frames[pair_idx + 1][row_start + x0..row_start + x1];
 
             let mut pix_diff_sum: u64 = 0;
+            let mut static_cols: u64 = 0;
             for (&pa, &pb) in ra.iter().zip(rb.iter()) {
-                pix_diff_sum += u64::from(pa.abs_diff(pb));
+                let d = pa.abs_diff(pb);
+                pix_diff_sum += u64::from(d);
+                if d <= OPAQUE_STATIC_PIXEL_DIFF {
+                    static_cols += 1;
+                }
             }
             pair_pix_mads.push((pix_diff_sum as f64 / roi_w as f64) as f32);
+            pair_static_fracs.push((static_cols as f64 / roi_w as f64) as f32);
 
             if edge_w > 0 {
                 let mut edge_diff_sum: u64 = 0;
@@ -282,29 +819,38 @@ pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetectio
                     edge_energy_sum += u64::from(ga.unsigned_abs()) + u64::from(gb.unsigned_abs());
                 }
                 pair_edge_mads.push((edge_diff_sum as f64 / edge_w as f64) as f32);
-                edge_energy_acc += edge_energy_sum as f64 / (2.0 * edge_w as f64);
+                pair_edge_energies.push((edge_energy_sum as f64 / (2.0 * edge_w as f64)) as f32);
             } else {
                 pair_edge_mads.push(0.0);
+                pair_edge_energies.push(0.0);
             }
         }
 
         let metrics = RowMetrics {
-            pixel_mad: high_percentile(&mut pair_pix_mads),
-            edge_mad: high_percentile(&mut pair_edge_mads),
-            edge_energy: (edge_energy_acc / moving_pairs as f64) as f32,
+            pixel_mad: median_f32(&mut pair_pix_mads),
+            static_pixel_fraction: percentile_20_f32(&mut pair_static_fracs),
+            edge_mad: median_f32(&mut pair_edge_mads),
+            edge_energy: median_f32(&mut pair_edge_energies),
         };
-        row_kinds.push(classify_row(metrics));
+        row_kinds.push(classify_row(metrics, thresholds));
+        row_metrics.push(metrics);
     }
 
     let max_one_side = height - (MIN_ACTIVE_BAND_PX as usize);
     let raw_top = scan_chrome_extent(row_kinds.iter().copied(), max_one_side) as u32;
     let raw_bottom_chrome =
         scan_chrome_extent(row_kinds.iter().rev().copied(), max_one_side) as u32;
-    let raw_bottom = dims.height().saturating_sub(raw_bottom_chrome);
+    let raw_bottom = height_u32.saturating_sub(raw_bottom_chrome);
+
+    let top_stop_y = raw_top.min(height_u32 - 1);
+    let bottom_stop_y = raw_bottom.saturating_sub(1).min(height_u32 - 1);
+    let top_stop_reason = Some(row_metrics[top_stop_y as usize].to_stop_reason(top_stop_y));
+    let bottom_stop_reason =
+        Some(row_metrics[bottom_stop_y as usize].to_stop_reason(bottom_stop_y));
 
     let (top, bottom) = if raw_bottom <= raw_top || (raw_bottom - raw_top) < MIN_ACTIVE_BAND_PX {
         let total_chrome = raw_top.saturating_add(raw_bottom_chrome);
-        let max_total_chrome = dims.height() - MIN_ACTIVE_BAND_PX;
+        let max_total_chrome = height_u32 - MIN_ACTIVE_BAND_PX;
         let clamped_top = if total_chrome == 0 {
             0
         } else {
@@ -315,12 +861,53 @@ pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetectio
         (raw_top, raw_bottom)
     };
 
-    let crop = CropBand::new(top, bottom, dims.height())?;
+    let crop = CropBand::new(top, bottom, height_u32)?;
     Ok(ChromeDetection {
         crop,
         moving_pairs,
         total_pairs,
+        top_stop_reason,
+        bottom_stop_reason,
     })
+}
+
+/// Detects static top and bottom UI chrome from a sequence of sparse probe full-width grayscale frames.
+///
+/// - Filters consecutive pairs to **moving pairs** so stationary pauses never dilute scrolling rows.
+/// - Uses median row MAD and 20th-percentile `static_pixel_fraction` to ignore pulsing indicators
+///   and clock ticks without swallowing sparse scrolling chat rows.
+/// - Handles both opaque chrome and translucent/frosted iOS nav/tab bars.
+/// - Allows `top == 0` and/or `bottom == height` (0-px chrome) and guarantees
+///   `bottom - top >= MIN_ACTIVE_BAND_PX`.
+pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetection, StitchError> {
+    let layout = RoiHorizontalLayout::for_width(dims.width())?;
+    let x0 = layout.roi_start() as usize;
+    let x1 = x0 + (layout.roi_width() as usize);
+    detect_chrome_internal(
+        dims.width() as usize,
+        dims.height(),
+        x0,
+        x1,
+        frames,
+        FrostedThresholds::FULL_WIDTH,
+    )
+}
+
+/// Detects static top and bottom UI chrome from `4×`-horizontally-downscaled ROI grayscale probe frames.
+pub fn detect_chrome_roi(
+    layout: RoiHorizontalLayout,
+    height: u32,
+    frames: &[&[u8]],
+) -> Result<ChromeDetection, StitchError> {
+    let ds_w = layout.ds_width() as usize;
+    detect_chrome_internal(
+        ds_w,
+        height,
+        0,
+        ds_w,
+        frames,
+        FrostedThresholds::ROI_DOWNSCALED,
+    )
 }
 
 #[cfg(test)]
@@ -658,5 +1245,867 @@ mod tests {
         assert_eq!(narrow_res.moving_pairs, 1);
         assert_eq!(narrow_res.crop.top(), 15);
         assert_eq!(narrow_res.crop.bottom(), 85);
+        assert_eq!(narrow_res.top_stop_reason.unwrap().y, 15);
+        assert_eq!(narrow_res.bottom_stop_reason.unwrap().y, 84);
+    }
+
+    #[test]
+    fn roi_downscaled_luma_matches_downscaled_band_bit_for_bit() {
+        for &w in &[1u32, 3, 39, 40, 160, 203] {
+            let h = 16u32;
+            let dims = FrameDims::new(w, h).unwrap();
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 17 + y * 31) & 0xff) as u8;
+                    let g = ((x * 53 + y * 13) & 0xff) as u8;
+                    let b = ((x * 97 + y * 7) & 0xff) as u8;
+                    rgb.extend_from_slice(&[r, g, b]);
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+
+            let (layout_rgb, luma_rgb) = rgb_to_roi_downscaled_luma(&rgb, dims).unwrap();
+            let (layout_rgba, luma_rgba) = rgba_to_roi_downscaled_luma(&rgba, dims).unwrap();
+            let band_rgb = crate::matcher::DownscaledBand::from_rgb24(&rgb, w, h).unwrap();
+            let band_rgba = crate::matcher::DownscaledBand::from_rgba32(&rgba, w, h).unwrap();
+
+            assert_eq!(layout_rgb, layout_rgba);
+            assert_eq!(layout_rgb.ds_width(), band_rgb.width());
+            assert_eq!(luma_rgb, luma_rgba);
+            assert_eq!(luma_rgb.as_slice(), band_rgb.luma());
+            assert_eq!(luma_rgba.as_slice(), band_rgba.luma());
+        }
+
+        let dims = FrameDims::new(40, 8).unwrap();
+        assert!(matches!(
+            rgba_to_roi_downscaled_luma(&[0u8; 10], dims),
+            Err(StitchError::InvalidBufferLength { .. })
+        ));
+        assert!(matches!(
+            rgb_to_roi_downscaled_luma(&[0u8; 10], dims),
+            Err(StitchError::InvalidBufferLength { .. })
+        ));
+    }
+
+    fn make_dimmed_stop_sheet(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let mut out = frame.to_vec();
+        // Dim entire screen by 55% and paint a dark bottom "Stop Recording" action sheet.
+        for px in &mut out {
+            *px = (*px as u16 * 45 / 100) as u8;
+        }
+        let sheet_top = (h * 75) / 100;
+        for y in sheet_top..h {
+            let row = &mut out[y * w..(y + 1) * w];
+            row.fill(28);
+        }
+        out
+    }
+
+    #[test]
+    fn auto_trim_trims_trailing_dimmed_stop_recording_sheet() {
+        let layout = RoiHorizontalLayout::for_width(320).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 200usize;
+        let page = make_textured_page(w, 1600);
+
+        let timestamps_us: [u64; 12] = [
+            0, 800_000, 1_600_000, 2_500_000, 3_500_000, 4_500_000, 5_500_000, 6_500_000,
+            7_500_000, 8_200_000, 9_000_000, 9_800_000,
+        ];
+        let mut owned = Vec::new();
+        for (i, _) in timestamps_us.iter().enumerate() {
+            let base = render_frame_with_opaque_chrome(&page, w, h, i * 40, 28, 32);
+            if i >= 10 {
+                owned.push(make_dimmed_stop_sheet(&base, w, h));
+            } else {
+                owned.push(base);
+            }
+        }
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, 0, 10_000_000).unwrap();
+        assert_eq!(res.start_reason, TrimReason::None);
+        assert_eq!(res.trim_start_us, 0);
+        assert_eq!(res.clean_start_idx, 0);
+
+        assert_eq!(res.end_reason, TrimReason::GlobalDimming);
+        assert!(
+            res.trim_end_us < timestamps_us[10],
+            "expected trim_end_us ({}) strictly before stop sheet ({})",
+            res.trim_end_us,
+            timestamps_us[10]
+        );
+        // Backed off 1 safety margin frame from idx 10 -> clean_end_idx == 9 (last clean frame idx 8 at 7.5s).
+        assert_eq!(res.clean_end_idx, 9);
+        assert_eq!(res.trim_end_us, 7_500_000);
+        assert_eq!(res.pairs.len(), 11);
+        assert!(res.pairs[9].is_scene_cut);
+        assert!(!res.pairs[3].is_scene_cut);
+    }
+
+    #[test]
+    fn auto_trim_detects_border_change_and_both_borders_changed() {
+        let layout = RoiHorizontalLayout::for_width(320).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 200usize;
+        let page = make_textured_page(w, 1600);
+        let timestamps_us: [u64; 10] = [
+            0, 1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000, 7_000_000,
+            8_000_000, 9_500_000,
+        ];
+
+        // Case 1: Single-border non-dimmed bottom overlay spike on last frame (high contrast
+        // pattern with nearly unchanged global mean luma so BorderChange fires rather than GlobalDimming).
+        let mut owned_single: Vec<Vec<u8>> = (0..10)
+            .map(|i| render_frame_with_opaque_chrome(&page, w, h, i * 40, 28, 32))
+            .collect();
+        let bottom_start = (h - 32) * w;
+        for (idx, px) in owned_single[9][bottom_start..].iter_mut().enumerate() {
+            // Invert bright/dark pattern relative to original bottom bar: |diff| > 100 while mean stays ~185.
+            *px = if (idx % 20) < 6 { 235 } else { 145 };
+        }
+        let probe_single: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_single.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let res_single =
+            detect_auto_trim(layout, h as u32, &probe_single, 0, 10_000_000).unwrap();
+        assert_eq!(res_single.end_reason, TrimReason::BorderChange);
+        assert!(res_single.trim_end_us < timestamps_us[9]);
+
+        // Case 2: Both top and bottom borders change moderately (MAD ~25 each) without global dim.
+        let mut owned_both: Vec<Vec<u8>> = (0..10)
+            .map(|i| render_frame_with_opaque_chrome(&page, w, h, i * 40, 28, 32))
+            .collect();
+        for px in &mut owned_both[9][..28 * w] {
+            *px = px.saturating_sub(25);
+        }
+        for px in &mut owned_both[9][bottom_start..] {
+            *px = px.saturating_sub(25);
+        }
+        let probe_both: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_both.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let res_both = detect_auto_trim(layout, h as u32, &probe_both, 0, 10_000_000).unwrap();
+        assert_eq!(res_both.end_reason, TrimReason::BothBordersChanged);
+        assert!(res_both.trim_end_us < timestamps_us[9]);
+    }
+
+    #[test]
+    fn auto_trim_trims_leading_control_center_dismissal() {
+        let layout = RoiHorizontalLayout::for_width(320).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 200usize;
+        let page = make_textured_page(w, 1600);
+
+        let timestamps_us: [u64; 12] = [
+            0, 300_000, 600_000, 1_000_000, 1_500_000, 2_800_000, 4_000_000, 5_200_000, 6_400_000,
+            7_600_000, 8_800_000, 9_800_000,
+        ];
+        let owned: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let base = render_frame_with_opaque_chrome(&page, w, h, i * 40, 28, 32);
+                if i < 3 {
+                    // Dimmed Control Center overlay covering the full screen.
+                    base.into_iter().map(|v| (v as u16 * 35 / 100) as u8).collect()
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, 0, 10_000_000).unwrap();
+        assert_eq!(res.start_reason, TrimReason::GlobalDimming);
+        // First clean is idx 3 (1.0s), plus 1 safety margin frame -> idx 4 (1.5s <= 3.5s).
+        assert_eq!(res.clean_start_idx, 4);
+        assert_eq!(res.trim_start_us, 1_500_000);
+        assert_eq!(res.end_reason, TrimReason::None);
+        assert_eq!(res.clean_end_idx, 12);
+        assert_eq!(res.trim_end_us, 10_000_000);
+        assert!(res.pairs[2].is_scene_cut);
+    }
+
+    #[test]
+    fn auto_trim_light_dark_guard_does_not_falsely_trim_intact_static_borders() {
+        let layout = RoiHorizontalLayout::for_width(320).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 200usize;
+        let timestamps_us: [u64; 10] = [
+            100_000, 1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000, 7_000_000,
+            8_000_000, 9_500_000,
+        ];
+
+        // Static top (28px) & bottom (32px) chrome stay 100% intact across all frames, while the
+        // scrolling content transitions dramatically between light (245) and dark (20) sections!
+        let owned: Vec<Vec<u8>> = (0..10)
+            .map(|i| {
+                let mut frame = vec![0u8; w * h];
+                let content_luma = if (3..=6).contains(&i) { 20u8 } else { 245u8 };
+                for y in 0..h {
+                    let row = &mut frame[y * w..(y + 1) * w];
+                    if y < 28 {
+                        row.fill(235);
+                    } else if y >= h - 32 {
+                        row.fill(225);
+                    } else {
+                        for (x, px) in row.iter_mut().enumerate() {
+                            *px = content_luma.saturating_sub(((x + y + i * 7) % 12) as u8);
+                        }
+                    }
+                }
+                frame
+            })
+            .collect();
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, 100_000, 10_000_000).unwrap();
+        assert_eq!(res.trim_start_us, 100_000);
+        assert_eq!(res.trim_end_us, 10_000_000);
+        assert_eq!(res.start_reason, TrimReason::None);
+        assert_eq!(res.end_reason, TrimReason::None);
+        assert_eq!(res.clean_start_idx, 0);
+        assert_eq!(res.clean_end_idx, 10);
+        assert!(res.pairs.iter().all(|p| !p.is_scene_cut));
+    }
+
+    #[test]
+    fn auto_trim_clean_video_returns_exact_first_to_duration() {
+        let layout = RoiHorizontalLayout::for_width(240).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 180usize;
+        let page = make_textured_page(w, 1200);
+        let first_ts_us = 250_000u64;
+        let duration_us = 8_500_000u64;
+
+        let timestamps_us = [
+            250_000, 1_200_000, 2_400_000, 3_600_000, 4_800_000, 6_000_000, 7_200_000, 8_400_000,
+        ];
+        let owned: Vec<Vec<u8>> = (0..timestamps_us.len())
+            .map(|i| render_frame_with_opaque_chrome(&page, w, h, i * 35, 24, 24))
+            .collect();
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, first_ts_us, duration_us).unwrap();
+        assert_eq!(res.trim_start_us, first_ts_us);
+        assert_eq!(res.trim_end_us, duration_us);
+        assert_eq!(res.start_reason, TrimReason::None);
+        assert_eq!(res.end_reason, TrimReason::None);
+        assert_eq!(res.clean_start_idx, 0);
+        assert_eq!(res.clean_end_idx, timestamps_us.len());
+    }
+
+    #[test]
+    fn auto_trim_adversarial_respects_35_percent_cap_and_min_clean_frames() {
+        let layout = RoiHorizontalLayout::for_width(240).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 160usize;
+        let duration_us = 10_000_000u64;
+        let max_trim_us = 3_500_000u64;
+
+        // Case A: First 45% (t = 0..4.5s) are completely black, rest are bright clean frames.
+        let ts_a: Vec<u64> = (0..20).map(|i| i as u64 * 500_000).collect();
+        let owned_a: Vec<Vec<u8>> = (0..20)
+            .map(|i| {
+                if i < 9 {
+                    vec![10u8; w * h]
+                } else {
+                    vec![220u8; w * h]
+                }
+            })
+            .collect();
+        let probe_a: Vec<ProbeLumaFrame<'_>> = ts_a
+            .iter()
+            .zip(owned_a.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let res_a = detect_auto_trim(layout, h as u32, &probe_a, 0, duration_us).unwrap();
+        assert!(res_a.trim_start_us <= max_trim_us);
+        assert_eq!(res_a.trim_end_us, duration_us);
+        assert!(res_a.clean_end_idx - res_a.clean_start_idx >= 2);
+
+        // Case B: Chaotic all-changing video where every frame has a different uniform brightness
+        // and different border pattern.
+        let owned_b: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let v = if i % 2 == 0 {
+                    (i as u8) * 15
+                } else {
+                    255 - (i as u8) * 15
+                };
+                vec![v; w * h]
+            })
+            .collect();
+        let ts_b: Vec<u64> = (0..12).map(|i| i as u64 * 850_000).collect();
+        let probe_b: Vec<ProbeLumaFrame<'_>> = ts_b
+            .iter()
+            .zip(owned_b.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let res_b = detect_auto_trim(layout, h as u32, &probe_b, 0, duration_us).unwrap();
+        assert!(res_b.trim_start_us <= max_trim_us);
+        assert!(duration_us - res_b.trim_end_us <= max_trim_us);
+        assert!(res_b.clean_end_idx - res_b.clean_start_idx >= 2);
+        assert!(res_b.trim_start_us < res_b.trim_end_us);
+
+        // Case C: Minimal 2-frame fallback (neither frame inside [0.25..0.75]).
+        let f0 = vec![20u8; w * h];
+        let f1 = vec![220u8; w * h];
+        let probe_c = [
+            ProbeLumaFrame {
+                timestamp_us: 0,
+                luma: &f0,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 9_900_000,
+                luma: &f1,
+            },
+        ];
+        let res_c = detect_auto_trim(layout, h as u32, &probe_c, 0, duration_us).unwrap();
+        assert_eq!(res_c.clean_end_idx - res_c.clean_start_idx, 2);
+        assert_eq!(res_c.trim_start_us, 0);
+        assert_eq!(res_c.trim_end_us, duration_us);
+
+        // Case D: Invalid inputs fail fast.
+        assert!(matches!(
+            detect_auto_trim(layout, 0, &probe_c, 0, duration_us),
+            Err(StitchError::InvalidDimension { .. })
+        ));
+        assert!(matches!(
+            detect_auto_trim(layout, h as u32, &probe_c, duration_us, duration_us),
+            Err(StitchError::InvalidTrimRange { .. })
+        ));
+        assert!(matches!(
+            detect_auto_trim(layout, h as u32, &probe_c[..1], 0, duration_us),
+            Err(StitchError::InsufficientFramesInTrimRange { frame_count: 1 })
+        ));
+        let bad_frame = [
+            ProbeLumaFrame {
+                timestamp_us: 0,
+                luma: &f0[..10],
+            },
+            ProbeLumaFrame {
+                timestamp_us: 5_000_000,
+                luma: &f1,
+            },
+        ];
+        assert!(matches!(
+            detect_auto_trim(layout, h as u32, &bad_frame, 0, duration_us),
+            Err(StitchError::InvalidBufferLength { .. })
+        ));
+    }
+
+    #[test]
+    fn detect_chrome_roi_ignores_pulsing_recording_dot_and_ticking_clock() {
+        let layout = RoiHorizontalLayout::for_width(400).unwrap();
+        let w = layout.ds_width() as usize; // 90 px
+        let h = 300usize;
+        let page = make_textured_page(w, 1800);
+        let top_chrome = 42usize;
+        let bottom_chrome = 30usize;
+
+        let owned: Vec<Vec<u8>> = (0..10)
+            .map(|i| {
+                let mut frame =
+                    render_frame_with_opaque_chrome(&page, w, h, i * 45, top_chrome, bottom_chrome);
+                // Pulsing red recording indicator covering 10% of top status bar width (9 cols),
+                // oscillating violently between 20 and 240 on every single frame!
+                let dot_luma = if i % 2 == 0 { 20u8 } else { 240u8 };
+                let dot_w = w / 10; // 10% of width
+                for y in 4..20 {
+                    for x in 6..(6 + dot_w) {
+                        frame[y * w + x] = dot_luma;
+                    }
+                }
+                // Ticking status-bar clock digit changing across 3% of width on frames 5..10.
+                if i >= 5 {
+                    let clock_w = (w * 3 / 100).max(2);
+                    for y in 6..18 {
+                        for x in (w - 10 - clock_w)..(w - 10) {
+                            frame[y * w + x] = 15;
+                        }
+                    }
+                }
+                frame
+            })
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+
+        let res = detect_chrome_roi(layout, h as u32, &refs).unwrap();
+        assert_eq!(res.moving_pairs, 9);
+        assert_eq!(res.crop.top(), top_chrome as u32);
+        assert_eq!(res.crop.bottom(), (h - bottom_chrome) as u32);
+
+        let top_stop = res.top_stop_reason.expect("top_stop_reason populated");
+        assert_eq!(top_stop.y, top_chrome as u32);
+        assert!(top_stop.pixel_mad > OPAQUE_ROW_MAD_THRESHOLD);
+        assert!(top_stop.static_pixel_fraction < OPAQUE_STATIC_FRACTION_THRESHOLD);
+
+        let bottom_stop = res.bottom_stop_reason.expect("bottom_stop_reason populated");
+        assert_eq!(bottom_stop.y, (h - bottom_chrome - 1) as u32);
+        assert!(bottom_stop.pixel_mad > OPAQUE_ROW_MAD_THRESHOLD);
+    }
+
+    #[test]
+    fn detect_chrome_roi_does_not_swallow_sparse_scrolling_chat_rows() {
+        let layout = RoiHorizontalLayout::for_width(400).unwrap();
+        let w = layout.ds_width() as usize; // 90 px
+        let h = 260usize;
+        let top_chrome = 32usize;
+        let bottom_chrome = 24usize;
+
+        // Build a tall chat page with white background (250) and sparse dark message bubbles:
+        // bubbles alternate widths (12%..18%) and horizontal positions as they scroll vertically,
+        // so individual pairs have static_pixel_fraction in [0.76..0.88] with median > 0.85 if
+        // mis-aggregated, whereas 20th-percentile static_pixel_fraction catches the scrolling motion!
+        let page_h = 1800usize;
+        let mut page = vec![250u8; w * page_h];
+        for y in 0..page_h {
+            let block = y / 16;
+            let row_slice = &mut page[y * w..(y + 1) * w];
+            // Place a dark bubble occupying 12%..18% of row width at a block-varying X offset.
+            let bubble_w = if block % 3 == 0 {
+                (w * 18) / 100 // 16 cols (18%)
+            } else {
+                (w * 12) / 100 // 10 cols (12%)
+            };
+            let bubble_x = if block % 2 == 0 {
+                6
+            } else {
+                w - 6 - bubble_w
+            };
+            for px in &mut row_slice[bubble_x..bubble_x + bubble_w] {
+                *px = 35;
+            }
+        }
+
+        let owned: Vec<Vec<u8>> = (0..11)
+            .map(|i| {
+                render_frame_with_opaque_chrome(&page, w, h, i * 24, top_chrome, bottom_chrome)
+            })
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+
+        let res = detect_chrome_roi(layout, h as u32, &refs).unwrap();
+        assert_eq!(res.moving_pairs, 10);
+        assert_eq!(res.crop.top(), top_chrome as u32);
+        assert_eq!(res.crop.bottom(), (h - bottom_chrome) as u32);
+
+        let top_stop = res.top_stop_reason.expect("top_stop_reason populated");
+        assert_eq!(top_stop.y, top_chrome as u32);
+        assert!(
+            top_stop.static_pixel_fraction < OPAQUE_STATIC_FRACTION_THRESHOLD,
+            "expected sparse chat row static_pixel_fraction < 0.85, got {}",
+            top_stop.static_pixel_fraction
+        );
+    }
+
+    #[test]
+    fn detect_chrome_roi_detects_frosted_header_at_4x_downscale_and_slow_scroll() {
+        let dims = FrameDims::new(320, 240).unwrap();
+        let w = dims.width() as usize;
+        let h = dims.height() as usize;
+        let page = make_textured_page(w, 1200);
+        let top_chrome = 44usize;
+        let tints: [u8; 6] = [180, 205, 190, 215, 185, 210];
+
+        let mut layout_opt = None;
+        let mut owned_ds = Vec::new();
+        for (idx, &tint) in tints.iter().enumerate() {
+            let sy = idx * 40;
+            let mut rgba = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if y < top_chrome {
+                        // Frosted glass with 8px-wide pinned title strokes (survives 4x downscale).
+                        if (10..34).contains(&y) && ((x / 8) % 2 == 0) {
+                            tint.saturating_sub(95)
+                        } else {
+                            tint
+                        }
+                    } else {
+                        page[(sy + (y - top_chrome)) * w + x]
+                    };
+                    let base = (y * w + x) * 4;
+                    rgba[base] = v;
+                    rgba[base + 1] = v;
+                    rgba[base + 2] = v;
+                    rgba[base + 3] = 255;
+                }
+            }
+            let (layout, ds_luma) = rgba_to_roi_downscaled_luma(&rgba, dims).unwrap();
+            layout_opt = Some(layout);
+            owned_ds.push(ds_luma);
+        }
+
+        let layout = layout_opt.unwrap();
+        let refs: Vec<&[u8]> = owned_ds.iter().map(Vec::as_slice).collect();
+        let res = detect_chrome_roi(layout, dims.height(), &refs).unwrap();
+        assert_eq!(res.moving_pairs, 5);
+        assert_eq!(res.crop.top(), top_chrome as u32);
+        assert_eq!(res.crop.bottom(), dims.height());
+        assert_eq!(res.top_stop_reason.unwrap().y, top_chrome as u32);
+        assert_eq!(res.bottom_stop_reason.unwrap().y, dims.height() - 1);
+
+        // Verify PAIR_MOTION_THRESHOLD = 1.5 detects slow scrolling over mostly static background
+        // (central MAD ~2.0, which v1's 2.5 threshold would have dropped as stationary).
+        let ds_w = layout.ds_width() as usize;
+        let mut slow0 = vec![200u8; ds_w * h];
+        let mut slow1 = vec![200u8; ds_w * h];
+        // Active band boundary rows (y = 20..26 and y = h-26..h-20) plus 12 rows inside the
+        // central band (10% of central height 120) have a 20%-wide moving card (diff = 100):
+        // row MAD = 20.0 (> 2.5), static_pixel_fraction = 0.80 (< 0.85), central MAD = 2.0 (>= 1.5, < 2.5).
+        let moving_rows = (20..26).chain(80..92).chain((h - 26)..(h - 20));
+        for y in moving_rows {
+            for x in 0..(ds_w / 5) {
+                slow0[y * ds_w + x] = 100;
+                slow1[y * ds_w + x] = 200;
+            }
+        }
+        let slow_res =
+            detect_chrome_roi(layout, dims.height(), &[slow0.as_slice(), slow1.as_slice()])
+                .unwrap();
+        assert_eq!(slow_res.moving_pairs, 1);
+        assert_eq!(slow_res.crop.top(), 20);
+        assert_eq!(slow_res.crop.bottom(), (h - 20) as u32);
+    }
+
+    #[test]
+    fn auto_trim_rejects_out_of_order_timestamps_and_allows_equal() {
+        let layout = RoiHorizontalLayout::for_width(240).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 160usize;
+        let f = vec![180u8; w * h];
+
+        // Out-of-order timestamps fail fast with InvalidConfig.
+        let unsorted = [
+            ProbeLumaFrame {
+                timestamp_us: 1_000_000,
+                luma: &f,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 5_000_000,
+                luma: &f,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 4_999_999,
+                luma: &f,
+            },
+        ];
+        let err = detect_auto_trim(layout, h as u32, &unsorted, 0, 10_000_000)
+            .expect_err("non-monotonic timestamps must fail fast");
+        assert!(matches!(err, StitchError::InvalidConfig(_)));
+        assert_eq!(err.error_code(), "INVALID_CONFIG");
+
+        // Equal adjacent timestamps (<=) are accepted.
+        let equal_ts = [
+            ProbeLumaFrame {
+                timestamp_us: 1_000_000,
+                luma: &f,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 1_000_000,
+                luma: &f,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 5_000_000,
+                luma: &f,
+            },
+        ];
+        let res = detect_auto_trim(layout, h as u32, &equal_ts, 0, 10_000_000).unwrap();
+        assert_eq!(res.trim_start_us, 0);
+        assert_eq!(res.trim_end_us, 10_000_000);
+    }
+
+    #[test]
+    fn auto_trim_sparse_middle_uses_timestamp_distance_under_front_loaded_samples() {
+        let layout = RoiHorizontalLayout::for_width(320).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 200usize;
+        let page = make_textured_page(w, 1600);
+
+        // Front-loaded distribution: 6 dimmed leading Control Center frames (0.0s..1.0s),
+        // only 1 clean frame inside [2.5s..7.5s] (at 5.0s), and 2 clean trailing frames (8.0s, 9.0s).
+        // Index-based fallback would pick indices [3, 4] (both Control Center at 0.6s, 0.8s!),
+        // whereas timestamp-distance fallback picks indices [6, 7] (5.0s and 8.0s, both clean!).
+        let timestamps_us: [u64; 9] = [
+            0, 200_000, 400_000, 600_000, 800_000, 1_000_000, 5_000_000, 8_000_000, 9_000_000,
+        ];
+        let owned: Vec<Vec<u8>> = (0..9)
+            .map(|i| {
+                let base = render_frame_with_opaque_chrome(&page, w, h, i * 40, 28, 32);
+                if i < 6 {
+                    base.into_iter().map(|v| (v as u16 * 35 / 100) as u8).collect()
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, 0, 10_000_000).unwrap();
+        assert_eq!(res.start_reason, TrimReason::GlobalDimming);
+        assert_eq!(res.end_reason, TrimReason::None);
+        // All 6 leading Control Center frames excluded; clean frames [6, 7, 8] preserved.
+        assert_eq!(res.clean_start_idx, 6);
+        assert_eq!(res.clean_end_idx, 9);
+        assert_eq!(res.trim_start_us, 3_500_000); // clamped to 35% cap
+        assert_eq!(res.trim_end_us, 10_000_000);
+    }
+
+    #[test]
+    fn auto_trim_simultaneous_ends_safety_margin_preserves_two_clean_frames() {
+        let layout = RoiHorizontalLayout::for_width(240).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 160usize;
+        let page = make_textured_page(w, 1200);
+
+        // 5 frames: [0.0s bad, 1.0s clean, 3.0s clean, 7.0s clean, 9.5s bad].
+        // Leading walk -> clean_start=1; trailing walk -> clean_end=4 (3 clean frames).
+        // Leading safety margin advances clean_start 1->2 (3.0s <= 3.5s), leaving exactly 2
+        // clean frames [2, 3], so trailing safety margin MUST NOT fire.
+        let timestamps_us: [u64; 5] = [0, 1_000_000, 3_000_000, 7_000_000, 9_500_000];
+        let owned: Vec<Vec<u8>> = (0..5)
+            .map(|i| {
+                let base = render_frame_with_opaque_chrome(&page, w, h, i * 40, 24, 24);
+                if i == 0 || i == 4 {
+                    make_dimmed_stop_sheet(&base, w, h)
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, 0, 10_000_000).unwrap();
+        assert_eq!(res.start_reason, TrimReason::GlobalDimming);
+        assert_eq!(res.end_reason, TrimReason::GlobalDimming);
+        assert_eq!(res.clean_start_idx, 2);
+        assert_eq!(res.clean_end_idx, 4);
+        assert_eq!(res.clean_end_idx - res.clean_start_idx, 2);
+        assert_eq!(res.trim_start_us, 3_000_000);
+        assert_eq!(res.trim_end_us, 7_000_000);
+    }
+
+    #[test]
+    fn auto_trim_exact_35_percent_boundary_suppresses_safety_margin() {
+        let layout = RoiHorizontalLayout::for_width(240).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 160usize;
+        let page = make_textured_page(w, 1600);
+
+        // Leading: first clean frame at exact 35% (3.5s), +1 safety frame at 3.6s (> 35%).
+        // Trailing: last clean frame at exact 65% (6.5s), -1 safety frame at 6.4s (< 65%).
+        let timestamps_us: [u64; 10] = [
+            0, 1_500_000, 3_500_000, 3_600_000, 4_500_000, 5_500_000, 6_400_000, 6_500_000,
+            8_000_000, 9_500_000,
+        ];
+        let owned: Vec<Vec<u8>> = (0..10)
+            .map(|i| {
+                let base = render_frame_with_opaque_chrome(&page, w, h, i * 40, 24, 24);
+                if !(2..8).contains(&i) {
+                    make_dimmed_stop_sheet(&base, w, h)
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, 0, 10_000_000).unwrap();
+        assert_eq!(res.start_reason, TrimReason::GlobalDimming);
+        assert_eq!(res.end_reason, TrimReason::GlobalDimming);
+        // Safety margins suppressed at both ends because 3.6s > 3.5s and 6.4s < 6.5s!
+        assert_eq!(res.clean_start_idx, 2);
+        assert_eq!(res.trim_start_us, 3_500_000);
+        assert_eq!(res.clean_end_idx, 8);
+        assert_eq!(res.trim_end_us, 6_500_000);
+    }
+
+    #[test]
+    fn detect_chrome_roi_20th_percentile_tolerates_two_glitches_and_rejects_three_of_ten() {
+        let layout = RoiHorizontalLayout::for_width(400).unwrap();
+        let w = layout.ds_width() as usize; // 90 px
+        let h = 260usize;
+        let page = make_textured_page(w, 1800);
+        let top_chrome = 32usize;
+        let bottom_chrome = 24usize;
+
+        // Build 11 frames -> 10 moving pairs. Rows 28..32 carry a pulsing indicator (10% of width
+        // changes by 200 every frame -> pair pixel_mad = 20.0 > 2.5, static_pixel_fraction = 0.90).
+        // Inject a 40%-wide transient glitch on selected frames so affected pairs drop to
+        // static_pixel_fraction = 0.60 (< 0.85).
+        let build_frames = |glitch_frames: &[usize]| -> Vec<Vec<u8>> {
+            (0..11)
+                .map(|i| {
+                    let mut frame = render_frame_with_opaque_chrome(
+                        &page,
+                        w,
+                        h,
+                        i * 40,
+                        top_chrome,
+                        bottom_chrome,
+                    );
+                    let dot_luma = if i % 2 == 0 { 20u8 } else { 220u8 };
+                    let dot_w = w / 10; // 9 cols (10%)
+                    for y in 28..top_chrome {
+                        for x in 0..dot_w {
+                            frame[y * w + x] = dot_luma;
+                        }
+                        if glitch_frames.contains(&i) {
+                            // Corrupt 36 additional cols (40% of width) -> static_pixel_fraction = 0.50.
+                            for x in dot_w..(dot_w + (w * 40) / 100) {
+                                frame[y * w + x] = 10;
+                            }
+                        }
+                    }
+                    frame
+                })
+                .collect()
+        };
+
+        // 1 glitched interior frame (frame 5) affects 2 of 10 moving pairs (20%) -> tolerated!
+        let owned_two = build_frames(&[5]);
+        let refs_two: Vec<&[u8]> = owned_two.iter().map(Vec::as_slice).collect();
+        let res_two = detect_chrome_roi(layout, h as u32, &refs_two).unwrap();
+        assert_eq!(res_two.moving_pairs, 10);
+        assert_eq!(res_two.crop.top(), top_chrome as u32);
+
+        // Glitched frames 5 (pairs 4,5) and 10 (pair 9) affect 3 of 10 moving pairs (30% > 20%) -> rejected!
+        let owned_three = build_frames(&[5, 10]);
+        let refs_three: Vec<&[u8]> = owned_three.iter().map(Vec::as_slice).collect();
+        let res_three = detect_chrome_roi(layout, h as u32, &refs_three).unwrap();
+        assert_eq!(res_three.moving_pairs, 10);
+        assert_eq!(res_three.crop.top(), 28);
+        let stop = res_three.top_stop_reason.expect("top_stop_reason populated");
+        assert_eq!(stop.y, 28);
+        assert!(stop.static_pixel_fraction < OPAQUE_STATIC_FRACTION_THRESHOLD);
+    }
+
+    #[test]
+    fn chrome_stop_reason_covers_zero_motion_unanchored_blur_and_clamping() {
+        // 1. moving_pairs == 0 -> both stop reasons are None.
+        let dims = FrameDims::new(120, 128).unwrap();
+        let flat = vec![128u8; 120 * 128];
+        let static_res = detect_chrome(dims, &[flat.as_slice(), flat.as_slice()]).unwrap();
+        assert_eq!(static_res.moving_pairs, 0);
+        assert_eq!(static_res.top_stop_reason, None);
+        assert_eq!(static_res.bottom_stop_reason, None);
+
+        // 2. Unanchored leading pending_blur followed by opaque static row stops at y = 0.
+        let layout = RoiHorizontalLayout::for_width(240).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 160usize;
+        let page = make_textured_page(w, 1200);
+        let tints = [180u8, 205, 190, 215];
+        let blur_frames: Vec<Vec<u8>> = tints
+            .iter()
+            .enumerate()
+            .map(|(i, &tint)| {
+                let mut f = render_frame_with_opaque_chrome(&page, w, h, i * 35, 16, 0);
+                // Rows 0..6: uniform shifting tint (zero horizontal edges -> FrostedBlurPadding).
+                // Rows 6..16: static opaque -> unanchored pending_blur must break at raw_top = 0.
+                for y in 0..6 {
+                    f[y * w..(y + 1) * w].fill(tint);
+                }
+                f
+            })
+            .collect();
+        let blur_refs: Vec<&[u8]> = blur_frames.iter().map(Vec::as_slice).collect();
+        let blur_res = detect_chrome_roi(layout, h as u32, &blur_refs).unwrap();
+        assert_eq!(blur_res.crop.top(), 0);
+        let blur_stop = blur_res.top_stop_reason.expect("top_stop_reason populated");
+        assert_eq!(blur_stop.y, 0);
+        assert!(blur_stop.edge_energy < FROSTED_MIN_EDGE_ENERGY_DS);
+
+        // 3. Proportional clamping (height 100, top 35 static + bottom 35 static -> clamped 18..82)
+        // still reports exact scan stop rows y = 35 and y = 64.
+        let clamp_h = 100usize;
+        let clamp_frames: Vec<Vec<u8>> = (0..4)
+            .map(|i| render_frame_with_opaque_chrome(&page, w, clamp_h, i * 25, 35, 35))
+            .collect();
+        let clamp_refs: Vec<&[u8]> = clamp_frames.iter().map(Vec::as_slice).collect();
+        let clamp_res = detect_chrome_roi(layout, clamp_h as u32, &clamp_refs).unwrap();
+        assert_eq!(clamp_res.crop.top(), 18);
+        assert_eq!(clamp_res.crop.bottom(), 82);
+        assert_eq!(clamp_res.top_stop_reason.unwrap().y, 35);
+        assert_eq!(clamp_res.bottom_stop_reason.unwrap().y, 64);
+
+        // 4. max_one_side saturation (height 100, top 45 static -> max_one_side = 36).
+        let max_side_frames: Vec<Vec<u8>> = (0..4)
+            .map(|i| render_frame_with_opaque_chrome(&page, w, clamp_h, i * 25, 45, 0))
+            .collect();
+        let max_side_refs: Vec<&[u8]> = max_side_frames.iter().map(Vec::as_slice).collect();
+        let max_side_res = detect_chrome_roi(layout, clamp_h as u32, &max_side_refs).unwrap();
+        assert_eq!(max_side_res.crop.top(), 36);
+        assert_eq!(max_side_res.crop.bottom(), 100);
+        assert_eq!(max_side_res.top_stop_reason.unwrap().y, 36);
+        assert_eq!(max_side_res.bottom_stop_reason.unwrap().y, 99);
     }
 }

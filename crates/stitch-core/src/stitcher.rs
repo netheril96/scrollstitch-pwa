@@ -52,6 +52,7 @@ pub struct FrameTraceSample {
     pub committed_max_y: i64,
     pub confidence: f32,
     pub action: FrameAction,
+    pub repeat_count: u32,
 }
 
 /// Completed Stage 1 stitching result and diagnostic telemetry.
@@ -316,6 +317,7 @@ impl<S: ByteStore> ScrollStitcher<S> {
             committed_max_y: 0,
             confidence: 1.0,
             action: FrameAction::Initial,
+            repeat_count: 1,
         });
         self.frames_processed = 1;
 
@@ -408,6 +410,7 @@ impl<S: ByteStore> ScrollStitcher<S> {
                     committed_max_y: st.committed_max_y,
                     confidence: 1.0,
                     action: FrameAction::SkippedStatic,
+                    repeat_count: 1,
                 });
                 FrameAction::SkippedStatic
             }
@@ -436,6 +439,10 @@ impl<S: ByteStore> ScrollStitcher<S> {
                             dy,
                             confidence,
                             kind: SeamKind::Confident,
+                            seam_source_y: start_row as u32,
+                            feather_rows: 0,
+                            seam_jump_ratio: 0.0,
+                            runner_up_confidence: 0.0,
                         });
                         self.confident_matches += 1;
 
@@ -454,6 +461,7 @@ impl<S: ByteStore> ScrollStitcher<S> {
                             committed_max_y: st.committed_max_y,
                             confidence,
                             action: FrameAction::Committed,
+                            repeat_count: 1,
                         });
                         FrameAction::Committed
                     } else {
@@ -490,6 +498,7 @@ impl<S: ByteStore> ScrollStitcher<S> {
                             committed_max_y: st.committed_max_y,
                             confidence,
                             action: FrameAction::SkippedSubThreshold,
+                            repeat_count: 1,
                         });
                         FrameAction::SkippedSubThreshold
                     }
@@ -521,6 +530,7 @@ impl<S: ByteStore> ScrollStitcher<S> {
                         committed_max_y: st.committed_max_y,
                         confidence,
                         action,
+                        repeat_count: 1,
                     });
                     action
                 }
@@ -542,6 +552,10 @@ impl<S: ByteStore> ScrollStitcher<S> {
                     dy: best_dy,
                     confidence,
                     kind: SeamKind::LowConfidenceGap,
+                    seam_source_y: 0,
+                    feather_rows: 0,
+                    seam_jump_ratio: 0.0,
+                    runner_up_confidence: 0.0,
                 });
                 self.gap_count += 1;
 
@@ -562,6 +576,7 @@ impl<S: ByteStore> ScrollStitcher<S> {
                     committed_max_y: st.committed_max_y,
                     confidence,
                     action: FrameAction::LowConfidenceGap,
+                    repeat_count: 1,
                 });
                 FrameAction::LowConfidenceGap
             }
@@ -584,6 +599,10 @@ impl<S: ByteStore> ScrollStitcher<S> {
             return Err(err);
         }
 
+        let row_bytes = self.dims.rgb_row_bytes_usize()?;
+        let tail_rows = (tail.rows_rgb.len() / row_bytes) as u32;
+        let seam_source_y = self.crop.active_height().saturating_sub(tail_rows);
+
         self.seams.push(SeamRecord {
             output_y: seam_y,
             frame_index: tail.frame_index,
@@ -591,6 +610,10 @@ impl<S: ByteStore> ScrollStitcher<S> {
             dy: tail.dy,
             confidence: tail.confidence,
             kind: SeamKind::Confident,
+            seam_source_y,
+            feather_rows: 0,
+            seam_jump_ratio: 0.0,
+            runner_up_confidence: 0.0,
         });
         self.confident_matches += 1;
 

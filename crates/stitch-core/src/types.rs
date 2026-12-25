@@ -120,6 +120,11 @@ pub enum StitchError {
     },
     StoreAlreadyFinalized,
     EncodeError(String),
+    InvalidConfig(String),
+    InsufficientMovingFramesForBackground {
+        found: u32,
+        required: u32,
+    },
     Cancelled,
 }
 
@@ -149,6 +154,10 @@ impl StitchError {
             Self::InvalidRowRange { .. } => "INVALID_ROW_RANGE",
             Self::StoreAlreadyFinalized => "STORE_ALREADY_FINALIZED",
             Self::EncodeError(_) => "ENCODE_ERROR",
+            Self::InvalidConfig(_) => "INVALID_CONFIG",
+            Self::InsufficientMovingFramesForBackground { .. } => {
+                "INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND"
+            }
             Self::Cancelled => "CANCELLED",
         }
     }
@@ -257,6 +266,11 @@ impl fmt::Display for StitchError {
                 write!(f, "cannot append rows after strip store has been finalized")
             }
             Self::EncodeError(msg) => write!(f, "image encode error: {msg}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
+            Self::InsufficientMovingFramesForBackground { found, required } => write!(
+                f,
+                "insufficient distinct moving frames for background extraction (found {found}, required at least {required})"
+            ),
             Self::Cancelled => write!(f, "operation cancelled"),
         }
     }
@@ -597,6 +611,162 @@ pub enum SeamKind {
     LowConfidenceGap,
 }
 
+/// Shared ROI horizontal downscale coordinate layout (Single Source of Truth used by
+/// probe frames, `StaticBgLuma`, and `DownscaledBand`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RoiHorizontalLayout {
+    source_width: u32,
+    margin: u32,
+    roi_start: u32,
+    roi_width: u32,
+    ds_width: u32,
+}
+
+impl RoiHorizontalLayout {
+    /// Computes the horizontal ROI (excluding left/right 5% scrollbar margin when `source_width >= 40`)
+    /// and `4×` horizontally downscaled width.
+    pub fn for_width(source_width: u32) -> Result<Self, StitchError> {
+        if source_width == 0 {
+            return Err(StitchError::InvalidDimension {
+                width: 0,
+                height: 0,
+            });
+        }
+        let margin = if source_width >= 40 {
+            source_width / 20
+        } else {
+            0
+        };
+        let roi_start = margin;
+        let roi_width = source_width - 2 * margin;
+        let ds_width = (roi_width / 4).max(1);
+        Ok(Self {
+            source_width,
+            margin,
+            roi_start,
+            roi_width,
+            ds_width,
+        })
+    }
+
+    pub const fn source_width(self) -> u32 {
+        self.source_width
+    }
+
+    pub const fn margin(self) -> u32 {
+        self.margin
+    }
+
+    pub const fn roi_start(self) -> u32 {
+        self.roi_start
+    }
+
+    pub const fn roi_width(self) -> u32 {
+        self.roi_width
+    }
+
+    pub const fn ds_width(self) -> u32 {
+        self.ds_width
+    }
+
+    /// Total byte length of a `ds_width × height` downscaled luma buffer.
+    pub fn luma_len(self, height: u32) -> Result<usize, StitchError> {
+        let len_u64 = u64::from(self.ds_width)
+            .checked_mul(u64::from(height))
+            .ok_or(StitchError::InvalidDimension {
+                width: self.ds_width,
+                height,
+            })?;
+        usize::try_from(len_u64).map_err(|_| StitchError::InvalidDimension {
+            width: self.ds_width,
+            height,
+        })
+    }
+}
+
+/// User-selectable background compositing mode for static-background handling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BackgroundMode {
+    #[default]
+    Crossfade,
+    Mirror,
+    Solid,
+}
+
+impl BackgroundMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crossfade => "crossfade",
+            Self::Mirror => "mirror",
+            Self::Solid => "solid",
+        }
+    }
+
+    /// Strictly parses a canonical background mode string; fails fast with [`StitchError::InvalidConfig`].
+    pub fn parse_str(raw: &str) -> Result<Self, StitchError> {
+        match raw {
+            "crossfade" => Ok(Self::Crossfade),
+            "mirror" => Ok(Self::Mirror),
+            "solid" => Ok(Self::Solid),
+            other => Err(StitchError::InvalidConfig(format!(
+                "unsupported background mode '{other}'; expected crossfade, mirror, or solid"
+            ))),
+        }
+    }
+}
+
+/// Reason why leading or trailing probe frames were auto-trimmed out of the canonical session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TrimReason {
+    #[default]
+    None,
+    GlobalDimming,
+    BorderChange,
+    BothBordersChanged,
+}
+
+impl TrimReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::GlobalDimming => "globalDimming",
+            Self::BorderChange => "borderChange",
+            Self::BothBordersChanged => "bothBordersChanged",
+        }
+    }
+}
+
+/// Consecutive-frame metrics computed during sparse video probing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProbePairMetrics {
+    pub t0_us: u64,
+    pub t1_us: u64,
+    pub central_mad: f32,
+    pub top_mad: f32,
+    pub bottom_mad: f32,
+    pub luma_shift: f32,
+    pub is_scene_cut: bool,
+}
+
+/// Diagnostic metrics at the exact row where top or bottom chrome scanning terminated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChromeStopReason {
+    pub y: u32,
+    pub pixel_mad: f32,
+    pub static_pixel_fraction: f32,
+    pub edge_mad: f32,
+    pub edge_energy: f32,
+}
+
+/// Summary metrics describing static-background detection over the active crop band.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StaticBgSummary {
+    pub detected: bool,
+    pub coverage_fraction: f32,
+    pub bg_spatial_std: f32,
+    pub foreground_fraction: f32,
+}
+
 /// Telemetry record emitted for each committed stitch seam.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeamRecord {
@@ -606,6 +776,10 @@ pub struct SeamRecord {
     pub dy: i32,
     pub confidence: f32,
     pub kind: SeamKind,
+    pub seam_source_y: u32,
+    pub feather_rows: u32,
+    pub seam_jump_ratio: f32,
+    pub runner_up_confidence: f32,
 }
 
 /// Aggregate numeric telemetry collected during Stage 1 stitching.
@@ -865,5 +1039,75 @@ mod tests {
         assert_eq!(eof, StitchError::StorageIoError(StoreError::UnexpectedEof));
         assert_eq!(eof.error_code(), "STORAGE_IO_ERROR");
         assert!(eof.source().is_some());
+    }
+
+    #[test]
+    fn background_mode_parse_and_error_codes() {
+        assert_eq!(BackgroundMode::default(), BackgroundMode::Crossfade);
+        assert_eq!(BackgroundMode::Crossfade.as_str(), "crossfade");
+        assert_eq!(BackgroundMode::Mirror.as_str(), "mirror");
+        assert_eq!(BackgroundMode::Solid.as_str(), "solid");
+
+        assert_eq!(BackgroundMode::parse_str("crossfade"), Ok(BackgroundMode::Crossfade));
+        assert_eq!(BackgroundMode::parse_str("mirror"), Ok(BackgroundMode::Mirror));
+        assert_eq!(BackgroundMode::parse_str("solid"), Ok(BackgroundMode::Solid));
+
+        for invalid in ["", "Crossfade", "CROSSFADE", "blur", "auto", "mirror "] {
+            let err = BackgroundMode::parse_str(invalid).expect_err("invalid mode must fail fast");
+            assert!(matches!(err, StitchError::InvalidConfig(_)));
+            assert_eq!(err.error_code(), "INVALID_CONFIG");
+        }
+
+        let insuf = StitchError::InsufficientMovingFramesForBackground {
+            found: 2,
+            required: 3,
+        };
+        assert_eq!(insuf.error_code(), "INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND");
+        assert!(insuf.to_string().contains("found 2"));
+        assert!(insuf.to_string().contains("required at least 3"));
+
+        assert_eq!(TrimReason::default(), TrimReason::None);
+        assert_eq!(TrimReason::None.as_str(), "none");
+        assert_eq!(TrimReason::GlobalDimming.as_str(), "globalDimming");
+        assert_eq!(TrimReason::BorderChange.as_str(), "borderChange");
+        assert_eq!(TrimReason::BothBordersChanged.as_str(), "bothBordersChanged");
+    }
+
+    #[test]
+    fn roi_horizontal_layout_edge_widths_and_matcher_parity() {
+        assert_eq!(
+            RoiHorizontalLayout::for_width(0),
+            Err(StitchError::InvalidDimension {
+                width: 0,
+                height: 0
+            })
+        );
+
+        let cases: &[(u32, u32, u32, u32)] = &[
+            // (source_width, margin, roi_width, ds_width)
+            (1, 0, 1, 1),
+            (3, 0, 3, 1),
+            (4, 0, 4, 1),
+            (39, 0, 39, 9),
+            (40, 2, 36, 9),
+            (160, 8, 144, 36),
+            (1206, 60, 1086, 271),
+            (1320, 66, 1188, 297),
+        ];
+
+        for &(src_w, margin, roi_w, ds_w) in cases {
+            let layout = RoiHorizontalLayout::for_width(src_w).unwrap();
+            assert_eq!(layout.source_width(), src_w);
+            assert_eq!(layout.margin(), margin);
+            assert_eq!(layout.roi_start(), margin);
+            assert_eq!(layout.roi_width(), roi_w);
+            assert_eq!(layout.ds_width(), ds_w);
+            assert_eq!(layout.luma_len(100).unwrap(), (ds_w as usize) * 100);
+
+            // Verify 1-to-1 width parity with DownscaledBand.
+            let rgb = vec![128u8; (src_w as usize) * 8 * 3];
+            let band = crate::matcher::DownscaledBand::from_rgb24(&rgb, src_w, 8).unwrap();
+            assert_eq!(band.width(), layout.ds_width());
+        }
     }
 }
