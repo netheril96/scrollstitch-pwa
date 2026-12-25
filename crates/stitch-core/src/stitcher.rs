@@ -1,33 +1,89 @@
-use crate::matcher::{DownscaledBand, match_bands};
-use crate::store::{ByteStore, RgbStripStore};
+use crate::background::{BackgroundCompositor, CompositeTarget, StaticBgBand};
+use crate::matcher::{CONFIDENCE_THRESHOLD, DownscaledBand, match_bands, match_bands_local};
+use crate::store::{ByteStore, MemStore, RgbStripStore};
 use crate::types::{
     BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, CropBand, FrameDims, MIN_OVERLAP_PX, MatchOutcome,
-    SeamKind, SeamRecord, StitchError, StitchStats, StripLimits,
+    RoiHorizontalLayout, SeamKind, SeamRecord, StitchError, StitchStats, StripLimits,
 };
 
-/// Default minimum downward pixel advance past `committed_max_y` before committing rows.
-pub const DEFAULT_MIN_COMMIT_STEP_PX: u32 = 24;
+/// Default target large commit stride (`45%` of `band_h`), reducing seam count dramatically
+/// on continuous swipes while retaining generous overlap for interior seam selection.
+pub const DEFAULT_TARGET_COMMIT_STRIDE_RATIO: f32 = 0.45;
 
-/// Default minimum overlap ratio (`40%`) with the active anchor before forcing a commit or
-/// upward re-anchor.
-pub const DEFAULT_ANCHOR_MIN_OVERLAP_RATIO: f32 = 0.40;
+/// Default minimum commit stride (`25%` of `band_h`) when scrolling pauses for `>= 2`
+/// near-static frames, favoring sharp paused frames for output commits.
+pub const DEFAULT_PAUSE_COMMIT_MIN_RATIO: f32 = 0.25;
+
+/// Default maximum commit stride (`70%` of `band_h`), preserving `>= 30%` overlap with
+/// `prev_committed_rgb` under normal continuous scrolling.
+pub const DEFAULT_MAX_COMMIT_STRIDE_RATIO: f32 = 0.70;
+
+/// Default tracking-anchor hop threshold (`25%` of `band_h`) allowing `track_anchor` to
+/// follow scrolling smoothly without committing pixels on every hop.
+pub const DEFAULT_TRACK_REANCHOR_RATIO: f32 = 0.25;
+
+/// Local refinement radius (`±12` px) around the accumulated delta when committing against
+/// `prev_committed_band`.
+const COMMIT_REFINE_RADIUS_PX: u32 = 12;
+
+/// Streaming chunk height in rows for background compositing and overlap feathering.
+const COMPOSITE_CHUNK_ROWS: u32 = 64;
+
+/// Maximum linear cross-fade height (rows) in `Crossfade` mode when a textured static
+/// background is detected.
+const MAX_FEATHER_STATIC_BG_CROSSFADE: u32 = 160;
+
+/// Maximum linear cross-fade height (rows) in `Crossfade` mode without a static photo background.
+const MAX_FEATHER_DEFAULT_CROSSFADE: u32 = 16;
+
+/// Maximum linear cross-fade height (rows) in `Mirror` or `Solid` compositing modes.
+const MAX_FEATHER_COMPOSITED: u32 = 12;
+
+/// Number of consecutive near-static frames (`|step_dy| <= 1`) that trigger a pause commit
+/// once `delta >= pause_min_stride_px`.
+const PAUSE_COMMIT_STATIC_FRAMES: u32 = 2;
+
+/// Number of adjacent interior rows on each side of a seam sampled for `seam_jump_ratio`.
+const SEAM_NEIGHBOR_PAIRS: u32 = 8;
 
 /// Tuning and resource-ceiling parameters for [`ScrollStitcher`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StitcherConfig {
-    pub min_commit_step_px: u32,
-    pub anchor_min_overlap_ratio: f32,
+    pub target_commit_stride_ratio: f32,
+    pub pause_commit_min_ratio: f32,
+    pub max_commit_stride_ratio: f32,
+    pub track_reanchor_ratio: f32,
     pub limits: StripLimits,
 }
 
 impl Default for StitcherConfig {
     fn default() -> Self {
         Self {
-            min_commit_step_px: DEFAULT_MIN_COMMIT_STEP_PX,
-            anchor_min_overlap_ratio: DEFAULT_ANCHOR_MIN_OVERLAP_RATIO,
+            target_commit_stride_ratio: DEFAULT_TARGET_COMMIT_STRIDE_RATIO,
+            pause_commit_min_ratio: DEFAULT_PAUSE_COMMIT_MIN_RATIO,
+            max_commit_stride_ratio: DEFAULT_MAX_COMMIT_STRIDE_RATIO,
+            track_reanchor_ratio: DEFAULT_TRACK_REANCHOR_RATIO,
             limits: StripLimits::default(),
         }
     }
+}
+
+/// Compile-time typed background compositing source for [`ScrollStitcher`].
+///
+/// Makes invalid combinations (such as `Mirror`/`Solid` without a finalized background median
+/// store, or `Crossfade` holding unused compositor state) unrepresentable at compile time.
+#[derive(Debug)]
+pub enum StitchBackground<B: ByteStore> {
+    Crossfade,
+    Mirror {
+        bg_store: RgbStripStore<B>,
+        compositor: BackgroundCompositor,
+    },
+    Solid {
+        bg_store: RgbStripStore<B>,
+        compositor: BackgroundCompositor,
+        solid_rgb: [u8; 3],
+    },
 }
 
 /// Per-frame decision emitted into the diagnostic trace for the debug HUD sparkline and JSON bundle.
@@ -65,38 +121,55 @@ pub struct StitchResult {
     pub stats: StitchStats,
 }
 
-#[derive(Debug, Clone)]
-struct PendingTail {
-    rows_rgb: Vec<u8>,
-    target_virtual_y: i64,
+#[derive(Debug, Clone, Copy)]
+struct CommitMeta {
+    virtual_y: i64,
     frame_index: u32,
     timestamp_us: u64,
-    dy: i32,
     confidence: f32,
+    runner_up_confidence: f32,
+}
+
+#[derive(Debug)]
+struct PendingPeak {
+    rgb: Vec<u8>,
+    band: DownscaledBand,
+    meta: CommitMeta,
 }
 
 #[derive(Debug)]
 struct ActiveState {
-    anchor_frame: DownscaledBand,
-    anchor_y: i64,
-    last_committed_frame: DownscaledBand,
-    last_committed_y: i64,
+    prev_committed_rgb: Vec<u8>,
+    prev_committed_band: DownscaledBand,
+    committed_y: i64,
+    prev_written_row: u32,
+    track_anchor: DownscaledBand,
+    track_anchor_y: i64,
     virtual_y: i64,
-    committed_max_y: i64,
-    pending_tail: Option<PendingTail>,
+    consecutive_near_static: u32,
+    pending_peak: Option<PendingPeak>,
 }
 
-/// Stateful, memory-bounded vertical scroll stitcher that spills committed RGB24 rows
-/// sequentially into an [`RgbStripStore`].
+/// Stateful, memory-bounded vertical scroll stitcher with large-stride deferred-tail commits,
+/// interior minimum-difference seam selection, optional foreground-masked matching, and
+/// `Crossfade` / `Mirror` / `Solid` background compositing spilling sequentially to [`RgbStripStore`].
 #[derive(Debug)]
-pub struct ScrollStitcher<S: ByteStore> {
+pub struct ScrollStitcher<S: ByteStore, B: ByteStore = MemStore> {
     strip_store: RgbStripStore<S>,
     dims: FrameDims,
     crop: CropBand,
-    min_commit_step_px: u32,
-    min_anchor_overlap_px: u32,
-    reverse_reanchor_drift_px: u32,
+    row_bytes: usize,
+    target_stride_px: u32,
+    pause_min_stride_px: u32,
+    max_stride_px: u32,
+    track_reanchor_px: u32,
+    static_bg: Option<StaticBgBand>,
+    background: StitchBackground<B>,
     active_rgb_scratch: Vec<u8>,
+    pending_peak_rgb_pool: Option<Vec<u8>>,
+    composite_chunk_buf: Vec<u8>,
+    feather_curr_buf: Vec<u8>,
+    seam_neighbor_buf: Vec<u8>,
     state: Option<ActiveState>,
     frames_processed: u32,
     frames_skipped: u32,
@@ -107,13 +180,36 @@ pub struct ScrollStitcher<S: ByteStore> {
     trace: Vec<FrameTraceSample>,
 }
 
-impl<S: ByteStore> ScrollStitcher<S> {
-    /// Initializes a new stitcher and creates its unfinalized [`RgbStripStore`].
+impl<S: ByteStore> ScrollStitcher<S, MemStore> {
+    /// Initializes a new stitcher in default `Crossfade` mode without a static-background model.
     pub fn new(
         store: S,
         dims: FrameDims,
         crop: CropBand,
         config: StitcherConfig,
+    ) -> Result<Self, StitchError> {
+        Self::new_with_background(
+            store,
+            dims,
+            crop,
+            config,
+            None,
+            StitchBackground::Crossfade,
+        )
+    }
+}
+
+impl<S: ByteStore, B: ByteStore> ScrollStitcher<S, B> {
+    /// Initializes a new stitcher with an optional active-band static background luma model
+    /// (for foreground-masked matching and wide static-background crossfade) and a typed
+    /// [`StitchBackground`] compositor (`Crossfade`, `Mirror`, or `Solid`).
+    pub fn new_with_background(
+        store: S,
+        dims: FrameDims,
+        crop: CropBand,
+        config: StitcherConfig,
+        static_bg: Option<StaticBgBand>,
+        background: StitchBackground<B>,
     ) -> Result<Self, StitchError> {
         if crop.frame_height() != dims.height() {
             return Err(StitchError::InvalidCropBand {
@@ -124,23 +220,93 @@ impl<S: ByteStore> ScrollStitcher<S> {
             });
         }
 
-        let strip_store = RgbStripStore::create(store, dims.width_nz(), config.limits)?;
-
         let band_h = crop.active_height();
-        let min_commit_step_px = config.min_commit_step_px.clamp(1, band_h);
-        let ratio = if config.anchor_min_overlap_ratio.is_finite() {
-            config.anchor_min_overlap_ratio.clamp(0.10, 0.90)
-        } else {
-            DEFAULT_ANCHOR_MIN_OVERLAP_RATIO
+        let expected_layout = RoiHorizontalLayout::for_width(dims.width())?;
+        if let Some(ref bg) = static_bg
+            && (bg.layout() != expected_layout || bg.height() != band_h)
+        {
+            return Err(StitchError::ResolutionChangedMidStream {
+                expected_width: dims.width(),
+                expected_height: band_h,
+                actual_width: bg.layout().source_width(),
+                actual_height: bg.height(),
+            });
+        }
+
+        match &background {
+            StitchBackground::Crossfade => {}
+            StitchBackground::Mirror {
+                bg_store,
+                compositor,
+            }
+            | StitchBackground::Solid {
+                bg_store,
+                compositor,
+                ..
+            } => {
+                if !bg_store.is_finalized()
+                    || bg_store.width() != dims.width()
+                    || bg_store.height() != band_h
+                    || compositor.width() != dims.width()
+                    || compositor.band_height() != band_h
+                {
+                    return Err(StitchError::CorruptStripStore(format!(
+                        "background compositor store mismatch: expected finalized {}x{}, found store {}x{} (finalized={}) and compositor {}x{}",
+                        dims.width(),
+                        band_h,
+                        bg_store.width(),
+                        bg_store.height(),
+                        bg_store.is_finalized(),
+                        compositor.width(),
+                        compositor.band_height(),
+                    )));
+                }
+            }
+        }
+
+        let strip_store = RgbStripStore::create(store, dims.width_nz(), config.limits)?;
+        let row_bytes = dims.rgb_row_bytes_usize()?;
+
+        let clamp_ratio = |r: f32, def: f32, lo: f32, hi: f32| -> f32 {
+            if r.is_finite() {
+                r.clamp(lo, hi)
+            } else {
+                def
+            }
         };
-        let min_anchor_overlap_px = ((f64::from(band_h) * f64::from(ratio)).round() as u32)
-            .clamp(MIN_OVERLAP_PX, band_h);
-        // Ensure at least 50% of the matcher's search range remains as headroom during
-        // reverse/return scrolling so fast back-and-forth flicks never jump over the
-        // re-anchor window straight into a false gap.
-        let max_search_shift = ((u64::from(band_h) * 85) / 100)
-            .min(u64::from(band_h.saturating_sub(MIN_OVERLAP_PX))) as u32;
-        let reverse_reanchor_drift_px = (max_search_shift / 2).max(1);
+        let max_ratio = clamp_ratio(
+            config.max_commit_stride_ratio,
+            DEFAULT_MAX_COMMIT_STRIDE_RATIO,
+            0.20,
+            0.85,
+        );
+        let target_ratio = clamp_ratio(
+            config.target_commit_stride_ratio,
+            DEFAULT_TARGET_COMMIT_STRIDE_RATIO,
+            0.10,
+            max_ratio,
+        );
+        let pause_ratio = clamp_ratio(
+            config.pause_commit_min_ratio,
+            DEFAULT_PAUSE_COMMIT_MIN_RATIO,
+            0.05,
+            target_ratio,
+        );
+        let track_ratio = clamp_ratio(
+            config.track_reanchor_ratio,
+            DEFAULT_TRACK_REANCHOR_RATIO,
+            0.10,
+            0.50,
+        );
+
+        let max_stride_px =
+            ((f64::from(band_h) * f64::from(max_ratio)).round() as u32).clamp(1, band_h);
+        let target_stride_px = ((f64::from(band_h) * f64::from(target_ratio)).round() as u32)
+            .clamp(1, max_stride_px);
+        let pause_min_stride_px = ((f64::from(band_h) * f64::from(pause_ratio)).round() as u32)
+            .clamp(1, target_stride_px);
+        let track_reanchor_px =
+            ((f64::from(band_h) * f64::from(track_ratio)).round() as u32).clamp(1, band_h);
 
         let scratch_len = usize::try_from(
             dims.rgb_row_bytes()
@@ -155,14 +321,37 @@ impl<S: ByteStore> ScrollStitcher<S> {
             height: band_h,
         })?;
 
+        let chunk_rows = COMPOSITE_CHUNK_ROWS.min(band_h) as usize;
+        let chunk_buf_len = row_bytes
+            .checked_mul(chunk_rows)
+            .ok_or(StitchError::InvalidDimension {
+                width: dims.width(),
+                height: band_h,
+            })?;
+        let neighbor_rows = (SEAM_NEIGHBOR_PAIRS + 1).min(band_h) as usize;
+        let neighbor_buf_len = row_bytes
+            .checked_mul(neighbor_rows)
+            .ok_or(StitchError::InvalidDimension {
+                width: dims.width(),
+                height: band_h,
+            })?;
+
         Ok(Self {
             strip_store,
             dims,
             crop,
-            min_commit_step_px,
-            min_anchor_overlap_px,
-            reverse_reanchor_drift_px,
+            row_bytes,
+            target_stride_px,
+            pause_min_stride_px,
+            max_stride_px,
+            track_reanchor_px,
+            static_bg,
+            background,
             active_rgb_scratch: vec![0u8; scratch_len],
+            pending_peak_rgb_pool: None,
+            composite_chunk_buf: vec![0u8; chunk_buf_len],
+            feather_curr_buf: vec![0u8; chunk_buf_len],
+            seam_neighbor_buf: vec![0u8; neighbor_buf_len],
             state: None,
             frames_processed: 0,
             frames_skipped: 0,
@@ -182,18 +371,64 @@ impl<S: ByteStore> ScrollStitcher<S> {
         self.crop
     }
 
-    pub const fn current_output_height(&self) -> u32 {
-        self.strip_store.height()
+    /// Logical stitched output height including any uncommitted deferred tail in `prev_committed_rgb`.
+    pub fn current_output_height(&self) -> u32 {
+        let written = self.strip_store.height();
+        match &self.state {
+            Some(st) => {
+                let tail = self.crop.active_height().saturating_sub(st.prev_written_row);
+                written.saturating_add(tail)
+            }
+            None => written,
+        }
     }
 
     pub const fn frames_processed(&self) -> u32 {
         self.frames_processed
     }
 
+    fn validate_projected_total_height(&self, projected_height: u32) -> Result<(), StitchError> {
+        let limits = self.strip_store.limits();
+        let projected_bytes = crate::store::strip_total_bytes(self.dims.width(), projected_height)
+            .map_err(|_| StitchError::OutputLimitExceeded {
+                height: projected_height,
+                max_height: limits.max_height_px,
+                projected_bytes: u64::MAX,
+                max_bytes: limits.max_bytes,
+            })?;
+        if projected_height > limits.max_height_px || projected_bytes > limits.max_bytes {
+            return Err(StitchError::OutputLimitExceeded {
+                height: projected_height,
+                max_height: limits.max_height_px,
+                projected_bytes,
+                max_bytes: limits.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn push_trace_sample(&mut self, sample: FrameTraceSample) {
+        let compressible = matches!(
+            sample.action,
+            FrameAction::SkippedStatic | FrameAction::SkippedSubThreshold
+        );
+        if compressible
+            && let Some(last) = self.trace.last_mut()
+            && last.action == sample.action
+            && last.dy == sample.dy
+            && last.virtual_y == sample.virtual_y
+            && last.committed_max_y == sample.committed_max_y
+        {
+            last.repeat_count = last.repeat_count.saturating_add(sample.repeat_count);
+            return;
+        }
+        self.trace.push(sample);
+    }
+
     /// Feeds Frame 0 as a full-frame packed RGBA32 buffer (`width * height * 4`).
     ///
-    /// Spills top chrome (`0..crop.top`, if non-empty) and the initial active band
-    /// (`crop.top..crop.bottom`) to the backing strip store and initializes the anchor.
+    /// Spills top chrome (`0..crop.top`, if non-empty) to the backing strip store and holds
+    /// Frame 0's active band (`crop.top..crop.bottom`) in the deferred tail buffer.
     pub fn push_initial_frame_rgba(
         &mut self,
         full_frame_rgba: &[u8],
@@ -248,68 +483,57 @@ impl<S: ByteStore> ScrollStitcher<S> {
 
         // Pre-validate combined Frame 0 height and byte footprint before writing top chrome
         // so a limit rejection leaves the backing store completely untouched.
-        let limits = self.strip_store.limits();
         let initial_rows = self
             .crop
             .top_chrome_height()
             .checked_add(self.crop.active_height())
-            .ok_or(StitchError::OutputLimitExceeded {
-                height: u32::MAX,
-                max_height: limits.max_height_px,
-                projected_bytes: u64::MAX,
-                max_bytes: limits.max_bytes,
-            })?;
-        let projected_bytes =
-            crate::store::strip_total_bytes(self.dims.width(), initial_rows).map_err(|_| {
+            .ok_or_else(|| {
+                let limits = self.strip_store.limits();
                 StitchError::OutputLimitExceeded {
-                    height: initial_rows,
+                    height: u32::MAX,
                     max_height: limits.max_height_px,
                     projected_bytes: u64::MAX,
                     max_bytes: limits.max_bytes,
                 }
             })?;
-        if initial_rows > limits.max_height_px || projected_bytes > limits.max_bytes {
-            return Err(StitchError::OutputLimitExceeded {
-                height: initial_rows,
-                max_height: limits.max_height_px,
-                projected_bytes,
-                max_bytes: limits.max_bytes,
-            });
-        }
+        self.validate_projected_total_height(initial_rows)?;
 
         // Spill top chrome in chunks reusing `active_rgb_scratch` so no extra full-frame buffer is allocated.
         if top_h > 0 {
             self.append_interleaved_rows(&full_frame[..top_h * src_row_bytes], top_h, channels)?;
         }
 
-        // Convert and spill the initial active band [crop.top..crop.bottom).
+        // Convert Frame 0's active band [crop.top..crop.bottom) into prev_committed_rgb (deferred tail!).
         let active_start = top_h * src_row_bytes;
         let active_end = (top_h + band_h) * src_row_bytes;
+        let mut prev_committed_rgb = vec![0u8; self.active_rgb_scratch.len()];
         copy_interleaved_to_rgb24(
             &full_frame[active_start..active_end],
             channels,
-            &mut self.active_rgb_scratch,
+            &mut prev_committed_rgb,
         );
-        self.strip_store.append_rows(&self.active_rgb_scratch)?;
 
-        let anchor = DownscaledBand::from_rgb24(
-            &self.active_rgb_scratch,
+        let anchor = DownscaledBand::from_rgb24_with_bg(
+            &prev_committed_rgb,
             self.dims.width(),
             self.crop.active_height(),
+            self.static_bg.as_ref(),
         )?;
-        let last_committed = anchor.clone();
+        let track_anchor = anchor.clone();
 
         self.state = Some(ActiveState {
-            anchor_frame: anchor,
-            anchor_y: 0,
-            last_committed_frame: last_committed,
-            last_committed_y: 0,
+            prev_committed_rgb,
+            prev_committed_band: anchor,
+            committed_y: 0,
+            prev_written_row: 0,
+            track_anchor,
+            track_anchor_y: 0,
             virtual_y: 0,
-            committed_max_y: 0,
-            pending_tail: None,
+            consecutive_near_static: 0,
+            pending_peak: None,
         });
 
-        self.trace.push(FrameTraceSample {
+        self.push_trace_sample(FrameTraceSample {
             frame_index: 0,
             timestamp_us,
             dy: 0,
@@ -370,168 +594,210 @@ impl<S: ByteStore> ScrollStitcher<S> {
         let frame_index = self.frames_processed;
         let width = self.dims.width();
         let band_h = self.crop.active_height();
-        let curr_band = DownscaledBand::from_rgb24(&self.active_rgb_scratch, width, band_h)?;
+        let curr_band = DownscaledBand::from_rgb24_with_bg(
+            &self.active_rgb_scratch,
+            width,
+            band_h,
+            self.static_bg.as_ref(),
+        )?;
 
-        // Match against current anchor first; if low-confidence and anchor diverged from
-        // last_committed (e.g. after upward re-anchoring), retry against last_committed_frame.
+        // Match against tracking anchor first; if low-confidence and tracking anchor diverged
+        // from prev_committed_band, retry against prev_committed_band to recover without false gaps.
         let (outcome, ref_y, matched_via_retry) = {
             let st = self.state.as_ref().expect("checked above");
-            let primary = match_bands(&st.anchor_frame, &curr_band)?;
+            let primary = match_bands(&st.track_anchor, &curr_band)?;
             match primary {
-                MatchOutcome::LowConfidenceGap { .. } if st.anchor_y != st.last_committed_y => {
-                    let retry = match_bands(&st.last_committed_frame, &curr_band)?;
+                MatchOutcome::LowConfidenceGap { .. } if st.track_anchor_y != st.committed_y => {
+                    let retry = match_bands(&st.prev_committed_band, &curr_band)?;
                     match retry {
                         MatchOutcome::Static | MatchOutcome::Matched { .. } => {
-                            (retry, st.last_committed_y, true)
+                            (retry, st.committed_y, true)
                         }
-                        MatchOutcome::LowConfidenceGap { .. } => (primary, st.anchor_y, false),
+                        MatchOutcome::LowConfidenceGap { .. } => (primary, st.track_anchor_y, false),
                     }
                 }
-                other => (other, st.anchor_y, false),
+                other => (other, st.track_anchor_y, false),
             }
         };
 
-        let row_bytes = self.dims.rgb_row_bytes_usize()?;
-
         let action = match outcome {
             MatchOutcome::Static => {
-                let st = self.state.as_mut().expect("checked above");
-                st.virtual_y = ref_y;
-                if matched_via_retry {
-                    st.anchor_frame = curr_band;
-                    st.anchor_y = st.virtual_y;
+                let (virtual_y, committed_y, should_pause_commit) = {
+                    let st = self.state.as_mut().expect("checked above");
+                    let prev_vy = st.virtual_y;
+                    let vy = ref_y;
+                    st.virtual_y = vy;
+                    if vy.abs_diff(prev_vy) <= 1 {
+                        st.consecutive_near_static = st.consecutive_near_static.saturating_add(1);
+                    } else {
+                        st.consecutive_near_static = 0;
+                    }
+                    if matched_via_retry {
+                        st.track_anchor = curr_band.clone();
+                        st.track_anchor_y = vy;
+                    }
+                    let delta = vy - st.committed_y;
+                    let pause_commit = delta >= i64::from(self.pause_min_stride_px)
+                        && st.consecutive_near_static >= PAUSE_COMMIT_STATIC_FRAMES;
+                    (vy, st.committed_y, pause_commit)
+                };
+
+                if should_pause_commit {
+                    let meta = CommitMeta {
+                        virtual_y,
+                        frame_index,
+                        timestamp_us,
+                        confidence: 1.0,
+                        runner_up_confidence: 0.0,
+                    };
+                    let committed_delta = self.commit_active_scratch(curr_band, meta)?;
+                    let st = self.state.as_mut().expect("checked above");
+                    st.consecutive_near_static = 0;
+                    let new_committed_y = st.committed_y;
+                    self.push_trace_sample(FrameTraceSample {
+                        frame_index,
+                        timestamp_us,
+                        dy: committed_delta,
+                        virtual_y: new_committed_y,
+                        committed_max_y: new_committed_y,
+                        confidence: 1.0,
+                        action: FrameAction::Committed,
+                        repeat_count: 1,
+                    });
+                    FrameAction::Committed
+                } else {
+                    if virtual_y > committed_y {
+                        // Refresh pending_peak with sharp paused frame if at or above peak.
+                        let meta = CommitMeta {
+                            virtual_y,
+                            frame_index,
+                            timestamp_us,
+                            confidence: 1.0,
+                            runner_up_confidence: 0.0,
+                        };
+                        self.update_pending_peak_from_scratch(curr_band, meta, true);
+                    }
+                    self.frames_skipped += 1;
+                    self.push_trace_sample(FrameTraceSample {
+                        frame_index,
+                        timestamp_us,
+                        dy: 0,
+                        virtual_y,
+                        committed_max_y: committed_y,
+                        confidence: 1.0,
+                        action: FrameAction::SkippedStatic,
+                        repeat_count: 1,
+                    });
+                    FrameAction::SkippedStatic
                 }
-                self.frames_skipped += 1;
-                self.trace.push(FrameTraceSample {
-                    frame_index,
-                    timestamp_us,
-                    dy: 0,
-                    virtual_y: st.virtual_y,
-                    committed_max_y: st.committed_max_y,
-                    confidence: 1.0,
-                    action: FrameAction::SkippedStatic,
-                    repeat_count: 1,
-                });
-                FrameAction::SkippedStatic
             }
             MatchOutcome::Matched {
                 dy,
                 confidence,
                 runner_up_confidence,
             } => {
-                let st = self.state.as_mut().expect("checked above");
-                let virtual_y = ref_y.saturating_add(i64::from(dy));
-                st.virtual_y = virtual_y;
+                let (virtual_y, committed_y, should_commit, near_static_ready, need_track_hop) = {
+                    let st = self.state.as_mut().expect("checked above");
+                    let prev_vy = st.virtual_y;
+                    let vy = ref_y.saturating_add(i64::from(dy));
+                    st.virtual_y = vy;
 
-                let overlap = band_h.saturating_sub(dy.unsigned_abs());
-                let low_overlap = overlap < self.min_anchor_overlap_px;
-
-                if virtual_y > st.committed_max_y {
-                    let delta_new = virtual_y - st.committed_max_y;
-                    if delta_new >= i64::from(self.min_commit_step_px) || low_overlap {
-                        let new_rows = delta_new.min(i64::from(band_h)) as u32;
-                        let start_row = (band_h - new_rows) as usize;
-                        let seam_y = self.strip_store.height();
-
-                        self.strip_store
-                            .append_rows(&self.active_rgb_scratch[start_row * row_bytes..])?;
-
-                        self.seams.push(SeamRecord {
-                            output_y: seam_y,
-                            frame_index,
-                            timestamp_us,
-                            dy,
-                            confidence,
-                            kind: SeamKind::Confident,
-                            seam_source_y: start_row as u32,
-                            feather_rows: 0,
-                            seam_jump_ratio: 0.0,
-                            runner_up_confidence,
-                        });
-                        self.confident_matches += 1;
-
-                        st.committed_max_y = virtual_y;
-                        st.anchor_y = virtual_y;
-                        st.last_committed_y = virtual_y;
-                        st.last_committed_frame = curr_band.clone();
-                        st.anchor_frame = curr_band;
-                        st.pending_tail = None;
-
-                        self.trace.push(FrameTraceSample {
-                            frame_index,
-                            timestamp_us,
-                            dy,
-                            virtual_y,
-                            committed_max_y: st.committed_max_y,
-                            confidence,
-                            action: FrameAction::Committed,
-                            repeat_count: 1,
-                        });
-                        FrameAction::Committed
+                    if vy.abs_diff(prev_vy) <= 1 {
+                        st.consecutive_near_static = st.consecutive_near_static.saturating_add(1);
                     } else {
-                        // Sub-threshold positive advance: stash only the trailing `delta_new` rows
-                        // so `finalize()` can flush them without retaining a full second frame.
-                        let should_update = st
-                            .pending_tail
-                            .as_ref()
-                            .is_none_or(|prev| virtual_y > prev.target_virtual_y);
-                        if should_update {
-                            let new_rows = delta_new as usize;
-                            let start_row = (band_h as usize) - new_rows;
-                            st.pending_tail = Some(PendingTail {
-                                rows_rgb: self.active_rgb_scratch[start_row * row_bytes..].to_vec(),
-                                target_virtual_y: virtual_y,
-                                frame_index,
-                                timestamp_us,
-                                dy,
-                                confidence,
-                            });
-                        }
-
-                        if matched_via_retry {
-                            st.anchor_frame = curr_band;
-                            st.anchor_y = virtual_y;
-                        }
-
-                        self.frames_skipped += 1;
-                        self.trace.push(FrameTraceSample {
-                            frame_index,
-                            timestamp_us,
-                            dy,
-                            virtual_y,
-                            committed_max_y: st.committed_max_y,
-                            confidence,
-                            action: FrameAction::SkippedSubThreshold,
-                            repeat_count: 1,
-                        });
-                        FrameAction::SkippedSubThreshold
+                        st.consecutive_near_static = 0;
                     }
+
+                    let delta = vy - st.committed_y;
+                    let near_static = st.consecutive_near_static >= PAUSE_COMMIT_STATIC_FRAMES;
+                    let commit_trigger = delta > 0
+                        && (delta >= i64::from(self.target_stride_px)
+                            || (delta >= i64::from(self.pause_min_stride_px) && near_static)
+                            || delta >= i64::from(self.max_stride_px));
+
+                    let overlap = band_h.saturating_sub(dy.unsigned_abs());
+                    let drift = vy.abs_diff(st.track_anchor_y);
+                    let track_hop = matched_via_retry
+                        || drift >= u64::from(self.track_reanchor_px)
+                        || overlap < band_h / 2;
+
+                    (vy, st.committed_y, commit_trigger, near_static, track_hop)
+                };
+
+                if should_commit {
+                    let meta = CommitMeta {
+                        virtual_y,
+                        frame_index,
+                        timestamp_us,
+                        confidence,
+                        runner_up_confidence,
+                    };
+                    let committed_delta = self.commit_active_scratch(curr_band, meta)?;
+                    let st = self.state.as_mut().expect("checked above");
+                    st.consecutive_near_static = 0;
+                    let new_committed_y = st.committed_y;
+                    self.push_trace_sample(FrameTraceSample {
+                        frame_index,
+                        timestamp_us,
+                        dy: committed_delta,
+                        virtual_y: new_committed_y,
+                        committed_max_y: new_committed_y,
+                        confidence,
+                        action: FrameAction::Committed,
+                        repeat_count: 1,
+                    });
+                    FrameAction::Committed
+                } else if virtual_y > committed_y {
+                    // Uncommitted positive progress below commit threshold: retain high-water
+                    // peak frame and hop tracking anchor smoothly if needed without committing.
+                    if need_track_hop {
+                        let st = self.state.as_mut().expect("checked above");
+                        st.track_anchor = curr_band.clone();
+                        st.track_anchor_y = virtual_y;
+                    }
+                    let meta = CommitMeta {
+                        virtual_y,
+                        frame_index,
+                        timestamp_us,
+                        confidence,
+                        runner_up_confidence,
+                    };
+                    self.update_pending_peak_from_scratch(curr_band, meta, near_static_ready);
+                    self.frames_skipped += 1;
+                    self.push_trace_sample(FrameTraceSample {
+                        frame_index,
+                        timestamp_us,
+                        dy,
+                        virtual_y,
+                        committed_max_y: committed_y,
+                        confidence,
+                        action: FrameAction::SkippedSubThreshold,
+                        repeat_count: 1,
+                    });
+                    FrameAction::SkippedSubThreshold
                 } else {
-                    // Upward scroll, rubber-band bounce, or scrolling back up/down while still
-                    // below the high-water mark: emit zero rows, never decrease committed_max_y,
-                    // and preserve any previously reached sub-threshold pending_tail high-water mark.
+                    // Upward scroll, rubber-band bounce, or scrolling back while still at/below
+                    // committed_y: emit zero rows, preserve committed_y and any pending_peak.
                     if dy < 0 {
                         self.upward_corrections += 1;
                     }
                     self.frames_skipped += 1;
 
-                    let action = if matched_via_retry
-                        || low_overlap
-                        || dy.unsigned_abs() >= self.reverse_reanchor_drift_px
-                    {
-                        st.anchor_frame = curr_band;
-                        st.anchor_y = virtual_y;
+                    let action = if need_track_hop {
+                        let st = self.state.as_mut().expect("checked above");
+                        st.track_anchor = curr_band;
+                        st.track_anchor_y = virtual_y;
                         FrameAction::ReanchoredUpward
                     } else {
                         FrameAction::SkippedReverse
                     };
 
-                    self.trace.push(FrameTraceSample {
+                    self.push_trace_sample(FrameTraceSample {
                         frame_index,
                         timestamp_us,
                         dy,
                         virtual_y,
-                        committed_max_y: st.committed_max_y,
+                        committed_max_y: committed_y,
                         confidence,
                         action,
                         repeat_count: 1,
@@ -543,12 +809,37 @@ impl<S: ByteStore> ScrollStitcher<S> {
                 best_dy,
                 confidence,
             } => {
-                // Flush any pending positive tail before recording the visual discontinuity.
-                self.flush_pending_tail()?;
+                // 1. Flush any uncommitted high-water pending_peak before recording the gap.
+                self.flush_pending_peak()?;
+
+                // 2. Pre-validate full projected height (remaining tail of prev + full gap frame)
+                //    before mutating strip_store or state.
+                let unwritten_rows = {
+                    let st = self.state.as_ref().expect("checked above");
+                    band_h.saturating_sub(st.prev_written_row)
+                };
+                let projected_total = self
+                    .strip_store
+                    .height()
+                    .checked_add(unwritten_rows)
+                    .and_then(|h| h.checked_add(band_h))
+                    .ok_or_else(|| {
+                        let limits = self.strip_store.limits();
+                        StitchError::OutputLimitExceeded {
+                            height: u32::MAX,
+                            max_height: limits.max_height_px,
+                            projected_bytes: u64::MAX,
+                            max_bytes: limits.max_bytes,
+                        }
+                    })?;
+                self.validate_projected_total_height(projected_total)?;
+
+                // 3. Flush remaining deferred tail of prev_committed_rgb and compute seam_jump_ratio.
+                let prev_start = self.state.as_ref().expect("checked above").prev_written_row;
+                let seam_jump_ratio = self.compute_hard_cut_jump_ratio(band_h, prev_start, 0)?;
+                self.spill_prev_rows(prev_start, unwritten_rows)?;
 
                 let seam_y = self.strip_store.height();
-                self.strip_store.append_rows(&self.active_rgb_scratch)?;
-
                 self.seams.push(SeamRecord {
                     output_y: seam_y,
                     frame_index,
@@ -558,26 +849,31 @@ impl<S: ByteStore> ScrollStitcher<S> {
                     kind: SeamKind::LowConfidenceGap,
                     seam_source_y: 0,
                     feather_rows: 0,
-                    seam_jump_ratio: 0.0,
+                    seam_jump_ratio,
                     runner_up_confidence: 0.0,
                 });
                 self.gap_count += 1;
 
                 let st = self.state.as_mut().expect("checked above");
-                st.committed_max_y = st.committed_max_y.saturating_add(i64::from(band_h));
-                st.virtual_y = st.committed_max_y;
-                st.anchor_y = st.committed_max_y;
-                st.last_committed_y = st.committed_max_y;
-                st.last_committed_frame = curr_band.clone();
-                st.anchor_frame = curr_band;
-                st.pending_tail = None;
+                std::mem::swap(&mut st.prev_committed_rgb, &mut self.active_rgb_scratch);
+                st.prev_written_row = 0;
+                st.committed_y = st.committed_y.saturating_add(i64::from(band_h));
+                st.virtual_y = st.committed_y;
+                st.track_anchor_y = st.committed_y;
+                st.prev_committed_band = curr_band.clone();
+                st.track_anchor = curr_band;
+                st.consecutive_near_static = 0;
+                if let Some(old_peak) = st.pending_peak.take() {
+                    self.pending_peak_rgb_pool = Some(old_peak.rgb);
+                }
 
-                self.trace.push(FrameTraceSample {
+                let new_committed_y = st.committed_y;
+                self.push_trace_sample(FrameTraceSample {
                     frame_index,
                     timestamp_us,
                     dy: best_dy,
-                    virtual_y: st.virtual_y,
-                    committed_max_y: st.committed_max_y,
+                    virtual_y: new_committed_y,
+                    committed_max_y: new_committed_y,
                     confidence,
                     action: FrameAction::LowConfidenceGap,
                     repeat_count: 1,
@@ -590,42 +886,716 @@ impl<S: ByteStore> ScrollStitcher<S> {
         Ok(action)
     }
 
-    fn flush_pending_tail(&mut self) -> Result<(), StitchError> {
-        let Some(tail) = self.state.as_mut().and_then(|st| st.pending_tail.take()) else {
-            return Ok(());
-        };
-
-        let seam_y = self.strip_store.height();
-        if let Err(err) = self.strip_store.append_rows(&tail.rows_rgb) {
-            if let Some(st) = self.state.as_mut() {
-                st.pending_tail = Some(tail);
+    fn update_pending_peak_from_scratch(
+        &mut self,
+        curr_band: DownscaledBand,
+        meta: CommitMeta,
+        prefer_at_equal_y: bool,
+    ) {
+        let st = self.state.as_mut().expect("state initialized");
+        let should_update = match &st.pending_peak {
+            None => true,
+            Some(prev) => {
+                meta.virtual_y > prev.meta.virtual_y
+                    || (prefer_at_equal_y && meta.virtual_y == prev.meta.virtual_y)
             }
-            return Err(err);
+        };
+        if !should_update {
+            return;
         }
 
-        let row_bytes = self.dims.rgb_row_bytes_usize()?;
-        let tail_rows = (tail.rows_rgb.len() / row_bytes) as u32;
-        let seam_source_y = self.crop.active_height().saturating_sub(tail_rows);
+        if let Some(peak) = st.pending_peak.as_mut() {
+            peak.rgb.copy_from_slice(&self.active_rgb_scratch);
+            peak.band = curr_band;
+            peak.meta = meta;
+        } else {
+            let rgb = match self.pending_peak_rgb_pool.take() {
+                Some(mut buf) if buf.len() == self.active_rgb_scratch.len() => {
+                    buf.copy_from_slice(&self.active_rgb_scratch);
+                    buf
+                }
+                _ => self.active_rgb_scratch.clone(),
+            };
+            st.pending_peak = Some(PendingPeak {
+                rgb,
+                band: curr_band,
+                meta,
+            });
+        }
+    }
+
+    fn flush_pending_peak(&mut self) -> Result<(), StitchError> {
+        let Some(peak) = self.state.as_mut().and_then(|st| st.pending_peak.take()) else {
+            return Ok(());
+        };
+        let committed_y = self.state.as_ref().expect("state initialized").committed_y;
+        if peak.meta.virtual_y <= committed_y {
+            self.pending_peak_rgb_pool = Some(peak.rgb);
+            return Ok(());
+        }
+
+        // Move `peak.rgb` into `active_rgb_scratch` temporarily (swap so zero allocation!)
+        // and restore on error so a failed flush does not lose `pending_peak`.
+        let mut peak_rgb = peak.rgb;
+        std::mem::swap(&mut self.active_rgb_scratch, &mut peak_rgb);
+        let commit_res = self.commit_active_scratch(peak.band.clone(), peak.meta);
+        match commit_res {
+            Ok(_) => {
+                // `peak_rgb` now holds the old `active_rgb_scratch`; put it back into `active_rgb_scratch`
+                // and park the old `prev_committed_rgb` (currently in `active_rgb_scratch`) in the pool.
+                std::mem::swap(&mut self.active_rgb_scratch, &mut peak_rgb);
+                self.pending_peak_rgb_pool = Some(peak_rgb);
+                Ok(())
+            }
+            Err(err) => {
+                std::mem::swap(&mut self.active_rgb_scratch, &mut peak_rgb);
+                if let Some(st) = self.state.as_mut() {
+                    st.pending_peak = Some(PendingPeak {
+                        rgb: peak_rgb,
+                        band: peak.band,
+                        meta: peak.meta,
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Commits the frame currently in `self.active_rgb_scratch` against `state.prev_committed_rgb`
+    /// using deferred-tail interior seam selection, direct local refinement, and optional
+    /// foreground/background compositing + overlap feathering.
+    fn commit_active_scratch(
+        &mut self,
+        curr_band: DownscaledBand,
+        meta: CommitMeta,
+    ) -> Result<i32, StitchError> {
+        let band_h = self.crop.active_height();
+        let (committed_y, prev_written_row, track_anchor_y) = {
+            let st = self.state.as_ref().expect("state initialized");
+            (st.committed_y, st.prev_written_row, st.track_anchor_y)
+        };
+        let raw_delta = meta.virtual_y - committed_y;
+        debug_assert!(raw_delta > 0);
+
+        let max_overlap_delta = band_h.saturating_sub(MIN_OVERLAP_PX);
+
+        // Case 1: Accumulated jump >= band_h - MIN_OVERLAP_PX (insufficient overlap for local
+        // refinement / feathering). Flush remaining prev tail cleanly; if `raw_delta < band_h`,
+        // skip the `band_h - raw_delta` already-emitted overlapping rows at the top of `curr`
+        // so zero rows are ever duplicated.
+        if raw_delta >= i64::from(max_overlap_delta) {
+            let unwritten_rows = band_h.saturating_sub(prev_written_row);
+            let new_prev_written_row = if raw_delta < i64::from(band_h) {
+                band_h - (raw_delta as u32)
+            } else {
+                0
+            };
+            let new_tail_rows = band_h - new_prev_written_row;
+            let projected_total = self
+                .strip_store
+                .height()
+                .checked_add(unwritten_rows)
+                .and_then(|h| h.checked_add(new_tail_rows))
+                .ok_or_else(|| {
+                    let limits = self.strip_store.limits();
+                    StitchError::OutputLimitExceeded {
+                        height: u32::MAX,
+                        max_height: limits.max_height_px,
+                        projected_bytes: u64::MAX,
+                        max_bytes: limits.max_bytes,
+                    }
+                })?;
+            self.validate_projected_total_height(projected_total)?;
+
+            let seam_jump_ratio = self.compute_hard_cut_jump_ratio(
+                band_h,
+                prev_written_row,
+                new_prev_written_row,
+            )?;
+            self.spill_prev_rows(prev_written_row, unwritten_rows)?;
+
+            let seam_y = self.strip_store.height();
+            let clamped_dy = raw_delta.min(i64::from(i32::MAX)) as i32;
+            self.seams.push(SeamRecord {
+                output_y: seam_y,
+                frame_index: meta.frame_index,
+                timestamp_us: meta.timestamp_us,
+                dy: clamped_dy,
+                confidence: meta.confidence,
+                kind: SeamKind::Confident,
+                seam_source_y: new_prev_written_row,
+                feather_rows: 0,
+                seam_jump_ratio,
+                runner_up_confidence: meta.runner_up_confidence,
+            });
+            self.confident_matches += 1;
+
+            let new_committed_y = meta.virtual_y;
+            let st = self.state.as_mut().expect("state initialized");
+            std::mem::swap(&mut st.prev_committed_rgb, &mut self.active_rgb_scratch);
+            st.prev_written_row = new_prev_written_row;
+            st.committed_y = new_committed_y;
+            st.virtual_y = new_committed_y;
+            st.prev_committed_band = curr_band.clone();
+            st.track_anchor = curr_band;
+            st.track_anchor_y = new_committed_y;
+            if st
+                .pending_peak
+                .as_ref()
+                .is_some_and(|peak| peak.meta.virtual_y <= new_committed_y)
+                && let Some(old_peak) = st.pending_peak.take()
+            {
+                self.pending_peak_rgb_pool = Some(old_peak.rgb);
+            }
+            return Ok(clamped_dy);
+        }
+
+        // Case 2: Standard overlapping commit (0 < raw_delta < band_h - MIN_OVERLAP_PX).
+        let mut delta = raw_delta as u32;
+        let mut commit_confidence = meta.confidence;
+        let mut commit_runner_up = meta.runner_up_confidence;
+
+        // Directly refine delta against prev_committed_band (±12 px) when tracking anchor
+        // diverged from committed_y to prevent cumulative drift across tracking hops, while
+        // preserving the global runner_up_confidence from full-range match_bands.
+        if track_anchor_y != committed_y {
+            let st = self.state.as_ref().expect("state initialized");
+            if let Ok(MatchOutcome::Matched {
+                dy: refined_dy,
+                confidence: ref_conf,
+                runner_up_confidence: ref_ru,
+            }) = match_bands_local(
+                &st.prev_committed_band,
+                &curr_band,
+                delta as i32,
+                COMMIT_REFINE_RADIUS_PX,
+            ) && ref_conf >= CONFIDENCE_THRESHOLD
+                && refined_dy > 0
+                && (refined_dy as u32) < max_overlap_delta
+            {
+                delta = refined_dy as u32;
+                commit_confidence = ref_conf;
+                commit_runner_up = commit_runner_up.max(ref_ru);
+            }
+        }
+
+        let overlap = band_h - delta;
+        let inset = (overlap / 6).min(band_h / 10);
+        let min_s = prev_written_row.saturating_sub(delta).min(overlap - 1);
+        let s_hi = overlap.saturating_sub(inset).min(overlap - 1).max(min_s);
+        let s_lo = inset.max(min_s).min(s_hi);
+
+        // Select interior seam row s in [s_lo..=s_hi] minimizing RGB row MAD between prev[delta + s] and curr[s],
+        // breaking ties toward the midpoint of [s_lo..=s_hi].
+        let s = {
+            let st = self.state.as_ref().expect("state initialized");
+            let mid = s_lo + (s_hi - s_lo) / 2;
+            let mut best_s = mid;
+            let mut best_sad = u64::MAX;
+            let mut best_dist = u32::MAX;
+            for cand_s in s_lo..=s_hi {
+                let prev_y = (delta + cand_s) as usize;
+                let curr_y = cand_s as usize;
+                let prev_row =
+                    &st.prev_committed_rgb[prev_y * self.row_bytes..(prev_y + 1) * self.row_bytes];
+                let curr_row =
+                    &self.active_rgb_scratch[curr_y * self.row_bytes..(curr_y + 1) * self.row_bytes];
+                let sad = row_rgb_sad(prev_row, curr_row);
+                let dist = cand_s.abs_diff(mid);
+                if sad < best_sad || (sad == best_sad && dist < best_dist) {
+                    best_sad = sad;
+                    best_dist = dist;
+                    best_s = cand_s;
+                }
+            }
+            best_s
+        };
+
+        let static_bg_detected = self
+            .static_bg
+            .as_ref()
+            .is_some_and(StaticBgBand::is_detected);
+        let desired_feather = match &self.background {
+            StitchBackground::Crossfade => {
+                if static_bg_detected {
+                    (overlap / 3).min(MAX_FEATHER_STATIC_BG_CROSSFADE)
+                } else {
+                    (overlap / 8).min(MAX_FEATHER_DEFAULT_CROSSFADE)
+                }
+            }
+            StitchBackground::Mirror { .. } | StitchBackground::Solid { .. } => {
+                (overlap / 8).min(MAX_FEATHER_COMPOSITED)
+            }
+        };
+
+        // Exact odd/even feather clamping preserving zero dropped/duplicated rows.
+        let max_before = (delta + s - prev_written_row).min(s);
+        let max_after = overlap - s;
+        let feather_before = (desired_feather / 2).min(max_before);
+        let feather_after = (desired_feather - desired_feather / 2).min(max_after);
+        let actual_feather = feather_before + feather_after;
+
+        let prev_emit_end = delta + s - feather_before;
+        let prev_only_rows = prev_emit_end - prev_written_row;
+        let new_prev_written_row = s + feather_after;
+
+        // Pre-validate total projected output height (including remaining deferred tail of curr)
+        // before writing any rows to strip_store.
+        let projected_total = self
+            .strip_store
+            .height()
+            .checked_add(prev_only_rows)
+            .and_then(|h| h.checked_add(actual_feather))
+            .and_then(|h| h.checked_add(band_h - new_prev_written_row))
+            .ok_or_else(|| {
+                let limits = self.strip_store.limits();
+                StitchError::OutputLimitExceeded {
+                    height: u32::MAX,
+                    max_height: limits.max_height_px,
+                    projected_bytes: u64::MAX,
+                    max_bytes: limits.max_bytes,
+                }
+            })?;
+        self.validate_projected_total_height(projected_total)?;
+
+        // 1. Spill non-feathered prefix of prev [prev_written_row .. prev_emit_end).
+        let top_h = self.crop.top_chrome_height();
+        let seam_start_output_y = self.strip_store.height() + prev_only_rows;
+        let seam_center_output_y = seam_start_output_y + feather_before;
+        let seam_start_content_y = u64::from(seam_start_output_y - top_h);
+
+        // Compute interior neighbor stats above seam (clamped 8 pairs in prev) and capture
+        // the boundary row immediately before the seam transition, strictly in-memory.
+        let (above_mad_sum, above_pairs, prev_boundary_row) =
+            self.sample_above_seam_neighbors(prev_emit_end, seam_start_content_y)?;
+
+        self.spill_prev_rows(prev_written_row, prev_only_rows)?;
+
+        // 2. Spill feathered overlap transition [0..actual_feather), tracking transition MAD in-memory.
+        let (max_trans_mad, last_emitted_row) = self.spill_feather_rows(
+            prev_emit_end,
+            s - feather_before,
+            actual_feather,
+            prev_boundary_row,
+        )?;
+
+        // 3. Sample interior neighbor stats below seam (clamped 8 pairs in curr) and compute final seam_jump_ratio.
+        let after_content_y = u64::from(self.strip_store.height() - top_h);
+        let (below_mad_sum, below_pairs, exit_mad) = self.sample_below_seam_neighbors(
+            new_prev_written_row,
+            band_h,
+            after_content_y,
+            last_emitted_row.as_deref(),
+        )?;
+
+        let final_trans_mad = max_trans_mad.max(exit_mad);
+        let total_neighbor_pairs = above_pairs + below_pairs;
+        let mean_neighbor_mad = if total_neighbor_pairs == 0 {
+            0.0
+        } else {
+            ((above_mad_sum + below_mad_sum) / (total_neighbor_pairs as f64)) as f32
+        };
+        let seam_jump_ratio = final_trans_mad / mean_neighbor_mad.max(1.0);
+        debug_assert!(seam_jump_ratio.is_finite() && seam_jump_ratio >= 0.0);
 
         self.seams.push(SeamRecord {
-            output_y: seam_y,
-            frame_index: tail.frame_index,
-            timestamp_us: tail.timestamp_us,
-            dy: tail.dy,
-            confidence: tail.confidence,
+            output_y: seam_center_output_y,
+            frame_index: meta.frame_index,
+            timestamp_us: meta.timestamp_us,
+            dy: delta as i32,
+            confidence: commit_confidence,
             kind: SeamKind::Confident,
-            seam_source_y,
-            feather_rows: 0,
-            seam_jump_ratio: 0.0,
-            runner_up_confidence: 0.0,
+            seam_source_y: s,
+            feather_rows: actual_feather,
+            seam_jump_ratio,
+            runner_up_confidence: commit_runner_up,
         });
         self.confident_matches += 1;
 
-        if let Some(st) = self.state.as_mut() {
-            st.committed_max_y = tail.target_virtual_y;
-            st.virtual_y = tail.target_virtual_y;
+        let new_committed_y = committed_y.saturating_add(i64::from(delta));
+        let st = self.state.as_mut().expect("state initialized");
+        std::mem::swap(&mut st.prev_committed_rgb, &mut self.active_rgb_scratch);
+        st.prev_written_row = new_prev_written_row;
+        st.committed_y = new_committed_y;
+        st.virtual_y = new_committed_y;
+        st.prev_committed_band = curr_band.clone();
+        st.track_anchor = curr_band;
+        st.track_anchor_y = new_committed_y;
+        if st
+            .pending_peak
+            .as_ref()
+            .is_some_and(|peak| peak.meta.virtual_y <= new_committed_y)
+            && let Some(old_peak) = st.pending_peak.take()
+        {
+            self.pending_peak_rgb_pool = Some(old_peak.rgb);
+        }
+
+        Ok(delta as i32)
+    }
+
+    /// Spills `row_count` rows starting at `src_start_row` from `state.prev_committed_rgb`,
+    /// applying `Mirror`/`Solid` compositing in 64-row streaming chunks when active.
+    fn spill_prev_rows(&mut self, src_start_row: u32, row_count: u32) -> Result<(), StitchError> {
+        if row_count == 0 {
+            return Ok(());
+        }
+        let row_bytes = self.row_bytes;
+        let top_h = self.crop.top_chrome_height();
+        let prev_rgb = &self.state.as_ref().expect("state initialized").prev_committed_rgb;
+
+        match &mut self.background {
+            StitchBackground::Crossfade => {
+                let start_b = (src_start_row as usize) * row_bytes;
+                let end_b = ((src_start_row + row_count) as usize) * row_bytes;
+                self.strip_store.append_rows(&prev_rgb[start_b..end_b])?;
+            }
+            StitchBackground::Mirror {
+                bg_store,
+                compositor,
+            } => {
+                let mut offset = 0u32;
+                while offset < row_count {
+                    let chunk = (row_count - offset).min(COMPOSITE_CHUNK_ROWS);
+                    let content_y = u64::from(self.strip_store.height() - top_h);
+                    let dst = &mut self.composite_chunk_buf[..(chunk as usize) * row_bytes];
+                    compositor.composite_rows(
+                        prev_rgb,
+                        src_start_row + offset,
+                        chunk,
+                        CompositeTarget::Mirror {
+                            output_content_y_start: content_y,
+                        },
+                        bg_store,
+                        dst,
+                    )?;
+                    self.strip_store.append_rows(dst)?;
+                    offset += chunk;
+                }
+            }
+            StitchBackground::Solid {
+                bg_store,
+                compositor,
+                solid_rgb,
+            } => {
+                let target = CompositeTarget::Solid { rgb: *solid_rgb };
+                let mut offset = 0u32;
+                while offset < row_count {
+                    let chunk = (row_count - offset).min(COMPOSITE_CHUNK_ROWS);
+                    let dst = &mut self.composite_chunk_buf[..(chunk as usize) * row_bytes];
+                    compositor.composite_rows(
+                        prev_rgb,
+                        src_start_row + offset,
+                        chunk,
+                        target,
+                        bg_store,
+                        dst,
+                    )?;
+                    self.strip_store.append_rows(dst)?;
+                    offset += chunk;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Spills `feather_rows` blended rows from `prev[prev_start..]` and `curr[curr_start..]`
+    /// (compositing each onto the exact same strip coordinate before blending when `Mirror`/`Solid`
+    /// is active), returning `(max_transition_mad, last_emitted_row)` strictly in-memory.
+    fn spill_feather_rows(
+        &mut self,
+        prev_start: u32,
+        curr_start: u32,
+        feather_rows: u32,
+        mut prev_row_opt: Option<Vec<u8>>,
+    ) -> Result<(f32, Option<Vec<u8>>), StitchError> {
+        if feather_rows == 0 {
+            return Ok((0.0, prev_row_opt));
+        }
+
+        let row_bytes = self.row_bytes;
+        let top_h = self.crop.top_chrome_height();
+        let denom = feather_rows + 1;
+        let half_denom = denom / 2;
+        let prev_rgb = &self.state.as_ref().expect("state initialized").prev_committed_rgb;
+        let curr_rgb = &self.active_rgb_scratch;
+
+        let mut max_trans_mad = 0.0f32;
+        let mut emitted = 0u32;
+
+        while emitted < feather_rows {
+            let chunk = (feather_rows - emitted).min(COMPOSITE_CHUNK_ROWS);
+            let chunk_bytes = (chunk as usize) * row_bytes;
+            let content_y = u64::from(self.strip_store.height() - top_h);
+            let out_chunk = &mut self.composite_chunk_buf[..chunk_bytes];
+
+            match &mut self.background {
+                StitchBackground::Crossfade => {
+                    for r in 0..chunk {
+                        let global_r = emitted + r;
+                        let curr_w = global_r + 1;
+                        let prev_w = denom - curr_w;
+                        let py = (prev_start + global_r) as usize;
+                        let cy = (curr_start + global_r) as usize;
+                        let p_row = &prev_rgb[py * row_bytes..(py + 1) * row_bytes];
+                        let c_row = &curr_rgb[cy * row_bytes..(cy + 1) * row_bytes];
+                        let d_row =
+                            &mut out_chunk[(r as usize) * row_bytes..((r as usize) + 1) * row_bytes];
+                        blend_rgb_row(p_row, c_row, prev_w, curr_w, denom, half_denom, d_row);
+                    }
+                }
+                StitchBackground::Mirror {
+                    bg_store,
+                    compositor,
+                } => {
+                    let target = CompositeTarget::Mirror {
+                        output_content_y_start: content_y,
+                    };
+                    let curr_comp = &mut self.feather_curr_buf[..chunk_bytes];
+                    compositor.composite_rows(
+                        prev_rgb,
+                        prev_start + emitted,
+                        chunk,
+                        target,
+                        bg_store,
+                        out_chunk,
+                    )?;
+                    compositor.composite_rows(
+                        curr_rgb,
+                        curr_start + emitted,
+                        chunk,
+                        target,
+                        bg_store,
+                        curr_comp,
+                    )?;
+                    for r in 0..chunk {
+                        let global_r = emitted + r;
+                        let curr_w = global_r + 1;
+                        let prev_w = denom - curr_w;
+                        let off = (r as usize) * row_bytes;
+                        let p_slice = &mut out_chunk[off..off + row_bytes];
+                        let c_slice = &curr_comp[off..off + row_bytes];
+                        blend_rgb_row_in_place(p_slice, c_slice, prev_w, curr_w, denom, half_denom);
+                    }
+                }
+                StitchBackground::Solid {
+                    bg_store,
+                    compositor,
+                    solid_rgb,
+                } => {
+                    let target = CompositeTarget::Solid { rgb: *solid_rgb };
+                    let curr_comp = &mut self.feather_curr_buf[..chunk_bytes];
+                    compositor.composite_rows(
+                        prev_rgb,
+                        prev_start + emitted,
+                        chunk,
+                        target,
+                        bg_store,
+                        out_chunk,
+                    )?;
+                    compositor.composite_rows(
+                        curr_rgb,
+                        curr_start + emitted,
+                        chunk,
+                        target,
+                        bg_store,
+                        curr_comp,
+                    )?;
+                    for r in 0..chunk {
+                        let global_r = emitted + r;
+                        let curr_w = global_r + 1;
+                        let prev_w = denom - curr_w;
+                        let off = (r as usize) * row_bytes;
+                        let p_slice = &mut out_chunk[off..off + row_bytes];
+                        let c_slice = &curr_comp[off..off + row_bytes];
+                        blend_rgb_row_in_place(p_slice, c_slice, prev_w, curr_w, denom, half_denom);
+                    }
+                }
+            }
+
+            // Track consecutive row MAD strictly in-memory across the emitted feather rows.
+            for r in 0..chunk {
+                let row = &out_chunk[(r as usize) * row_bytes..((r as usize) + 1) * row_bytes];
+                if let Some(ref mut prev_r) = prev_row_opt {
+                    max_trans_mad = max_trans_mad.max(row_rgb_mad(prev_r, row));
+                    prev_r.copy_from_slice(row);
+                } else {
+                    prev_row_opt = Some(row.to_vec());
+                }
+            }
+
+            self.strip_store.append_rows(out_chunk)?;
+            emitted += chunk;
+        }
+
+        Ok((max_trans_mad, prev_row_opt))
+    }
+
+    /// Samples up to `SEAM_NEIGHBOR_PAIRS` adjacent row pairs in `prev_committed_rgb` immediately
+    /// before `prev_emit_end`, returning `(mad_sum, pair_count, boundary_row)` strictly in-memory.
+    fn sample_above_seam_neighbors(
+        &mut self,
+        prev_emit_end: u32,
+        seam_start_content_y: u64,
+    ) -> Result<(f64, u32, Option<Vec<u8>>), StitchError> {
+        if prev_emit_end == 0 {
+            return Ok((0.0, 0, None));
+        }
+        let max_rows = SEAM_NEIGHBOR_PAIRS + 1;
+        let win_start = prev_emit_end.saturating_sub(max_rows);
+        let win_rows = prev_emit_end - win_start;
+        let row_bytes = self.row_bytes;
+        let win_bytes = (win_rows as usize) * row_bytes;
+        let prev_rgb = &self.state.as_ref().expect("state initialized").prev_committed_rgb;
+
+        let rows_slice: &[u8] = match &mut self.background {
+            StitchBackground::Crossfade => {
+                &prev_rgb[(win_start as usize) * row_bytes..(prev_emit_end as usize) * row_bytes]
+            }
+            StitchBackground::Mirror {
+                bg_store,
+                compositor,
+            } => {
+                let content_y = seam_start_content_y.saturating_sub(u64::from(win_rows));
+                let dst = &mut self.seam_neighbor_buf[..win_bytes];
+                compositor.composite_rows(
+                    prev_rgb,
+                    win_start,
+                    win_rows,
+                    CompositeTarget::Mirror {
+                        output_content_y_start: content_y,
+                    },
+                    bg_store,
+                    dst,
+                )?;
+                dst
+            }
+            StitchBackground::Solid {
+                bg_store,
+                compositor,
+                solid_rgb,
+            } => {
+                let dst = &mut self.seam_neighbor_buf[..win_bytes];
+                compositor.composite_rows(
+                    prev_rgb,
+                    win_start,
+                    win_rows,
+                    CompositeTarget::Solid { rgb: *solid_rgb },
+                    bg_store,
+                    dst,
+                )?;
+                dst
+            }
+        };
+
+        let mut mad_sum = 0.0f64;
+        let pairs = win_rows.saturating_sub(1);
+        for r in 0..pairs {
+            let ra = &rows_slice[(r as usize) * row_bytes..((r as usize) + 1) * row_bytes];
+            let rb = &rows_slice[((r as usize) + 1) * row_bytes..((r as usize) + 2) * row_bytes];
+            mad_sum += f64::from(row_rgb_mad(ra, rb));
+        }
+        let last_off = ((win_rows - 1) as usize) * row_bytes;
+        let boundary = rows_slice[last_off..last_off + row_bytes].to_vec();
+        Ok((mad_sum, pairs, Some(boundary)))
+    }
+
+    /// Samples up to `SEAM_NEIGHBOR_PAIRS` adjacent row pairs in `active_rgb_scratch` starting at
+    /// `after_start`, returning `(mad_sum, pair_count, exit_transition_mad)` strictly in-memory.
+    fn sample_below_seam_neighbors(
+        &mut self,
+        after_start: u32,
+        band_h: u32,
+        after_content_y: u64,
+        last_emitted_row: Option<&[u8]>,
+    ) -> Result<(f64, u32, f32), StitchError> {
+        if after_start >= band_h {
+            return Ok((0.0, 0, 0.0));
+        }
+        let max_rows = SEAM_NEIGHBOR_PAIRS + 1;
+        let win_rows = (band_h - after_start).min(max_rows);
+        let row_bytes = self.row_bytes;
+        let win_bytes = (win_rows as usize) * row_bytes;
+        let curr_rgb = &self.active_rgb_scratch;
+
+        let rows_slice: &[u8] = match &mut self.background {
+            StitchBackground::Crossfade => {
+                &curr_rgb[(after_start as usize) * row_bytes..((after_start + win_rows) as usize) * row_bytes]
+            }
+            StitchBackground::Mirror {
+                bg_store,
+                compositor,
+            } => {
+                let dst = &mut self.seam_neighbor_buf[..win_bytes];
+                compositor.composite_rows(
+                    curr_rgb,
+                    after_start,
+                    win_rows,
+                    CompositeTarget::Mirror {
+                        output_content_y_start: after_content_y,
+                    },
+                    bg_store,
+                    dst,
+                )?;
+                dst
+            }
+            StitchBackground::Solid {
+                bg_store,
+                compositor,
+                solid_rgb,
+            } => {
+                let dst = &mut self.seam_neighbor_buf[..win_bytes];
+                compositor.composite_rows(
+                    curr_rgb,
+                    after_start,
+                    win_rows,
+                    CompositeTarget::Solid { rgb: *solid_rgb },
+                    bg_store,
+                    dst,
+                )?;
+                dst
+            }
+        };
+
+        let exit_mad = last_emitted_row.map_or(0.0, |prev_r| row_rgb_mad(prev_r, &rows_slice[..row_bytes]));
+        let mut mad_sum = 0.0f64;
+        let pairs = win_rows.saturating_sub(1);
+        for r in 0..pairs {
+            let ra = &rows_slice[(r as usize) * row_bytes..((r as usize) + 1) * row_bytes];
+            let rb = &rows_slice[((r as usize) + 1) * row_bytes..((r as usize) + 2) * row_bytes];
+            mad_sum += f64::from(row_rgb_mad(ra, rb));
+        }
+        Ok((mad_sum, pairs, exit_mad))
+    }
+
+    /// Computes `seam_jump_ratio` across a non-overlapping hard cut (either a `LowConfidenceGap`
+    /// or a `delta >= band_h - MIN_OVERLAP_PX` jump) strictly in-memory.
+    fn compute_hard_cut_jump_ratio(
+        &mut self,
+        band_h: u32,
+        prev_written_row: u32,
+        curr_start_row: u32,
+    ) -> Result<f32, StitchError> {
+        let top_h = self.crop.top_chrome_height();
+        let unwritten = band_h.saturating_sub(prev_written_row);
+        let cut_content_y =
+            u64::from(self.strip_store.height().saturating_sub(top_h)) + u64::from(unwritten);
+        let (above_sum, above_pairs, prev_last) =
+            self.sample_above_seam_neighbors(band_h, cut_content_y)?;
+        let (below_sum, below_pairs, cut_mad) = self.sample_below_seam_neighbors(
+            curr_start_row,
+            band_h,
+            cut_content_y,
+            prev_last.as_deref(),
+        )?;
+        let total_pairs = above_pairs + below_pairs;
+        let mean_neighbor = if total_pairs == 0 {
+            0.0
+        } else {
+            ((above_sum + below_sum) / (total_pairs as f64)) as f32
+        };
+        let ratio = cut_mad / mean_neighbor.max(1.0);
+        debug_assert!(ratio.is_finite() && ratio >= 0.0);
+        Ok(ratio)
     }
 
     /// Finalizes the stitched strip with optional bottom chrome (`crop.bottom..frame_height`)
@@ -685,10 +1655,10 @@ impl<S: ByteStore> ScrollStitcher<S> {
             }
         };
 
-        // Flush any remaining sub-threshold positive tail before evaluating match quality.
-        self.flush_pending_tail()?;
+        // Flush any uncommitted positive high-water peak frame before evaluating match quality.
+        self.flush_pending_peak()?;
 
-        // Validate match quality BEFORE appending bottom chrome and sealing FLAG_FINALIZED.
+        // Validate match quality BEFORE spilling final deferred tail, bottom chrome, and sealing FLAG_FINALIZED.
         if self.confident_matches == 0 && self.gap_count == 0 {
             return Err(StitchError::NoScrollDetected);
         }
@@ -699,6 +1669,32 @@ impl<S: ByteStore> ScrollStitcher<S> {
                 gap_count: self.gap_count,
             });
         }
+
+        // Spill remaining deferred tail of prev_committed_rgb [prev_written_row .. band_h).
+        let (prev_written_row, tail_rows) = {
+            let st = self.state.as_ref().expect("state initialized");
+            (
+                st.prev_written_row,
+                self.crop.active_height().saturating_sub(st.prev_written_row),
+            )
+        };
+        let final_projected_height = self
+            .strip_store
+            .height()
+            .checked_add(tail_rows)
+            .and_then(|h| h.checked_add(self.crop.bottom_chrome_height()))
+            .ok_or_else(|| {
+                let limits = self.strip_store.limits();
+                StitchError::OutputLimitExceeded {
+                    height: u32::MAX,
+                    max_height: limits.max_height_px,
+                    projected_bytes: u64::MAX,
+                    max_bytes: limits.max_bytes,
+                }
+            })?;
+        self.validate_projected_total_height(final_projected_height)?;
+
+        self.spill_prev_rows(prev_written_row, tail_rows)?;
 
         if bottom_h > 0 {
             self.append_interleaved_rows(bottom_slice, bottom_h, channels)?;
@@ -763,6 +1759,58 @@ impl<S: ByteStore> ScrollStitcher<S> {
     }
 }
 
+#[inline]
+fn row_rgb_sad(a: &[u8], b: &[u8]) -> u64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut sum = 0u64;
+    for (&pa, &pb) in a.iter().zip(b.iter()) {
+        sum += u64::from(pa.abs_diff(pb));
+    }
+    sum
+}
+
+#[inline]
+fn row_rgb_mad(a: &[u8], b: &[u8]) -> f32 {
+    let len = a.len().min(b.len());
+    if len == 0 {
+        return 0.0;
+    }
+    (row_rgb_sad(&a[..len], &b[..len]) as f64 / len as f64) as f32
+}
+
+#[inline]
+fn blend_rgb_row(
+    prev_row: &[u8],
+    curr_row: &[u8],
+    prev_w: u32,
+    curr_w: u32,
+    denom: u32,
+    half_denom: u32,
+    dst_row: &mut [u8],
+) {
+    for ((&p, &c), d) in prev_row
+        .iter()
+        .zip(curr_row.iter())
+        .zip(dst_row.iter_mut())
+    {
+        *d = ((prev_w * u32::from(p) + curr_w * u32::from(c) + half_denom) / denom) as u8;
+    }
+}
+
+#[inline]
+fn blend_rgb_row_in_place(
+    prev_and_dst: &mut [u8],
+    curr_row: &[u8],
+    prev_w: u32,
+    curr_w: u32,
+    denom: u32,
+    half_denom: u32,
+) {
+    for (p, &c) in prev_and_dst.iter_mut().zip(curr_row.iter()) {
+        *p = ((prev_w * u32::from(*p) + curr_w * u32::from(c) + half_denom) / denom) as u8;
+    }
+}
+
 fn copy_interleaved_to_rgb24(src: &[u8], channels: usize, dst: &mut [u8]) {
     if channels == BYTES_PER_RGB_PIXEL as usize {
         dst.copy_from_slice(src);
@@ -783,7 +1831,11 @@ fn copy_interleaved_to_rgb24(src: &[u8], channels: usize, dst: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use super::*;
+    use crate::background::{StaticBgLuma, build_rgb_median_background};
+    use crate::chrome::rgb_to_roi_downscaled_luma;
     use crate::store::{FLAG_FINALIZED, MemStore, StripHeader};
 
     /// Builds a deterministic non-repeating 2D RGB24 page so every vertical window has a unique
@@ -874,6 +1926,22 @@ mod tests {
         ));
     }
 
+    fn assert_trace_rle_invariant(res: &StitchResult) {
+        let sum: u32 = res.trace.iter().map(|t| t.repeat_count).sum();
+        assert_eq!(
+            sum, res.stats.frames_processed,
+            "trace RLE sum(repeat_count) must equal frames_processed"
+        );
+        for s in &res.seams {
+            assert!(
+                s.seam_jump_ratio.is_finite() && s.seam_jump_ratio >= 0.0,
+                "seam_jump_ratio must be finite non-negative, got {}",
+                s.seam_jump_ratio
+            );
+            assert!(s.runner_up_confidence.is_finite());
+        }
+    }
+
     #[test]
     fn steady_downward_scroll_with_chrome_is_pixel_perfect() {
         let width = 120usize;
@@ -898,24 +1966,25 @@ mod tests {
         ));
         stitcher.push_initial_frame_rgba(&frame0_rgba, 0).unwrap();
 
+        // band_h = 160 -> target_stride = 72; steps of 40px commit at 80, 160, and final flush at 200 (3 seams).
         let offsets = [40usize, 80, 120, 160, 200];
         for (i, &sy) in offsets.iter().enumerate() {
             let band_rgba = rgb_to_rgba(&slice_page_rgb(&page, width, sy, band_h));
-            let action = stitcher
+            stitcher
                 .push_active_band_rgba(&band_rgba, ((i + 1) as u64) * 33_333)
                 .unwrap();
-            assert_eq!(action, FrameAction::Committed);
         }
 
         let bot_rgba = rgb_to_rgba(&bot_rgb);
         let (store, res) = stitcher.finalize_rgba(Some(&bot_rgba)).unwrap();
+        assert_trace_rle_invariant(&res);
 
         let expected_h = top_h + band_h + 200 + bottom_h;
         assert_eq!(res.stitched_width, width as u32);
         assert_eq!(res.stitched_height, expected_h as u32);
-        assert_eq!(res.stats.confident_matches, 5);
+        assert_eq!(res.stats.confident_matches, 3);
         assert_eq!(res.stats.gap_count, 0);
-        assert_eq!(res.seams.len(), 5);
+        assert_eq!(res.seams.len(), 3);
 
         let (w, h, pixels) = read_all_strip_pixels(store);
         assert_eq!((w as usize, h as usize), (width, expected_h));
@@ -925,6 +1994,476 @@ mod tests {
         expected_pixels.extend_from_slice(&slice_page_rgb(&page, width, 0, band_h + 200));
         expected_pixels.extend_from_slice(&bot_rgb);
         assert_eq!(pixels, expected_pixels);
+    }
+
+    #[test]
+    fn real_footage_600_frame_5_swipe_trace_produces_few_seams_and_rle_pauses() {
+        let width = 120usize;
+        let band_h = 240usize; // target_stride = 108, pause_min = 60, max_stride = 168
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let page = make_unique_rgb_page(width, 2000, 0x600F_007A);
+
+        let mut stitcher =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+
+        // Build a 600-frame 5-swipe trace (~100px per swipe, 25 frames/swipe + 95 paused frames between swipes).
+        // Total scroll = 5 * 100 = 500 px (~2.1x band_h).
+        // v1 (24px threshold) would emit ~21+ seams; v2 large-stride + pause commits emit only 5 seams!
+        let mut positions = Vec::with_capacity(600);
+        let mut y = 0usize;
+        positions.push(y);
+        for _swipe in 0..5 {
+            // 25 smooth frames advancing 4px each = 100px swipe (between pause_min=60 and target=108).
+            for _ in 0..25 {
+                y += 4;
+                positions.push(y);
+            }
+            // 95 stationary paused frames -> sharp paused frame committed after 2 static frames,
+            // remaining 93 paused frames RLE-compressed into 1 trace entry!
+            for _ in 0..95 {
+                positions.push(y);
+            }
+        }
+        positions.truncate(600);
+        let final_y = *positions.last().unwrap();
+
+        stitcher
+            .push_initial_frame_rgb24(&slice_page_rgb(&page, width, positions[0], band_h), 0)
+            .unwrap();
+        for (i, &py) in positions.iter().enumerate().skip(1) {
+            stitcher
+                .push_active_band_rgb24(
+                    &slice_page_rgb(&page, width, py, band_h),
+                    (i as u64) * 16_667,
+                )
+                .unwrap();
+        }
+
+        let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stats.frames_processed, 600);
+        assert_eq!(res.stats.gap_count, 0);
+        assert_eq!(res.stitched_height, (band_h + final_y) as u32);
+        assert!(
+            (4..=6).contains(&res.seams.len()),
+            "expected 4..=6 seams across 5 swipes, got {}",
+            res.seams.len()
+        );
+        // RLE should compress the 600 frames into far fewer trace entries!
+        assert!(
+            res.trace.len() < 200,
+            "expected RLE trace compression, got {} entries for 600 frames",
+            res.trace.len()
+        );
+        let (_, _, pixels) = read_all_strip_pixels(store);
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + final_y));
+    }
+
+    #[test]
+    fn white_line_touching_crop_bottom_never_stamps_into_stitched_interior() {
+        let width = 120usize;
+        let band_h = 200usize;
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+
+        // High-contrast dark-mode textured scrolling content (strictly <= 180 on all channels,
+        // strong luminance contrast between dark background ~18 and bright-gray text/tiles ~175)
+        // so a pure white [255, 255, 255] 2-px bottom divider touching crop.bottom is unmistakably
+        // detectable if it ever leaks into the stitched interior!
+        let mut page = make_unique_rgb_page(width, 1400, 0xBEEF_4242);
+        for px in page.as_chunks_mut::<3>().0 {
+            // Preserve correlated high luminance contrast (range 15..=175).
+            let v = if px[0] > 128 { 165 } else { 20 };
+            px[0] = v + (px[0] % 15);
+            px[1] = v + (px[1] % 15);
+            px[2] = v + (px[2] % 15);
+        }
+
+        let make_frame_with_white_bottom = |sy: usize| -> Vec<u8> {
+            let mut band = slice_page_rgb(&page, width, sy, band_h);
+            // Paint bright pure white 2-px horizontal divider at the very bottom rows (band_h-2..band_h).
+            let stride = width * 3;
+            band[(band_h - 2) * stride..band_h * stride].fill(255);
+            band
+        };
+
+        let mut stitcher =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+        stitcher
+            .push_initial_frame_rgb24(&make_frame_with_white_bottom(0), 0)
+            .unwrap();
+
+        let offsets = [90usize, 180, 270, 360, 450];
+        for (i, &sy) in offsets.iter().enumerate() {
+            stitcher
+                .push_active_band_rgb24(&make_frame_with_white_bottom(sy), (i as u64 + 1) * 33_000)
+                .unwrap();
+        }
+
+        let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stats.gap_count, 0);
+        assert!(res.seams.len() >= 4);
+
+        let (w, h, pixels) = read_all_strip_pixels(store);
+        let stride = (w as usize) * 3;
+        // Every interior row (0 .. h - 2) MUST have ZERO pure-white divider pixels!
+        for y in 0..(h as usize - 2) {
+            let row = &pixels[y * stride..(y + 1) * stride];
+            let white_bytes = row.iter().filter(|&&b| b >= 240).count();
+            assert_eq!(
+                white_bytes, 0,
+                "white bottom-edge divider leaked into stitched interior at row y={y} (total h={h})"
+            );
+        }
+        // Only the very final 2 rows of the final frame retain the bottom divider.
+        let last_row = &pixels[(h as usize - 1) * stride..(h as usize) * stride];
+        assert!(last_row.iter().all(|&b| b == 255));
+    }
+
+    #[test]
+    fn static_photo_background_succeeds_across_crossfade_mirror_and_solid_modes() {
+        let width = 160usize;
+        let band_h = 260usize;
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+
+        // Textured scenic photo wallpaper.
+        let mut wallpaper = vec![0u8; width * band_h * 3];
+        for y in 0..band_h {
+            for x in 0..width {
+                let idx = (y * width + x) * 3;
+                let grad = (y * 130 / band_h) as i32;
+                let wave = (((x * 11 + y * 5) % 52) as i32) - 26;
+                wallpaper[idx] = (55 + grad + wave).clamp(15, 215) as u8;
+                wallpaper[idx + 1] = (70 + grad - wave / 2).clamp(15, 215) as u8;
+                wallpaper[idx + 2] = (95 + grad + wave / 3).clamp(15, 215) as u8;
+            }
+        }
+
+        let render_frame = |scroll_y: usize| -> Vec<u8> {
+            let mut frame = wallpaper.clone();
+            let card_pitch = 130usize;
+            let card_h = 42usize;
+            for y in 0..band_h {
+                let doc_y = scroll_y + y;
+                let card_id = (doc_y / card_pitch) as u32;
+                let local_y = doc_y % card_pitch;
+                if local_y >= card_h {
+                    continue;
+                }
+                let span_w = (width * (40 + ((card_id.wrapping_mul(37) % 24) as usize))) / 100;
+                let x0 = (width / 10)
+                    + ((card_id.wrapping_mul(53) as usize)
+                        % width.saturating_sub(span_w + width / 5).max(1));
+                let x1 = (x0 + span_w).min(width - width / 12);
+                for x in x0..x1 {
+                    let idx = (y * width + x) * 3;
+                    let is_text = (local_y % 11) >= 3
+                        && (local_y % 11) <= 7
+                        && (((x as u32).wrapping_mul(13) ^ card_id.wrapping_mul(71)) & 7) < 4;
+                    if is_text {
+                        frame[idx..idx + 3].copy_from_slice(&[18, 22, 30]);
+                    } else {
+                        frame[idx..idx + 3].copy_from_slice(&[246, 246, 250]);
+                    }
+                }
+            }
+            frame
+        };
+
+        // Learn StaticBgBand from 10 probe frames.
+        let probe_rgb: Vec<Vec<u8>> = (0..10).map(|i| render_frame(i * 45)).collect();
+        let mut layout_opt = None;
+        let mut luma_frames = Vec::new();
+        for rgb in &probe_rgb {
+            let (layout, luma) = rgb_to_roi_downscaled_luma(rgb, dims).unwrap();
+            layout_opt = Some(layout);
+            luma_frames.push(luma);
+        }
+        let luma_refs: Vec<&[u8]> = luma_frames.iter().map(Vec::as_slice).collect();
+        let bg_luma =
+            StaticBgLuma::from_probe_frames(layout_opt.unwrap(), band_h as u32, &luma_refs, 9)
+                .unwrap();
+        let bg_band = bg_luma.slice_crop_band(crop).unwrap();
+        assert!(bg_band.is_detected());
+
+        // Build full-res bg_median store from 5 probe frames.
+        let mut probe_bg_store = RgbStripStore::create(
+            MemStore::new(),
+            NonZeroU32::new(width as u32).unwrap(),
+            StripLimits::default(),
+        )
+        .unwrap();
+        for f in probe_rgb.iter().take(5) {
+            probe_bg_store.append_rows(f).unwrap();
+        }
+        probe_bg_store.finalize().unwrap();
+        let (bg_median_store, bg_med_res) =
+            build_rgb_median_background(&mut probe_bg_store, MemStore::new(), band_h as u32, 5)
+                .unwrap();
+        let bg_median_backing = bg_median_store.into_inner();
+
+        let scroll_offsets = [0usize, 120, 240, 360, 480];
+
+        // 1. Crossfade mode (uses wide static-bg feathering).
+        {
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band.clone()),
+                StitchBackground::<MemStore>::Crossfade,
+            )
+            .unwrap();
+            s.push_initial_frame_rgb24(&render_frame(scroll_offsets[0]), 0)
+                .unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_frame(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (_, res) = s.finalize_rgb24(None).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.stats.gap_count, 0);
+            assert_eq!(res.stitched_height, (band_h + 480) as u32);
+            // Wide static-bg crossfade feathering (> 16 rows) engaged!
+            assert!(
+                res.seams.iter().all(|seam| seam.feather_rows > 16),
+                "expected wide static-bg crossfade feathering, got {:?}",
+                res.seams.iter().map(|s| s.feather_rows).collect::<Vec<_>>()
+            );
+        }
+
+        // 2. Mirror mode.
+        {
+            let bg_store = RgbStripStore::open_finalized(bg_median_backing.clone()).unwrap();
+            let comp = BackgroundCompositor::new(width as u32, band_h as u32).unwrap();
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band.clone()),
+                StitchBackground::Mirror {
+                    bg_store,
+                    compositor: comp,
+                },
+            )
+            .unwrap();
+            s.push_initial_frame_rgb24(&render_frame(scroll_offsets[0]), 0)
+                .unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_frame(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.stats.gap_count, 0);
+            assert_eq!(res.stitched_height, (band_h + 480) as u32);
+            let (_, h, _) = read_all_strip_pixels(store);
+            assert_eq!(h, (band_h + 480) as u32);
+        }
+
+        // 3. Solid mode.
+        {
+            let bg_store = RgbStripStore::open_finalized(bg_median_backing).unwrap();
+            let comp = BackgroundCompositor::new(width as u32, band_h as u32).unwrap();
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band),
+                StitchBackground::Solid {
+                    bg_store,
+                    compositor: comp,
+                    solid_rgb: bg_med_res.solid_color_rgb,
+                },
+            )
+            .unwrap();
+            s.push_initial_frame_rgb24(&render_frame(scroll_offsets[0]), 0)
+                .unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_frame(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.stats.gap_count, 0);
+            assert_eq!(res.stitched_height, (band_h + 480) as u32);
+            let (_, h, pixels) = read_all_strip_pixels(store);
+            assert_eq!(h, (band_h + 480) as u32);
+            // Pure-background corners should be replaced with solid_color_rgb!
+            assert_eq!(&pixels[0..3], &bg_med_res.solid_color_rgb);
+        }
+    }
+
+    #[test]
+    fn odd_feather_rows_and_large_jumps_preserve_exact_row_count() {
+        let width = 100usize;
+        let band_h = 152usize; // overlap at delta=80 -> 72 -> 72/8 = 9 (ODD feather_rows!)
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let page = make_unique_rgb_page(width, 1000, 0x0DD7_EA74);
+
+        // 1. Odd feather_rows = 9: exact row count, zero duplicated rows, pixel-perfect output.
+        {
+            let mut s =
+                ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default())
+                    .unwrap();
+            s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+                .unwrap();
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 80, band_h), 10_000)
+                    .unwrap(),
+                FrameAction::Committed
+            );
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.seams.len(), 1);
+            assert_eq!(res.seams[0].feather_rows % 2, 1, "expected odd feather_rows");
+            assert_eq!(res.seams[0].feather_rows, 9);
+            assert_eq!(res.stitched_height, (band_h + 80) as u32);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 80));
+        }
+
+        // 2. Large single-frame jump > 70% of band_h (delta = 112 < band_h - 32 = 120, still overlaps).
+        {
+            let mut s =
+                ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default())
+                    .unwrap();
+            s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+                .unwrap();
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 112, band_h), 10_000)
+                    .unwrap(),
+                FrameAction::Committed
+            );
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_eq!(res.stats.gap_count, 0);
+            assert_eq!(res.stitched_height, (band_h + 112) as u32);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 112));
+        }
+
+        // 3. Accumulated jump >= band_h - MIN_OVERLAP_PX via intermediate tracking hop:
+        //    Configure high target_stride (0.85) so hop occurs at 65px without committing, then
+        //    next frame jumps another 65px to 130px (>= 152 - 32 = 120) -> zero underflow!
+        {
+            let cfg = StitcherConfig {
+                target_commit_stride_ratio: 0.85,
+                max_commit_stride_ratio: 0.85,
+                pause_commit_min_ratio: 0.85,
+                track_reanchor_ratio: 0.30,
+                limits: StripLimits::default(),
+            };
+            let mut s = ScrollStitcher::new(MemStore::new(), dims, crop, cfg).unwrap();
+            s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+                .unwrap();
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 65, band_h), 10_000)
+                    .unwrap(),
+                FrameAction::SkippedSubThreshold
+            );
+            // Total virtual_y = 130 >= target_stride (129) AND >= band_h - MIN_OVERLAP_PX (120)!
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 130, band_h), 20_000)
+                    .unwrap(),
+                FrameAction::Committed
+            );
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.stats.gap_count, 0);
+            // Skipping the band_h - 130 = 22 overlapping rows avoids duplicating pixels!
+            assert_eq!(res.seams[0].seam_source_y, (band_h - 130) as u32);
+            assert_eq!(res.seams[0].feather_rows, 0);
+            assert_eq!(res.stitched_height, (band_h + 130) as u32);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 130));
+        }
+
+        // 4. Accumulated jump > 100% of band_h (delta = 180 >= band_h = 152) via two tracking hops:
+        //    zero overlap -> flushes full prev (152) + full curr (152) = 304 rows with zero underflow!
+        {
+            let cfg = StitcherConfig {
+                target_commit_stride_ratio: 0.85,
+                max_commit_stride_ratio: 0.85,
+                pause_commit_min_ratio: 0.85,
+                track_reanchor_ratio: 0.30,
+                limits: StripLimits::default(),
+            };
+            let mut s = ScrollStitcher::new(MemStore::new(), dims, crop, cfg).unwrap();
+            s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+                .unwrap();
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 60, band_h), 10_000)
+                    .unwrap(),
+                FrameAction::SkippedSubThreshold
+            );
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 120, band_h), 20_000)
+                    .unwrap(),
+                FrameAction::SkippedSubThreshold
+            );
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 180, band_h), 30_000)
+                    .unwrap(),
+                FrameAction::Committed
+            );
+            let (_, res) = s.finalize_rgb24(None).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.stats.gap_count, 0);
+            assert_eq!(res.seams[0].seam_source_y, 0);
+            assert_eq!(res.seams[0].feather_rows, 0);
+            assert_eq!(res.stitched_height, (band_h * 2) as u32);
+        }
+    }
+
+    #[test]
+    fn short_scroll_under_25_percent_with_rubber_band_bounce_preserves_pending_peak() {
+        let width = 100usize;
+        let band_h = 160usize; // 25% = 40px, 45% = 72px
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let page = make_unique_rgb_page(width, 600, 0x5407_B00C);
+
+        let mut stitcher =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+        stitcher
+            .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+            .unwrap();
+
+        // Scroll only +22px (< 25% of band_h!), then rubber-band bounce back toward 0px!
+        // Must preserve pending_peak at 22px and NOT return NoScrollDetected!
+        assert_eq!(
+            stitcher
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 22, band_h), 10_000)
+                .unwrap(),
+            FrameAction::SkippedSubThreshold
+        );
+        // Bounce back to 5px (still > committed_y=0, below pending_peak=22 -> does not overwrite peak).
+        assert_eq!(
+            stitcher
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 5, band_h), 20_000)
+                .unwrap(),
+            FrameAction::SkippedSubThreshold
+        );
+        assert_eq!(
+            stitcher
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 0, band_h), 30_000)
+                .unwrap(),
+            FrameAction::SkippedStatic
+        );
+
+        let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stats.confident_matches, 1);
+        assert_eq!(res.stitched_height, (band_h + 22) as u32);
+        let (_, _, pixels) = read_all_strip_pixels(store);
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 22));
     }
 
     #[test]
@@ -941,32 +2480,33 @@ mod tests {
         stitcher
             .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
             .unwrap();
-        // Scroll 30px (committed), then 11px (< min_commit_step_px=24 -> stashed in pending_tail).
+        // Scroll 64px (>= target_stride 58 -> committed), then +11px (< target -> pending_peak).
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 30, band_h), 33_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 64, band_h), 33_000)
                 .unwrap(),
             FrameAction::Committed
         );
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 41, band_h), 66_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 75, band_h), 66_000)
                 .unwrap(),
             FrameAction::SkippedSubThreshold
         );
 
         let (store, res) = stitcher.finalize_rgb24(None).unwrap();
-        assert_eq!(res.stitched_height, (band_h + 41) as u32);
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stitched_height, (band_h + 75) as u32);
         assert_eq!(res.stats.confident_matches, 2);
 
         let (_, _, pixels) = read_all_strip_pixels(store);
-        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 41));
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 75));
     }
 
     #[test]
     fn rubber_band_bounce_commits_strictly_past_high_water_mark_without_duplicates() {
         let width = 120usize;
-        let band_h = 180usize;
+        let band_h = 180usize; // target_stride = 81
         let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
         let crop = CropBand::full_frame(band_h as u32).unwrap();
         let page = make_unique_rgb_page(width, 800, 0x3003);
@@ -977,17 +2517,17 @@ mod tests {
             .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
             .unwrap();
 
-        // Scroll down to 80 (commit 80), bounce up 50px to 30 (emit 0), scroll down to 110 (strictly 30 new rows).
+        // Scroll down to 90 (commit 90), bounce up 40px to 50 (emit 0), scroll down to 180 (strictly +90 new rows).
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 80, band_h), 10_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 90, band_h), 10_000)
                 .unwrap(),
             FrameAction::Committed
         );
         let h_before_bounce = stitcher.current_output_height();
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 30, band_h), 20_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 50, band_h), 20_000)
                 .unwrap(),
             FrameAction::SkippedReverse
         );
@@ -995,24 +2535,25 @@ mod tests {
 
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 110, band_h), 30_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 180, band_h), 30_000)
                 .unwrap(),
             FrameAction::Committed
         );
-        assert_eq!(stitcher.current_output_height(), h_before_bounce + 30);
+        assert_eq!(stitcher.current_output_height(), h_before_bounce + 90);
 
         let (store, res) = stitcher.finalize_rgb24(None).unwrap();
-        assert_eq!(res.stitched_height, (band_h + 110) as u32);
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stitched_height, (band_h + 180) as u32);
         assert_eq!(res.stats.upward_corrections, 1);
 
         let (_, _, pixels) = read_all_strip_pixels(store);
-        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 110));
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 180));
     }
 
     #[test]
     fn deep_upward_scroll_reanchors_and_avoids_false_gaps_or_duplicates() {
         let width = 120usize;
-        let band_h = 160usize;
+        let band_h = 160usize; // target_stride = 72
         let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
         let crop = CropBand::full_frame(band_h as u32).unwrap();
         let page = make_unique_rgb_page(width, 1200, 0x4004);
@@ -1023,9 +2564,9 @@ mod tests {
             .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
             .unwrap();
 
-        // Scroll down to 360 in 60px steps.
+        // Scroll down to 400 in 80px steps.
         let mut ts = 10_000u64;
-        for sy in [60usize, 120, 180, 240, 300, 360] {
+        for sy in [80usize, 160, 240, 320, 400] {
             assert_eq!(
                 stitcher
                     .push_active_band_rgb24(&slice_page_rgb(&page, width, sy, band_h), ts)
@@ -1035,12 +2576,11 @@ mod tests {
             ts += 10_000;
         }
         let h_at_peak = stitcher.current_output_height();
-        assert_eq!(h_at_peak, (band_h + 360) as u32);
+        assert_eq!(h_at_peak, (band_h + 400) as u32);
 
-        // Scroll deeply UP > 1.5x band_h (360 -> 260 -> 160 -> 60 -> 0).
-        // Each -100px step leaves 60px overlap (< 40% of 160 = 64px) -> triggers ReanchoredUpward!
+        // Scroll deeply UP > 1.5x band_h (400 -> 300 -> 200 -> 100 -> 0).
         let mut saw_reanchor = false;
-        for sy in [260usize, 160, 60, 0] {
+        for sy in [300usize, 200, 100, 0] {
             let act = stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, sy, band_h), ts)
                 .unwrap();
@@ -1052,7 +2592,7 @@ mod tests {
         }
         assert!(saw_reanchor, "deep upward scroll must trigger ReanchoredUpward");
 
-        // Scroll all the way back DOWN past committed_max_y in 50px steps (~31% of band per frame).
+        // Scroll all the way back DOWN to high-water mark in 50px steps.
         for sy in [50usize, 100, 150, 200, 250, 300, 350] {
             let act = stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, sy, band_h), ts)
@@ -1065,20 +2605,21 @@ mod tests {
             ts += 10_000;
         }
 
-        // Cross high-water mark 360 -> 410 (+50 new rows).
+        // Cross high-water mark 400 -> 480 (+80 new rows).
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 410, band_h), ts)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 480, band_h), ts)
                 .unwrap(),
             FrameAction::Committed
         );
 
         let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_trace_rle_invariant(&res);
         assert_eq!(res.stats.gap_count, 0);
-        assert_eq!(res.stitched_height, (band_h + 410) as u32);
+        assert_eq!(res.stitched_height, (band_h + 480) as u32);
 
         let (_, _, pixels) = read_all_strip_pixels(store);
-        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 410));
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 480));
     }
 
     #[test]
@@ -1095,17 +2636,20 @@ mod tests {
             .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
             .unwrap();
 
-        // Advance to committed_max_y = 240.
+        // Advance to committed_y = 240.
         for (i, sy) in [80usize, 160, 240].into_iter().enumerate() {
             assert_eq!(
                 stitcher
-                    .push_active_band_rgb24(&slice_page_rgb(&page, width, sy, band_h), (i as u64 + 1) * 10_000)
+                    .push_active_band_rgb24(
+                        &slice_page_rgb(&page, width, sy, band_h),
+                        (i as u64 + 1) * 10_000,
+                    )
                     .unwrap(),
                 FrameAction::Committed
             );
         }
 
-        // Scroll deeply upward so anchor_y diverges from last_committed_y (240 -> 140 -> 40).
+        // Scroll deeply upward so track_anchor_y diverges from committed_y (240 -> 140 -> 40).
         assert_eq!(
             stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, 140, band_h), 40_000)
@@ -1119,25 +2663,26 @@ mod tests {
             FrameAction::ReanchoredUpward
         );
 
-        // Now jump straight back to 280 (+240 from anchor_y=40 -> fails primary match,
-        // but +40 from last_committed_y=240 -> succeeds via retry without false gap!).
+        // Jump straight back to 320 (+280 from track_anchor_y=40 -> fails primary match,
+        // but +80 from committed_y=240 -> succeeds via retry without false gap!).
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 280, band_h), 60_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 320, band_h), 60_000)
                 .unwrap(),
             FrameAction::Committed
         );
 
         let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_trace_rle_invariant(&res);
         assert_eq!(res.stats.gap_count, 0);
-        assert_eq!(res.stitched_height, (band_h + 280) as u32);
+        assert_eq!(res.stitched_height, (band_h + 320) as u32);
 
         let (_, _, pixels) = read_all_strip_pixels(store);
-        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 280));
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 320));
     }
 
     #[test]
-    fn isolated_fast_flick_gap_is_flagged_and_succeeds() {
+    fn isolated_fast_flick_gap_with_deferred_tail_and_pending_peak_succeeds() {
         let width = 120usize;
         let band_h = 160usize;
         let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
@@ -1150,47 +2695,56 @@ mod tests {
             .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
             .unwrap();
 
-        // 2 confident scrolls, 1 huge unmatchable flick (+600px), 1 confident scroll after gap.
+        // 1. Confident commit at +80 (leaves non-zero prev_written_row!).
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 50, band_h), 10_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 80, band_h), 10_000)
                 .unwrap(),
             FrameAction::Committed
         );
+        // 2. Sub-threshold +20 to 100 (stashed in pending_peak!).
         assert_eq!(
             stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, 100, band_h), 20_000)
                 .unwrap(),
-            FrameAction::Committed
+            FrameAction::SkippedSubThreshold
         );
+        // 3. Huge unmatchable flick (+600px to 700) -> flushes pending_peak (to 100), flushes tail, appends gap!
         assert_eq!(
             stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, 700, band_h), 30_000)
                 .unwrap(),
             FrameAction::LowConfidenceGap
         );
+        // 4. Confident commit after gap (+80 to 780).
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 750, band_h), 40_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 780, band_h), 40_000)
                 .unwrap(),
             FrameAction::Committed
         );
 
         let (store, res) = stitcher.finalize_rgb24(None).unwrap();
-        assert_eq!(res.stats.confident_matches, 3);
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stats.confident_matches, 3); // 80, pending_peak(100), 780
         assert_eq!(res.stats.gap_count, 1);
         assert_eq!(res.seams[2].kind, SeamKind::LowConfidenceGap);
         assert_eq!(res.seams[2].output_y, (band_h + 100) as u32);
-        // Output = initial(160) + 50 + 50 + gap_band(160) + 50 = 470.
-        assert_eq!(res.stitched_height, 470);
-        let (_, h, _) = read_all_strip_pixels(store);
-        assert_eq!(h, 470);
+        // Output = [0..260] (260 rows) + [700..940] (240 rows) = 500 rows.
+        assert_eq!(res.stitched_height, 500);
+        let (_, h, pixels) = read_all_strip_pixels(store);
+        assert_eq!(h, 500);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&slice_page_rgb(&page, width, 0, band_h + 100));
+        expected.extend_from_slice(&slice_page_rgb(&page, width, 700, band_h + 80));
+        assert_eq!(pixels, expected);
     }
 
     #[test]
     fn fail_fast_cases_leave_strip_store_unfinalized() {
         let width = 100usize;
-        let band_h = 128usize;
+        let band_h = 128usize; // target_stride = 58
         let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
         let crop = CropBand::full_frame(band_h as u32).unwrap();
         let page = make_unique_rgb_page(width, 2000, 0x6006);
@@ -1231,14 +2785,14 @@ mod tests {
             assert_store_unfinalized(&backing);
         }
 
-        // 3. Exact 50% gap ratio (1 confident, 1 gap -> 1*2 <= 2) PASSES; > 50% (1 confident, 2 gaps -> 2*2 > 3) FAILS.
+        // 3. Exact 50% gap ratio (1 confident, 1 gap -> 1*2 <= 2) PASSES; > 50% (1 confident, 2 gaps) FAILS.
         {
             let mut s_ok =
                 ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default())
                     .unwrap();
             s_ok.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
                 .unwrap();
-            s_ok.push_active_band_rgb24(&slice_page_rgb(&page, width, 40, band_h), 10_000)
+            s_ok.push_active_band_rgb24(&slice_page_rgb(&page, width, 60, band_h), 10_000)
                 .unwrap();
             s_ok.push_active_band_rgb24(&slice_page_rgb(&page, width, 500, band_h), 20_000)
                 .unwrap();
@@ -1252,7 +2806,7 @@ mod tests {
                 .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
                 .unwrap();
             s_fail
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 40, band_h), 10_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 60, band_h), 10_000)
                 .unwrap();
             s_fail
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, 500, band_h), 20_000)
@@ -1270,7 +2824,7 @@ mod tests {
             assert_store_unfinalized(&backing);
         }
 
-        // 4. Pre-append height and byte ceilings fail closed mid-stream.
+        // 4. Pre-append height ceiling fails closed mid-stream before writing.
         {
             let mut backing = MemStore::new();
             let cfg = StitcherConfig {
@@ -1283,9 +2837,9 @@ mod tests {
             let mut s = ScrollStitcher::new(&mut backing, dims, crop, cfg).unwrap();
             s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
                 .unwrap();
-            // 128 + 40 = 168 > 160 -> OutputLimitExceeded before writing.
+            // 128 + 60 = 188 > 160 -> OutputLimitExceeded before writing.
             assert!(matches!(
-                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 40, band_h), 10_000),
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 60, band_h), 10_000),
                 Err(StitchError::OutputLimitExceeded { .. })
             ));
             assert_eq!(s.current_output_height(), band_h as u32);
@@ -1323,7 +2877,7 @@ mod tests {
     fn seeded_randomized_differential_trace_covers_all_events_with_reference_parity() {
         let width = 120usize;
         let top_h = 20usize;
-        let band_h = 160usize;
+        let band_h = 160usize; // target_stride = 72
         let bottom_h = 16usize;
         let frame_h = top_h + band_h + bottom_h;
 
@@ -1341,80 +2895,80 @@ mod tests {
             rng
         };
 
-        // Construct a deterministic seeded trace that interleaves pauses, sub-threshold steps,
-        // downward commits, small upward bounces, a deep upward scroll (>1.5x band_h) & return,
+        // Construct a deterministic seeded trace interleaving pauses, sub-threshold steps,
+        // large-stride commits, small upward bounces, deep upward scroll (>1.5x band_h) & return,
         // and an isolated unmatchable gap jump.
         let mut page_y = 0usize;
-        let mut trace_positions: Vec<(usize, bool)> = Vec::new(); // (page_y, is_forced_gap)
-        trace_positions.push((page_y, false));
-
-        // 1. Initial seeded mix of pauses (at anchor), commits, sub-threshold moves, and small bounces.
+        let mut trace_positions: Vec<usize> = vec![page_y];
         let mut high_water = 0usize;
-        // Immediate pause at Frame 0 (matches anchor at y=0 -> SkippedStatic).
-        trace_positions.push((page_y, false));
+
+        // Immediate pauses at Frame 0 -> SkippedStatic (RLE-compressed).
+        trace_positions.push(page_y);
+        trace_positions.push(page_y);
+
         for step in 0..20 {
             let roll = next_u64() % 10;
             if roll == 0 {
-                // Pause at current position
-                trace_positions.push((page_y, false));
+                trace_positions.push(page_y);
             } else if step == 4 || roll == 1 {
                 // Sub-threshold step (+6..+15 past high_water)
                 page_y = high_water + 6 + (next_u64() as usize % 10);
-                trace_positions.push((page_y, false));
-            } else if (step == 6 || roll == 2) && high_water >= 50 {
-                // Small rubber-band bounce up (-25..-45)
-                let back = 25 + (next_u64() as usize % 20);
+                high_water = page_y;
+                trace_positions.push(page_y);
+            } else if (step == 6 || roll == 2) && high_water >= 80 {
+                // Small rubber-band bounce up (-15..-30, stays within track_reanchor_px=40 -> SkippedReverse)
+                let back = 15 + (next_u64() as usize % 15);
                 page_y = high_water - back;
-                trace_positions.push((page_y, false));
+                trace_positions.push(page_y);
             } else {
-                // Normal downward scroll (+35..+85 past high_water)
-                let adv = 35 + (next_u64() as usize % 50);
+                // Downward scroll (+45..+95 past high_water)
+                let adv = 45 + (next_u64() as usize % 50);
                 page_y = high_water + adv;
                 high_water = page_y;
-                trace_positions.push((page_y, false));
+                trace_positions.push(page_y);
             }
         }
 
-        // 2. Deep upward scroll (> 1.5x band_h = 240px upward in 105px steps) and return past high_water.
+        // Deep upward scroll (> 1.5x band_h = 240px upward) and return past high_water.
         let deep_target = high_water.saturating_sub(280);
         let mut cur = high_water;
         while cur > deep_target {
-            cur = cur.saturating_sub(105).max(deep_target);
-            trace_positions.push((cur, false));
+            cur = cur.saturating_sub(100).max(deep_target);
+            trace_positions.push(cur);
         }
         while cur < high_water {
             cur = (cur + 75).min(high_water);
-            trace_positions.push((cur, false));
+            trace_positions.push(cur);
         }
-        high_water += 48;
+        high_water += 80;
         page_y = high_water;
-        trace_positions.push((page_y, false));
+        trace_positions.push(page_y);
 
-        // 3. Isolated fast-flick gap (+500px jump), followed by 3 confident scrolls and a trailing sub-threshold step.
+        // Isolated fast-flick gap (+500px jump), followed by confident scrolls and a trailing sub-threshold step.
         let pre_gap_high_water = high_water;
         let gap_start_y = pre_gap_high_water + 500;
-        trace_positions.push((gap_start_y, true));
+        trace_positions.push(gap_start_y);
         let mut post_gap_hw = gap_start_y;
         for _ in 0..3 {
-            post_gap_hw += 36 + (next_u64() as usize % 30);
-            trace_positions.push((post_gap_hw, false));
+            post_gap_hw += 76 + (next_u64() as usize % 20);
+            trace_positions.push(post_gap_hw);
         }
-        // Trailing sub-threshold step (+9px) that finalize() must flush.
+        // Trailing sub-threshold step (+9px) that finalize() must flush via pending_peak.
         let final_post_gap_hw = post_gap_hw + 9;
-        trace_positions.push((final_post_gap_hw, false));
+        trace_positions.push(final_post_gap_hw);
 
         // Execute ScrollStitcher on the trace.
         let mut stitcher =
             ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
         let frame0 = compose_full_frame_rgb(
             &top_rgb,
-            &slice_page_rgb(&page, width, trace_positions[0].0, band_h),
+            &slice_page_rgb(&page, width, trace_positions[0], band_h),
             &bot_rgb,
         );
         stitcher.push_initial_frame_rgb24(&frame0, 0).unwrap();
 
         let mut observed_actions = Vec::new();
-        for (idx, &(py, _)) in trace_positions.iter().enumerate().skip(1) {
+        for (idx, &py) in trace_positions.iter().enumerate().skip(1) {
             let act = stitcher
                 .push_active_band_rgb24(
                     &slice_page_rgb(&page, width, py, band_h),
@@ -1425,6 +2979,7 @@ mod tests {
         }
 
         let (store, res) = stitcher.finalize_rgb24(Some(&bot_rgb)).unwrap();
+        assert_trace_rle_invariant(&res);
 
         // Assert every single simulated FrameAction kind actually occurred!
         for required in [
@@ -1443,7 +2998,6 @@ mod tests {
         }
 
         // Reference fresh renderer:
-        // top_chrome + page[0 .. pre_gap_high_water + band_h] + page[gap_start_y .. final_post_gap_hw + band_h] + bottom_chrome
         let mut expected_pixels = Vec::new();
         expected_pixels.extend_from_slice(&top_rgb);
         expected_pixels.extend_from_slice(&slice_page_rgb(
@@ -1486,7 +3040,7 @@ mod tests {
             .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
             .unwrap();
 
-        // Advance to committed_max_y = 400.
+        // Advance to committed_y = 400.
         let mut ts = 10_000u64;
         for sy in [80usize, 160, 240, 320, 400] {
             assert_eq!(
@@ -1498,7 +3052,7 @@ mod tests {
             ts += 10_000;
         }
 
-        // Scroll deeply up to 0 so anchor_y becomes 0 while last_committed_y stays 400.
+        // Scroll deeply up to 0 so track_anchor_y becomes 0 while committed_y stays 400.
         for sy in [300usize, 200, 100, 0] {
             let act = stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, sy, band_h), ts)
@@ -1507,8 +3061,8 @@ mod tests {
             ts += 10_000;
         }
 
-        // Jump to 380: fails primary match vs anchor_y=0, matches via retry vs last_committed_y=400 (dy=-20).
-        // Must update anchor_y = 380 and emit ReanchoredUpward!
+        // Jump to 380: fails primary match vs track_anchor_y=0, matches via retry vs committed_y=400 (dy=-20).
+        // Must update track_anchor_y = 380 and emit ReanchoredUpward!
         assert_eq!(
             stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, 380, band_h), ts)
@@ -1517,7 +3071,7 @@ mod tests {
         );
         ts += 10_000;
 
-        // Scroll to 260: dy = -120 vs updated anchor_y=380 (within max_shift=128) -> ReanchoredUpward (NO gap!).
+        // Scroll to 260: dy = -120 vs updated track_anchor_y=380 -> ReanchoredUpward (NO gap!).
         assert_eq!(
             stitcher
                 .push_active_band_rgb24(&slice_page_rgb(&page, width, 260, band_h), ts)
@@ -1526,25 +3080,26 @@ mod tests {
         );
         ts += 10_000;
 
-        // Jump to 440: matches via retry vs last_committed_y=400 (dy=+40) -> Committed (+40 rows).
+        // Jump to 480: matches via retry vs committed_y=400 (dy=+80) -> Committed (+80 rows).
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 440, band_h), ts)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 480, band_h), ts)
                 .unwrap(),
             FrameAction::Committed
         );
 
         let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_trace_rle_invariant(&res);
         assert_eq!(res.stats.gap_count, 0);
-        assert_eq!(res.stitched_height, (band_h + 440) as u32);
+        assert_eq!(res.stitched_height, (band_h + 480) as u32);
         let (_, _, pixels) = read_all_strip_pixels(store);
-        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 440));
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 480));
     }
 
     #[test]
     fn pending_tail_preserved_across_rubber_band_bounce() {
         let width = 100usize;
-        let band_h = 128usize;
+        let band_h = 128usize; // target_stride = 58
         let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
         let crop = CropBand::full_frame(band_h as u32).unwrap();
         let page = make_unique_rgb_page(width, 600, 0x8888);
@@ -1555,44 +3110,45 @@ mod tests {
             .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
             .unwrap();
 
-        // Commit down to 40, then sub-threshold +12px to 52, then rubber-band bounce back -20px to 32, then static pause.
+        // Commit down to 64, then sub-threshold +12px to 76, then rubber-band bounce back -20px to 56, then static pause.
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 40, band_h), 10_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 64, band_h), 10_000)
                 .unwrap(),
             FrameAction::Committed
         );
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 52, band_h), 20_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 76, band_h), 20_000)
                 .unwrap(),
             FrameAction::SkippedSubThreshold
         );
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 32, band_h), 30_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 56, band_h), 30_000)
                 .unwrap(),
             FrameAction::SkippedReverse
         );
         assert_eq!(
             stitcher
-                .push_active_band_rgb24(&slice_page_rgb(&page, width, 40, band_h), 40_000)
+                .push_active_band_rgb24(&slice_page_rgb(&page, width, 64, band_h), 40_000)
                 .unwrap(),
             FrameAction::SkippedStatic
         );
 
         let (store, res) = stitcher.finalize_rgb24(None).unwrap();
-        assert_eq!(res.stitched_height, (band_h + 52) as u32);
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stitched_height, (band_h + 76) as u32);
         assert_eq!(res.stats.confident_matches, 2);
         let (_, _, pixels) = read_all_strip_pixels(store);
-        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 52));
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 76));
     }
 
     #[test]
     fn frame_zero_pre_validation_is_side_effect_free_and_additional_error_boundaries() {
         let width = 80usize;
         let top_h = 30usize;
-        let band_h = 64usize;
+        let band_h = 64usize; // target_stride = 29
         let bottom_h = 20usize;
         let frame_h = top_h + band_h + bottom_h;
         let dims = FrameDims::new(width as u32, frame_h as u32).unwrap();
@@ -1632,7 +3188,12 @@ mod tests {
         {
             let mismatched_crop = CropBand::full_frame(frame_h as u32 + 10).unwrap();
             assert!(matches!(
-                ScrollStitcher::new(MemStore::new(), dims, mismatched_crop, StitcherConfig::default()),
+                ScrollStitcher::new(
+                    MemStore::new(),
+                    dims,
+                    mismatched_crop,
+                    StitcherConfig::default(),
+                ),
                 Err(StitchError::InvalidCropBand { .. })
             ));
         }
@@ -1674,7 +3235,7 @@ mod tests {
             let row_bytes = (width * 3) as u64; // 240 B/row
             let frame0_bytes = 32 + (band_h as u64) * row_bytes;
 
-            // StripLimits.max_bytes allows Frame 0 + 10 rows, rejects +30 rows.
+            // StripLimits.max_bytes allows Frame 0 + 10 rows, rejects +30 rows mid-stream.
             let mut backing_lim = MemStore::new();
             let cfg = StitcherConfig {
                 limits: StripLimits {
@@ -1683,7 +3244,8 @@ mod tests {
                 },
                 ..StitcherConfig::default()
             };
-            let mut s_lim = ScrollStitcher::new(&mut backing_lim, full_dims, full_crop, cfg).unwrap();
+            let mut s_lim =
+                ScrollStitcher::new(&mut backing_lim, full_dims, full_crop, cfg).unwrap();
             s_lim
                 .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
                 .unwrap();
@@ -1694,8 +3256,8 @@ mod tests {
             drop(s_lim);
             assert_store_unfinalized(&backing_lim);
 
-            // Backing MemStore::with_max_bytes triggers StorageQuotaExceeded.
-            let mut backing_q = MemStore::with_max_bytes(frame0_bytes + 10 * row_bytes);
+            // Backing MemStore::with_max_bytes triggers StorageQuotaExceeded mid-stream.
+            let mut backing_q = MemStore::with_max_bytes(32 + 20 * row_bytes);
             let mut s_q =
                 ScrollStitcher::new(&mut backing_q, full_dims, full_crop, StitcherConfig::default())
                     .unwrap();
@@ -1779,7 +3341,7 @@ mod tests {
         assert_eq!(
             stitcher
                 .push_active_band_rgba(
-                    &rgb_to_rgba(&slice_page_rgb(&page, width, 28, band_h)),
+                    &rgb_to_rgba(&slice_page_rgb(&page, width, 30, band_h)),
                     10_000,
                 )
                 .unwrap(),
@@ -1787,14 +3349,463 @@ mod tests {
         );
 
         let (store, res) = stitcher.finalize_rgba(Some(&rgb_to_rgba(&bot_rgb))).unwrap();
-        let expected_h = top_h + band_h + 28 + bottom_h;
+        assert_trace_rle_invariant(&res);
+        let expected_h = top_h + band_h + 30 + bottom_h;
         assert_eq!(res.stitched_height, expected_h as u32);
 
         let (_, _, pixels) = read_all_strip_pixels(store);
         let mut expected = Vec::new();
         expected.extend_from_slice(&top_rgb);
-        expected.extend_from_slice(&slice_page_rgb(&page, width, 0, band_h + 28));
+        expected.extend_from_slice(&slice_page_rgb(&page, width, 0, band_h + 30));
         expected.extend_from_slice(&bot_rgb);
         assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn periodic_page_preserves_elevated_runner_up_confidence_after_commit() {
+        let width = 160usize;
+        let band_h = 200usize; // target_stride = 90, track_reanchor = 50
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+
+        // Build a nearly-periodic 48px repeating card list with a narrow 10%-width unique badge
+        // on the left edge so the true shift wins cleanly (~1.0) while shifts ±48px away still
+        // score runner_up_confidence > 0.85!
+        let period = 48usize;
+        let tile = make_unique_rgb_page(width, period, 0xABCD_1234_5678_90EF);
+        let page_h = 1000usize;
+        let mut page = Vec::with_capacity(width * page_h * 3);
+        for y in 0..page_h {
+            let ty = y % period;
+            page.extend_from_slice(&tile[ty * width * 3..(ty + 1) * width * 3]);
+            // Paint a unique 12%-wide card index stripe on columns 16..35 (inside horizontal ROI).
+            let card_id = (y / period) as u32;
+            let badge_v = (((card_id.wrapping_mul(73) ^ (ty as u32 * 19)) & 0xff) as u8).max(15);
+            for x in 16..35 {
+                let idx = (y * width + x) * 3;
+                page[idx] = badge_v;
+                page[idx + 1] = 255 - badge_v;
+                page[idx + 2] = badge_v.wrapping_mul(3);
+            }
+        }
+
+        // Case 1: Direct commit (track_anchor_y == committed_y, skips redundant match_bands_local).
+        {
+            let mut s =
+                ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default())
+                    .unwrap();
+            s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+                .unwrap();
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 96, band_h), 10_000)
+                    .unwrap(),
+                FrameAction::Committed
+            );
+            let (_, res) = s.finalize_rgb24(None).unwrap();
+            assert_eq!(res.seams.len(), 1);
+            assert!(
+                res.seams[0].runner_up_confidence > 0.85,
+                "direct commit must preserve global runner_up_confidence (> 0.85), got {}",
+                res.seams[0].runner_up_confidence
+            );
+        }
+
+        // Case 2: Commit after a tracking hop (track_anchor_y != committed_y -> match_bands_local runs,
+        // yet global runner_up_confidence must still be preserved via max(ref_ru)!).
+        {
+            let mut s =
+                ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default())
+                    .unwrap();
+            s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+                .unwrap();
+            // Hop tracking anchor to 52 (< target_stride=90, >= track_reanchor=50).
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 52, band_h), 10_000)
+                    .unwrap(),
+                FrameAction::SkippedSubThreshold
+            );
+            // Advance to 100 (+48 from track_anchor=52, +100 from committed_y=0 -> match_bands_local runs!).
+            assert_eq!(
+                s.push_active_band_rgb24(&slice_page_rgb(&page, width, 100, band_h), 20_000)
+                    .unwrap(),
+                FrameAction::Committed
+            );
+            let (_, res) = s.finalize_rgb24(None).unwrap();
+            assert_eq!(res.seams.len(), 1);
+            assert!(
+                res.seams[0].runner_up_confidence > 0.85,
+                "post-hop local refinement must preserve global runner_up_confidence (> 0.85), got {}",
+                res.seams[0].runner_up_confidence
+            );
+        }
+    }
+
+    #[test]
+    fn pause_commit_after_partial_bounce_preserves_higher_pending_peak() {
+        let width = 120usize;
+        let band_h = 200usize; // pause_min=50, target=90, track_reanchor=50
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let page = make_unique_rgb_page(width, 600, 0x5EED_B00C);
+
+        let mut s =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+        s.push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+            .unwrap();
+
+        // Scroll to peak y = 85 (< target=90 -> pending_peak=85, track_anchor hops to 85).
+        assert_eq!(
+            s.push_active_band_rgb24(&slice_page_rgb(&page, width, 85, band_h), 10_000)
+                .unwrap(),
+            FrameAction::SkippedSubThreshold
+        );
+        // Partial rubber-band bounce back to y = 70 (still >= pause_min=50, below peak=85).
+        assert_eq!(
+            s.push_active_band_rgb24(&slice_page_rgb(&page, width, 70, band_h), 20_000)
+                .unwrap(),
+            FrameAction::SkippedSubThreshold
+        );
+        // 2-frame pause at y = 70 triggers pause commit at y = 70 while pending_peak (85) > 70!
+        assert_eq!(
+            s.push_active_band_rgb24(&slice_page_rgb(&page, width, 70, band_h), 30_000)
+                .unwrap(),
+            FrameAction::SkippedSubThreshold
+        );
+        assert_eq!(
+            s.push_active_band_rgb24(&slice_page_rgb(&page, width, 70, band_h), 40_000)
+                .unwrap(),
+            FrameAction::Committed
+        );
+
+        // finalize() must flush the preserved higher pending_peak (70 -> 85) with exact pixels!
+        let (store, res) = s.finalize_rgb24(None).unwrap();
+        assert_trace_rle_invariant(&res);
+        assert_eq!(res.stats.gap_count, 0);
+        assert_eq!(res.stats.confident_matches, 2);
+        assert_eq!(res.stitched_height, (band_h + 85) as u32);
+        let (_, _, pixels) = read_all_strip_pixels(store);
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 85));
+    }
+
+    #[test]
+    fn new_with_background_rejects_mismatched_static_bg_and_compositor_stores() {
+        let width = 80u32;
+        let band_h = 100u32;
+        let dims = FrameDims::new(width, band_h).unwrap();
+        let crop = CropBand::full_frame(band_h).unwrap();
+
+        // 1. Mismatched StaticBgBand dimensions -> ResolutionChangedMidStream.
+        let wrong_layout = RoiHorizontalLayout::for_width(width + 40).unwrap();
+        let wrong_luma = vec![128u8; wrong_layout.luma_len(band_h).unwrap()];
+        let wrong_bg = StaticBgLuma::from_probe_frames(
+            wrong_layout,
+            band_h,
+            &[wrong_luma.as_slice(), wrong_luma.as_slice()],
+            2,
+        )
+        .unwrap()
+        .slice_crop_band(crop)
+        .unwrap();
+        assert!(matches!(
+            ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(wrong_bg),
+                StitchBackground::<MemStore>::Crossfade,
+            ),
+            Err(StitchError::ResolutionChangedMidStream { .. })
+        ));
+
+        let make_bg_store = |w: u32, h: u32, finalize: bool| -> RgbStripStore<MemStore> {
+            let mut st = RgbStripStore::create(
+                MemStore::new(),
+                NonZeroU32::new(w).unwrap(),
+                StripLimits::default(),
+            )
+            .unwrap();
+            st.append_rows(&vec![100u8; (w as usize) * (h as usize) * 3])
+                .unwrap();
+            if finalize {
+                st.finalize().unwrap();
+            }
+            st
+        };
+
+        // 2. Unfinalized bg_store rejected in both Mirror and Solid modes.
+        assert!(matches!(
+            ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                None,
+                StitchBackground::Mirror {
+                    bg_store: make_bg_store(width, band_h, false),
+                    compositor: BackgroundCompositor::new(width, band_h).unwrap(),
+                },
+            ),
+            Err(StitchError::CorruptStripStore(_))
+        ));
+        assert!(matches!(
+            ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                None,
+                StitchBackground::Solid {
+                    bg_store: make_bg_store(width, band_h, false),
+                    compositor: BackgroundCompositor::new(width, band_h).unwrap(),
+                    solid_rgb: [240, 240, 240],
+                },
+            ),
+            Err(StitchError::CorruptStripStore(_))
+        ));
+
+        // 3. Dimension-mismatched finalized bg_store rejected in both Mirror and Solid modes.
+        assert!(matches!(
+            ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                None,
+                StitchBackground::Mirror {
+                    bg_store: make_bg_store(width, band_h + 10, true),
+                    compositor: BackgroundCompositor::new(width, band_h).unwrap(),
+                },
+            ),
+            Err(StitchError::CorruptStripStore(_))
+        ));
+        assert!(matches!(
+            ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                None,
+                StitchBackground::Solid {
+                    bg_store: make_bg_store(width + 4, band_h, true),
+                    compositor: BackgroundCompositor::new(width, band_h).unwrap(),
+                    solid_rgb: [240, 240, 240],
+                },
+            ),
+            Err(StitchError::CorruptStripStore(_))
+        ));
+
+        // 4. Dimension-mismatched BackgroundCompositor rejected in both Mirror and Solid modes.
+        assert!(matches!(
+            ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                None,
+                StitchBackground::Mirror {
+                    bg_store: make_bg_store(width, band_h, true),
+                    compositor: BackgroundCompositor::new(width, band_h + 4).unwrap(),
+                },
+            ),
+            Err(StitchError::CorruptStripStore(_))
+        ));
+        assert!(matches!(
+            ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                None,
+                StitchBackground::Solid {
+                    bg_store: make_bg_store(width, band_h, true),
+                    compositor: BackgroundCompositor::new(width + 4, band_h).unwrap(),
+                    solid_rgb: [240, 240, 240],
+                },
+            ),
+            Err(StitchError::CorruptStripStore(_))
+        ));
+    }
+
+    #[test]
+    fn mirror_and_solid_compositing_with_nonzero_chrome_aligns_strip_coordinates() {
+        let width = 120usize;
+        let top_h = 28usize;
+        let band_h = 160usize;
+        let bottom_h = 24usize;
+        let frame_h = top_h + band_h + bottom_h;
+        let dims = FrameDims::new(width as u32, frame_h as u32).unwrap();
+        let crop = CropBand::new(top_h as u32, (top_h + band_h) as u32, frame_h as u32).unwrap();
+
+        let top_rgb = make_solid_chrome_rgb(width, top_h, [12, 24, 36]);
+        let bot_rgb = make_solid_chrome_rgb(width, bottom_h, [48, 60, 72]);
+
+        // Distinct row-indexed vertical gradient wallpaper so every reflected row is uniquely identifiable!
+        let mut wallpaper = vec![0u8; width * band_h * 3];
+        for y in 0..band_h {
+            for x in 0..width {
+                let idx = (y * width + x) * 3;
+                wallpaper[idx] = (30 + y) as u8; // uniquely encodes row y (30..189)
+                wallpaper[idx + 1] = (40 + (x % 60)) as u8;
+                wallpaper[idx + 2] = (190 - y / 2) as u8;
+            }
+        }
+
+        // Scrolling foreground cards strictly inside x in [30..90) so columns x = 0..8 are ALWAYS
+        // pure static background (outside the 3x3 dilated foreground halo!).
+        let render_band = |scroll_y: usize| -> Vec<u8> {
+            let mut frame = wallpaper.clone();
+            let card_pitch = 90usize;
+            let card_h = 34usize;
+            for y in 0..band_h {
+                let doc_y = scroll_y + y;
+                let card_id = (doc_y / card_pitch) as u32;
+                let local_y = doc_y % card_pitch;
+                if local_y >= card_h {
+                    continue;
+                }
+                let card_w = 40 + ((card_id.wrapping_mul(19) % 24) as usize);
+                let x0 = 26 + ((card_id.wrapping_mul(13) % 16) as usize);
+                let x1 = (x0 + card_w).min(width - 10);
+                for x in x0..x1 {
+                    let idx = (y * width + x) * 3;
+                    let is_text = (local_y % 10) >= 3
+                        && (local_y % 10) <= 7
+                        && (((x / 4) as u32).wrapping_mul(17) ^ card_id.wrapping_mul(53)) & 3 < 2;
+                    if is_text {
+                        frame[idx..idx + 3].copy_from_slice(&[10, 12, 18]);
+                    } else {
+                        frame[idx..idx + 3].copy_from_slice(&[250, 250, 255]);
+                    }
+                }
+            }
+            frame
+        };
+
+        // Learn StaticBgBand from full-height probe frames + slice [top_h..top_h+band_h).
+        let probe_full: Vec<Vec<u8>> = (0..10)
+            .map(|i| compose_full_frame_rgb(&top_rgb, &render_band(i * 35), &bot_rgb))
+            .collect();
+        let mut layout_opt = None;
+        let mut luma_frames = Vec::new();
+        for full in &probe_full {
+            let (layout, luma) = rgb_to_roi_downscaled_luma(full, dims).unwrap();
+            layout_opt = Some(layout);
+            luma_frames.push(luma);
+        }
+        let luma_refs: Vec<&[u8]> = luma_frames.iter().map(Vec::as_slice).collect();
+        let bg_band =
+            StaticBgLuma::from_probe_frames(layout_opt.unwrap(), frame_h as u32, &luma_refs, 9)
+                .unwrap()
+                .slice_crop_band(crop)
+                .unwrap();
+        assert!(bg_band.is_detected());
+
+        // Finalized exact wallpaper bg_store.
+        let mut bg_store_init = RgbStripStore::create(
+            MemStore::new(),
+            NonZeroU32::new(width as u32).unwrap(),
+            StripLimits::default(),
+        )
+        .unwrap();
+        bg_store_init.append_rows(&wallpaper).unwrap();
+        bg_store_init.finalize().unwrap();
+        let bg_backing = bg_store_init.into_inner();
+
+        let scroll_offsets = [0usize, 80, 160, 240];
+        let stride = width * 3;
+        let expected_h = top_h + band_h + 240 + bottom_h;
+
+        // 1. Mirror mode with non-zero top & bottom chrome:
+        //    Verify top_chrome untouched, bottom_chrome untouched, and column x=0 across the entire
+        //    400-row content span (crossing reflection fold at content_y = 159!) matches
+        //    wallpaper[mirror_row_index(output_y - crop.top(), band_h)]!
+        {
+            let bg_store = RgbStripStore::open_finalized(bg_backing.clone()).unwrap();
+            let comp = BackgroundCompositor::new(width as u32, band_h as u32).unwrap();
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band.clone()),
+                StitchBackground::Mirror {
+                    bg_store,
+                    compositor: comp,
+                },
+            )
+            .unwrap();
+            let f0 = compose_full_frame_rgb(&top_rgb, &render_band(0), &bot_rgb);
+            s.push_initial_frame_rgb24(&f0, 0).unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_band(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (store, res) = s.finalize_rgb24(Some(&bot_rgb)).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.stats.gap_count, 0);
+            assert_eq!(res.stitched_height, expected_h as u32);
+
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            assert_eq!(&pixels[..top_h * stride], top_rgb.as_slice());
+            assert_eq!(
+                &pixels[(expected_h - bottom_h) * stride..],
+                bot_rgb.as_slice()
+            );
+
+            // Check pure-background column x=0 at every single content row (0..400)!
+            for content_y in 0..(band_h + 240) {
+                let output_y = top_h + content_y;
+                let mirrored_y =
+                    crate::background::mirror_row_index(content_y as u64, band_h as u32) as usize;
+                let actual_px = &pixels[output_y * stride..output_y * stride + 3];
+                let expected_px = &wallpaper[mirrored_y * stride..mirrored_y * stride + 3];
+                assert_eq!(
+                    actual_px, expected_px,
+                    "Mirror strip coordinate mismatch at output_y={output_y} (content_y={content_y}, mirrored_y={mirrored_y})"
+                );
+            }
+        }
+
+        // 2. Solid mode with non-zero top & bottom chrome.
+        {
+            let solid_rgb = [235u8, 232, 228];
+            let bg_store = RgbStripStore::open_finalized(bg_backing).unwrap();
+            let comp = BackgroundCompositor::new(width as u32, band_h as u32).unwrap();
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band),
+                StitchBackground::Solid {
+                    bg_store,
+                    compositor: comp,
+                    solid_rgb,
+                },
+            )
+            .unwrap();
+            let f0 = compose_full_frame_rgb(&top_rgb, &render_band(0), &bot_rgb);
+            s.push_initial_frame_rgb24(&f0, 0).unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_band(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (store, res) = s.finalize_rgb24(Some(&bot_rgb)).unwrap();
+            assert_trace_rle_invariant(&res);
+            assert_eq!(res.stats.gap_count, 0);
+            assert_eq!(res.stitched_height, expected_h as u32);
+
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            assert_eq!(&pixels[..top_h * stride], top_rgb.as_slice());
+            assert_eq!(
+                &pixels[(expected_h - bottom_h) * stride..],
+                bot_rgb.as_slice()
+            );
+            for content_y in 0..(band_h + 240) {
+                let output_y = top_h + content_y;
+                assert_eq!(&pixels[output_y * stride..output_y * stride + 3], &solid_rgb);
+            }
+        }
     }
 }
