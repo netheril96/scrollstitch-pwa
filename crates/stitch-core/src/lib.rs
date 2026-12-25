@@ -1,5 +1,7 @@
 #![deny(warnings)]
 
+pub mod chrome;
+pub mod matcher;
 pub mod store;
 pub mod types;
 
