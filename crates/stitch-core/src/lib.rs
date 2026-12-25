@@ -1,5 +1,8 @@
 #![deny(warnings)]
 
+pub mod store;
+pub mod types;
+
 /// Returns the crate version string for workspace wiring verification.
 pub const fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
