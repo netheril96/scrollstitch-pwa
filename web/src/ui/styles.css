@@ -245,8 +245,8 @@ body {
 }
 
 .btn-sm {
-  min-height: 36px;
-  padding: 6px 12px;
+  min-height: 44px;
+  padding: 8px 12px;
   font-size: 0.85rem;
 }
 
@@ -334,6 +334,52 @@ body {
 .editor-meta {
   font-size: 0.85rem;
   color: var(--text-muted);
+}
+
+.editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.editor-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.editor-badges-row:empty {
+  display: none;
+}
+
+.editor-note {
+  font-size: 0.82rem;
+  line-height: 1.35;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.status-pill-accent {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+  background: var(--surface);
 }
 
 .crop-stage-wrap {
@@ -602,6 +648,12 @@ select.select-input {
   color: var(--warn);
   border: 1px solid var(--warn-border);
   font-variant-numeric: tabular-nums;
+}
+
+.seam-badge-confident {
+  background: var(--surface);
+  color: var(--ok);
+  border-color: var(--seam-confident);
 }
 
 /* Debug HUD */

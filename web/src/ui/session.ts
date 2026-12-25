@@ -1,5 +1,6 @@
 import {
   DEFAULT_JPEG_QUALITY,
+  type BackgroundMode,
   type EncodeCompleteEvent,
   type ExportFormat,
   type OutputMimeType,
@@ -7,8 +8,10 @@ import {
   type ProbeResultEvent,
   type ProgressEvent,
   type ScalePreset,
+  type StaticBgSummary,
   type StitchCompleteEvent,
   type TrimFramePreviewEvent,
+  type TrimReason,
   type WorkerEvent,
   type WorkerRequest,
 } from '../protocol.ts';
@@ -46,6 +49,14 @@ export interface ProgressState {
   readonly pct: number;
 }
 
+export interface AutoTrimSummary {
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly startReason: TrimReason;
+  readonly endReason: TrimReason;
+  readonly wasTrimmed: boolean;
+}
+
 export interface UiSessionSnapshot {
   readonly view: AppView;
   readonly activeOp: ActiveOperation;
@@ -53,6 +64,9 @@ export interface UiSessionSnapshot {
   readonly exportFormat: ExportFormat;
   readonly jpegQuality: number;
   readonly scalePreset: ScalePreset;
+  readonly backgroundMode: BackgroundMode;
+  readonly staticBackground: StaticBgSummary | null;
+  readonly autoTrim: AutoTrimSummary | null;
   readonly outputMetaText: string;
   readonly errorMessage: string | null;
   readonly progress: ProgressState;
@@ -99,6 +113,7 @@ export class UiSessionController {
   private exportFormat: ExportFormat = 'png';
   private jpegQuality = DEFAULT_JPEG_QUALITY;
   private scalePreset: ScalePreset = 'full';
+  private backgroundMode: BackgroundMode = 'crossfade';
   private outputMetaText = 'Encoding…';
   private errorMessage: string | null = null;
   private progress: ProgressState = { stageLabel: 'Preparing…', detailText: '', pct: 0 };
@@ -117,6 +132,20 @@ export class UiSessionController {
   }
 
   getSnapshot(): UiSessionSnapshot {
+    const staticBackground =
+      this.stitchResult?.staticBackground ?? this.probeResult?.staticBackground ?? null;
+    const autoTrim: AutoTrimSummary | null = this.probeResult
+      ? {
+          startSec: this.probeResult.autoTrimStartSec,
+          endSec: this.probeResult.autoTrimEndSec,
+          startReason: this.probeResult.trimStartReason,
+          endReason: this.probeResult.trimEndReason,
+          wasTrimmed:
+            this.probeResult.trimStartReason !== 'none' ||
+            this.probeResult.trimEndReason !== 'none',
+        }
+      : null;
+
     return {
       view: this.view,
       activeOp: this.activeOp,
@@ -124,6 +153,9 @@ export class UiSessionController {
       exportFormat: this.exportFormat,
       jpegQuality: this.jpegQuality,
       scalePreset: this.scalePreset,
+      backgroundMode: this.backgroundMode,
+      staticBackground,
+      autoTrim,
       outputMetaText: this.outputMetaText,
       errorMessage: this.errorMessage,
       progress: this.progress,
@@ -145,6 +177,7 @@ export class UiSessionController {
     this.interruptForTransition();
     this.opfsLoadToken += 1;
     this.errorMessage = null;
+    this.backgroundMode = 'crossfade';
     this.selectedFilename = file.name;
     this.probeResult = null;
     this.lastCropTrim = null;
@@ -202,8 +235,26 @@ export class UiSessionController {
       exportFormat: this.exportFormat,
       jpegQuality: this.jpegQuality,
       scalePreset: this.scalePreset,
-      backgroundMode: 'crossfade',
+      backgroundMode: this.backgroundMode,
     });
+  }
+
+  setBackgroundMode(mode: BackgroundMode): void {
+    if (this.backgroundMode === mode) {
+      return;
+    }
+    this.backgroundMode = mode;
+    if (this.view === 'result' && this.probeResult) {
+      const cropTrim: CropTrimValues = this.lastCropTrim ?? {
+        cropTop: this.probeResult.autoCropTop,
+        cropBottom: this.probeResult.autoCropBottom,
+        trimStartSec: this.probeResult.autoTrimStartSec,
+        trimEndSec: this.probeResult.autoTrimEndSec,
+      };
+      this.startStitch(cropTrim);
+    } else {
+      this.notifyState();
+    }
   }
 
   setExportFormat(format: ExportFormat): void {
@@ -309,8 +360,8 @@ export class UiSessionController {
     const values: CropTrimValues = this.lastCropTrim ?? {
       cropTop: this.probeResult.autoCropTop,
       cropBottom: this.probeResult.autoCropBottom,
-      trimStartSec: 0,
-      trimEndSec: this.probeResult.durationSec,
+      trimStartSec: this.probeResult.autoTrimStartSec,
+      trimEndSec: this.probeResult.autoTrimEndSec,
     };
     this.notifyState();
     this.callbacks.onProbeReady?.(this.probeResult, values);
@@ -320,6 +371,7 @@ export class UiSessionController {
     this.interruptForTransition();
     this.opfsLoadToken += 1;
     this.errorMessage = null;
+    this.backgroundMode = 'crossfade';
     this.selectedFilename = undefined;
     this.probeResult = null;
     this.lastCropTrim = null;
@@ -475,8 +527,8 @@ export class UiSessionController {
         this.lastCropTrim = {
           cropTop: event.autoCropTop,
           cropBottom: event.autoCropBottom,
-          trimStartSec: 0,
-          trimEndSec: event.durationSec,
+          trimStartSec: event.autoTrimStartSec,
+          trimEndSec: event.autoTrimEndSec,
         };
         this.view = 'review';
         this.notifyState();
@@ -613,6 +665,7 @@ export class UiSessionController {
           if (this.activeOp !== 'stitch' || this.view !== 'busy') {
             return;
           }
+          this.supersededInFlight = false;
           this.activeOp = 'idle';
           this.isEncoding = false;
           this.errorMessage = formatErrorMessage(event.code, event.message);
@@ -625,6 +678,7 @@ export class UiSessionController {
           if (this.activeOp !== 'probe' || this.view !== 'busy') {
             return;
           }
+          this.supersededInFlight = false;
           this.activeOp = 'idle';
           this.errorMessage = formatErrorMessage(event.code, event.message);
           this.view = 'picker';

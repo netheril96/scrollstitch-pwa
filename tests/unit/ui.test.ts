@@ -6,11 +6,17 @@ import { describe, expect, it } from 'vitest';
 import {
   ERROR_CODES,
   type EncodeCompleteEvent,
+  type FrameTraceSample,
   type ProbeResultEvent,
+  type SeamRecord,
   type StitchCompleteEvent,
   type WorkerEvent,
   type WorkerRequest,
 } from '../../web/src/protocol.ts';
+import {
+  computeSparklineGeometry,
+  summarizeSeamMetrics,
+} from '../../web/src/ui/debug-math.ts';
 import {
   formatBytes,
   formatDurationSec,
@@ -798,5 +804,437 @@ describe('UiSessionController headless state & race tests', () => {
     callOrder.length = 0;
     controller.reopenCropEditor();
     expect(callOrder).toEqual(['state:review', 'mount:crop']);
+  });
+
+  it('initializes auto-trim on probeResult, manages backgroundMode across Review/Result/reopenCropEditor, and resets to crossfade on new video', async () => {
+    const workers: FakeWorker[] = [];
+    const pendingLoads: Array<(file: File) => void> = [];
+    const mountedCropValues: Array<{ cropTop: number; cropBottom: number; trimStartSec: number; trimEndSec: number }> = [];
+
+    const controller = new UiSessionController({
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+      loadOutputFile: async () =>
+        await new Promise<File>((resolve) => {
+          pendingLoads.push(resolve);
+        }),
+      callbacks: {
+        onProbeReady: (_probe, cropTrim) => {
+          mountedCropValues.push(cropTrim);
+        },
+      },
+    });
+
+    // 1. Probe with auto-trim [0.8..9.6] and detected static photo background.
+    controller.startProbe(new File([new Uint8Array([1])], 'photo-bg.mov'));
+    const w = workers[0]!;
+    w.emit({ type: 'ready' });
+    w.emit({
+      ...makeProbeEvent(),
+      durationSec: 10.8,
+      autoTrimStartSec: 0.8,
+      autoTrimEndSec: 9.6,
+      trimStartReason: 'borderChange',
+      trimEndReason: 'globalDimming',
+      staticBackground: {
+        detected: true,
+        coverageFraction: 0.62,
+        bgSpatialStd: 24.5,
+        foregroundFraction: 0.38,
+      },
+    });
+
+    const snapReview = controller.getSnapshot();
+    expect(snapReview.view).toBe('review');
+    expect(snapReview.backgroundMode).toBe('crossfade');
+    expect(snapReview.lastCropTrim).toEqual({
+      cropTop: 32,
+      cropBottom: 216,
+      trimStartSec: 0.8,
+      trimEndSec: 9.6,
+    });
+    expect(snapReview.autoTrim).toEqual({
+      startSec: 0.8,
+      endSec: 9.6,
+      startReason: 'borderChange',
+      endReason: 'globalDimming',
+      wasTrimmed: true,
+    });
+    expect(snapReview.staticBackground?.detected).toBe(true);
+    expect(mountedCropValues[0]).toEqual({
+      cropTop: 32,
+      cropBottom: 216,
+      trimStartSec: 0.8,
+      trimEndSec: 9.6,
+    });
+
+    // 2. Changing backgroundMode in Review view updates state without immediately stitching.
+    w.posted.length = 0;
+    controller.setBackgroundMode('solid');
+    expect(controller.getSnapshot().backgroundMode).toBe('solid');
+    expect(controller.getSnapshot().view).toBe('review');
+    expect(w.posted).toEqual([]);
+
+    // Start stitch with user-edited crop/trim -> sends backgroundMode: 'solid'.
+    const userCropTrim = { cropTop: 40, cropBottom: 208, trimStartSec: 1.0, trimEndSec: 9.2 };
+    controller.startStitch(userCropTrim);
+    expect(w.posted).toEqual([
+      {
+        type: 'stitch',
+        cropTop: 40,
+        cropBottom: 208,
+        trimStartSec: 1.0,
+        trimEndSec: 9.2,
+        exportFormat: 'png',
+        jpegQuality: 85,
+        scalePreset: 'full',
+        backgroundMode: 'solid',
+      },
+    ]);
+
+    w.emit({ ...makeStitchEvent(120, 440), backgroundMode: 'solid' });
+    w.emit(makeEncodeEvent(1, 'image/png', 120, 440));
+    expect(pendingLoads).toHaveLength(1);
+    const staleSolidLoad = pendingLoads[0]!;
+
+    // Start a re-encode so we verify switching backgroundMode cancels in-flight re-encode & invalidates OPFS load token!
+    controller.setExportFormat('jpeg');
+    const tokenBeforeBgSwitch = controller.getOpfsLoadToken();
+    w.posted.length = 0;
+
+    // 3. No-op when setting same backgroundMode ('solid').
+    controller.setBackgroundMode('solid');
+    expect(w.posted).toEqual([]);
+
+    // 4. Switching to 'mirror' in Result view cancels active re-encode, invalidates opfsLoadToken,
+    //    transitions to 'busy', and dispatches fresh Stage 1 stitch preserving userCropTrim!
+    controller.setBackgroundMode('mirror');
+    expect(controller.getSnapshot().backgroundMode).toBe('mirror');
+    expect(controller.getSnapshot().view).toBe('busy');
+    expect(controller.getOpfsLoadToken()).toBeGreaterThan(tokenBeforeBgSwitch);
+    expect(w.posted).toEqual([
+      { type: 'cancel' },
+      {
+        type: 'stitch',
+        cropTop: 40,
+        cropBottom: 208,
+        trimStartSec: 1.0,
+        trimEndSec: 9.2,
+        exportFormat: 'jpeg',
+        jpegQuality: 85,
+        scalePreset: 'full',
+        backgroundMode: 'mirror',
+      },
+    ]);
+
+    // Stale OPFS load from previous result must be ignored.
+    staleSolidLoad(new File([new Uint8Array([1])], 'stale.png', { type: 'image/png' }));
+    await flushMicrotasks();
+    expect(controller.getSnapshot().readyOutputFile).toBeNull();
+
+    // Complete mirror stitch -> result view.
+    w.emit({ type: 'cancelled' });
+    w.emit({ ...makeStitchEvent(120, 440), backgroundMode: 'mirror' });
+    w.emit(makeEncodeEvent(2, 'image/jpeg', 120, 440));
+    expect(controller.getSnapshot().view).toBe('result');
+    expect(controller.getSnapshot().backgroundMode).toBe('mirror');
+
+    // 5. reopenCropEditor() preserves BOTH backgroundMode ('mirror') and userCropTrim!
+    controller.reopenCropEditor();
+    expect(controller.getSnapshot().view).toBe('review');
+    expect(controller.getSnapshot().backgroundMode).toBe('mirror');
+    expect(mountedCropValues[1]).toEqual(userCropTrim);
+
+    // 6. Probing a new video resets backgroundMode back to 'crossfade'!
+    controller.startProbe(new File([new Uint8Array([2])], 'second.mov'));
+    expect(controller.getSnapshot().backgroundMode).toBe('crossfade');
+
+    // 7. resetToPicker() also resets backgroundMode back to 'crossfade'.
+    w.emit(makeProbeEvent());
+    controller.setBackgroundMode('mirror');
+    expect(controller.getSnapshot().backgroundMode).toBe('mirror');
+    controller.resetToPicker();
+    expect(controller.getSnapshot().backgroundMode).toBe('crossfade');
+  });
+
+  it('recovers cleanly to review view when switching backgroundMode in Result hits INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND or user cancellation', async () => {
+    const workers: FakeWorker[] = [];
+    let clearPreviewCalls = 0;
+
+    const controller = new UiSessionController({
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+      loadOutputFile: async (_jobId, _fn, name, mime) =>
+        new File([new Uint8Array([1, 2, 3])], name, { type: mime }),
+      callbacks: {
+        onClearPreview: () => {
+          clearPreviewCalls += 1;
+        },
+      },
+    });
+
+    // Complete initial probe -> stitch (crossfade) -> result.
+    controller.startProbe(new File([new Uint8Array([1])], 'short-scroll.mov'));
+    const w = workers[0]!;
+    w.emit({ type: 'ready' });
+    w.emit(makeProbeEvent());
+    const cropTrim = { cropTop: 32, cropBottom: 216, trimStartSec: 0, trimEndSec: 2.0 };
+    controller.startStitch(cropTrim);
+    w.emit(makeStitchEvent(120, 440));
+    w.emit(makeEncodeEvent(1, 'image/png', 120, 440));
+    await flushMicrotasks();
+    expect(controller.getSnapshot().view).toBe('result');
+
+    // 1. Switch to 'mirror' in Result -> worker fails Stage 1 with INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND.
+    clearPreviewCalls = 0;
+    controller.setBackgroundMode('mirror');
+    expect(clearPreviewCalls).toBe(1);
+    expect(controller.getSnapshot().view).toBe('busy');
+    expect(controller.getSnapshot().stitchResult).toBeNull();
+
+    w.emit({
+      type: 'error',
+      code: 'INSUFFICIENT_MOVING_FRAMES_FOR_BACKGROUND',
+      message: 'found 2, required 3',
+      stage: 'stitch',
+    });
+
+    const errSnap = controller.getSnapshot();
+    expect(errSnap.view).toBe('review');
+    expect(errSnap.activeOp).toBe('idle');
+    expect(errSnap.stitchResult).toBeNull();
+    expect(errSnap.errorMessage).toMatch(/Crossfade|3 distinct/i);
+
+    // Recover cleanly by switching back to 'crossfade' and re-stitching.
+    w.posted.length = 0;
+    controller.setBackgroundMode('crossfade');
+    controller.startStitch(cropTrim);
+    expect(w.posted[w.posted.length - 1]).toMatchObject({
+      type: 'stitch',
+      backgroundMode: 'crossfade',
+    });
+    w.emit(makeStitchEvent(120, 440));
+    w.emit(makeEncodeEvent(2, 'image/png', 120, 440));
+    await flushMicrotasks();
+    expect(controller.getSnapshot().view).toBe('result');
+    expect(controller.getSnapshot().errorMessage).toBeNull();
+
+    // 2. Switch to 'mirror' in Result -> user cancels active work -> returns cleanly to review!
+    clearPreviewCalls = 0;
+    controller.setBackgroundMode('mirror');
+    expect(clearPreviewCalls).toBe(1);
+    expect(controller.getSnapshot().view).toBe('busy');
+
+    controller.cancelActiveWork();
+    w.emit({ type: 'cancelled' });
+
+    const cancelSnap = controller.getSnapshot();
+    expect(cancelSnap.view).toBe('review');
+    expect(cancelSnap.activeOp).toBe('idle');
+    expect(cancelSnap.stitchResult).toBeNull();
+  });
+});
+
+describe('Debug HUD v2 timeline-scaled RLE sparkline & seam quality summary', () => {
+  it('maps sparkline X coordinates by frameIndex and emits RLE pause plateaus at true timeline scale', () => {
+    const empty = computeSparklineGeometry([]);
+    expect(empty.points).toEqual([]);
+
+    const single = computeSparklineGeometry([
+      {
+        frameIndex: 0,
+        timestampUs: 0,
+        dy: 0,
+        virtualY: 0,
+        committedMaxY: 0,
+        confidence: 1,
+        action: 'Initial',
+        repeatCount: 1,
+      },
+    ]);
+    expect(single.points).toHaveLength(1);
+    expect(single.points[0]!.x).toBeCloseTo(single.padX, 6);
+
+    // Trace with a 50-frame stationary pause (frames 1..50) followed by 2 scroll frames (51, 52).
+    const rleTrace: FrameTraceSample[] = [
+      {
+        frameIndex: 0,
+        timestampUs: 0,
+        dy: 0,
+        virtualY: 0,
+        committedMaxY: 0,
+        confidence: 1,
+        action: 'Initial',
+        repeatCount: 1,
+      },
+      {
+        frameIndex: 1,
+        timestampUs: 16_667,
+        dy: 0,
+        virtualY: 0,
+        committedMaxY: 0,
+        confidence: 1,
+        action: 'SkippedStatic',
+        repeatCount: 50,
+      },
+      {
+        frameIndex: 51,
+        timestampUs: 850_000,
+        dy: 120,
+        virtualY: 120,
+        committedMaxY: 120,
+        confidence: 0.96,
+        action: 'Committed',
+        repeatCount: 1,
+      },
+      {
+        frameIndex: 52,
+        timestampUs: 866_667,
+        dy: 120,
+        virtualY: 240,
+        committedMaxY: 240,
+        confidence: 0.25,
+        action: 'LowConfidenceGap',
+        repeatCount: 1,
+      },
+    ];
+
+    const geom = computeSparklineGeometry(rleTrace, 53);
+    const plotW = geom.width - geom.padX * 2;
+    // 4 trace entries + 1 plateau end point for the repeatCount=50 entry = 5 points.
+    expect(geom.points).toHaveLength(5);
+
+    const p0 = geom.points[0]!; // frame 0
+    const pPauseStart = geom.points[1]!; // frame 1
+    const pPauseEnd = geom.points[2]!; // frame 50 (end of 50-frame pause)
+    const pScroll = geom.points[3]!; // frame 51
+    const pGap = geom.points[4]!; // frame 52
+
+    expect(p0.x).toBeCloseTo(geom.padX, 4);
+    expect(pPauseStart.x).toBeCloseTo(geom.padX + (1 / 52) * plotW, 4);
+    expect(pPauseEnd.x).toBeCloseTo(geom.padX + (50 / 52) * plotW, 4);
+    expect(pPauseEnd.yDy).toBe(pPauseStart.yDy);
+    expect(pPauseEnd.isGap).toBe(false);
+    // Pause plateau spans 49/52 (~94%) of timeline width rather than collapsing to 1/3 array index!
+    expect((pPauseEnd.x - pPauseStart.x) / plotW).toBeGreaterThan(0.9);
+
+    expect(pScroll.x).toBeCloseTo(geom.padX + (51 / 52) * plotW, 4);
+    expect(pGap.x).toBeCloseTo(geom.padX + plotW, 4);
+    expect(pGap.isGap).toBe(true);
+
+    // Single sample with repeatCount > 1 emits 2 plateau endpoints spanning [padX, width - padX].
+    const singleRun = computeSparklineGeometry([
+      {
+        frameIndex: 5,
+        timestampUs: 0,
+        dy: 0,
+        virtualY: 0,
+        committedMaxY: 0,
+        confidence: 1,
+        action: 'SkippedStatic',
+        repeatCount: 10,
+      },
+    ]);
+    expect(singleRun.points).toHaveLength(2);
+    expect(singleRun.points[0]!.x).toBeCloseTo(singleRun.padX, 4);
+    expect(singleRun.points[1]!.x).toBeCloseTo(singleRun.width - singleRun.padX, 4);
+
+    // Adversarial NaN / Infinity / negative inputs produce strictly finite, in-bounds coordinates.
+    const adversarial = computeSparklineGeometry(
+      [
+        {
+          frameIndex: Number.NaN,
+          timestampUs: 0,
+          dy: Number.POSITIVE_INFINITY,
+          virtualY: 0,
+          committedMaxY: 0,
+          confidence: Number.NaN,
+          action: 'Initial',
+          repeatCount: -5,
+        },
+        {
+          frameIndex: -10,
+          timestampUs: 100,
+          dy: Number.NEGATIVE_INFINITY,
+          virtualY: 0,
+          committedMaxY: 0,
+          confidence: 5.0,
+          action: 'Committed',
+          repeatCount: Number.POSITIVE_INFINITY,
+        },
+        {
+          frameIndex: 20,
+          timestampUs: 200,
+          dy: -50,
+          virtualY: 0,
+          committedMaxY: 0,
+          confidence: -2.0,
+          action: 'LowConfidenceGap',
+          repeatCount: 3,
+        },
+      ],
+      Number.NaN,
+    );
+    expect(adversarial.points.length).toBeGreaterThanOrEqual(3);
+    for (const pt of adversarial.points) {
+      expect(Number.isFinite(pt.x)).toBe(true);
+      expect(Number.isFinite(pt.yDy)).toBe(true);
+      expect(Number.isFinite(pt.yConf)).toBe(true);
+      expect(pt.x).toBeGreaterThanOrEqual(adversarial.padX - 1e-6);
+      expect(pt.x).toBeLessThanOrEqual(adversarial.width - adversarial.padX + 1e-6);
+      expect(pt.yDy).toBeGreaterThanOrEqual(adversarial.padY - 1e-6);
+      expect(pt.yDy).toBeLessThanOrEqual(adversarial.height - adversarial.padY + 1e-6);
+      expect(pt.yConf).toBeGreaterThanOrEqual(adversarial.padY - 1e-6);
+      expect(pt.yConf).toBeLessThanOrEqual(adversarial.height - adversarial.padY + 1e-6);
+    }
+  });
+
+  it('summarizes seam quality metrics safely for empty and populated seam lists', () => {
+    expect(summarizeSeamMetrics([])).toEqual({
+      seamCount: 0,
+      maxJumpRatio: null,
+      minConfidence: null,
+      maxRunnerUpConfidence: null,
+    });
+
+    const seams: SeamRecord[] = [
+      {
+        outputY: 600,
+        frameIndex: 12,
+        timestampUs: 200_000,
+        dy: 320,
+        confidence: 0.98,
+        kind: 'Confident',
+        seamSourceY: 420,
+        featherRows: 128,
+        seamJumpRatio: 1.08,
+        runnerUpConfidence: 0.22,
+      },
+      {
+        outputY: 1200,
+        frameIndex: 35,
+        timestampUs: 583_333,
+        dy: 310,
+        confidence: 0.87,
+        kind: 'Confident',
+        seamSourceY: 410,
+        featherRows: 128,
+        seamJumpRatio: 1.42,
+        runnerUpConfidence: 0.41,
+      },
+    ];
+
+    expect(summarizeSeamMetrics(seams)).toEqual({
+      seamCount: 2,
+      maxJumpRatio: 1.42,
+      minConfidence: 0.87,
+      maxRunnerUpConfidence: 0.41,
+    });
   });
 });

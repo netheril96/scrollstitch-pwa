@@ -318,12 +318,18 @@ export class TiledPreview {
           : 'seam-line seam-line-confident';
       line.style.top = `${localCssY.toFixed(2)}px`;
 
+      const badge = document.createElement('span');
+      const jumpText = Number.isFinite(seam.seamJumpRatio)
+        ? ` · ${seam.seamJumpRatio.toFixed(2)}×`
+        : '';
       if (seam.kind === 'LowConfidenceGap') {
-        const badge = document.createElement('span');
         badge.className = 'seam-badge';
-        badge.textContent = `Gap y=${seam.outputY} (${Math.round(seam.confidence * 100)}%)`;
-        line.append(badge);
+        badge.textContent = `Gap y=${seam.outputY} · dy=${seam.dy} · ${Math.round(seam.confidence * 100)}%${jumpText}`;
+      } else {
+        badge.className = 'seam-badge seam-badge-confident';
+        badge.textContent = `dy=${seam.dy} · ${Math.round(seam.confidence * 100)}%${jumpText}`;
       }
+      line.append(badge);
 
       mounted.overlayEl.append(line);
     }

@@ -5,8 +5,12 @@ import {
   resolveDebugEnabled,
   serializeDiagnosticBundle,
 } from '../debug.ts';
-import type { ScalePreset } from '../protocol.ts';
-import { CropEditor } from './crop-editor.ts';
+import type { BackgroundMode, ScalePreset } from '../protocol.ts';
+import {
+  BACKGROUND_MODE_OPTIONS,
+  CropEditor,
+  formatStaticBgBadge,
+} from './crop-editor.ts';
 import { DebugPanel } from './debug-panel.ts';
 import { formatErrorMessage } from './format.ts';
 import {
@@ -63,6 +67,8 @@ export class ScrollStitchApp {
   private readonly jpegQualityInput: HTMLInputElement;
   private readonly jpegQualityVal: HTMLElement;
   private readonly scaleSelect: HTMLSelectElement;
+  private readonly resultBgModeSelect: HTMLSelectElement;
+  private readonly resultStaticBgBadge: HTMLElement;
   private readonly outputMetaEl: HTMLElement;
   private readonly shareBtn: HTMLButtonElement;
   private readonly downloadBtn: HTMLButtonElement;
@@ -184,6 +190,10 @@ export class ScrollStitchApp {
     this.cropEditor = new CropEditor({
       onRequestTrimPreview: (timestampSec) => {
         this.session.requestTrimPreview(timestampSec);
+      },
+      onBackgroundModeChange: (mode) => {
+        this.clearJpegDebounce();
+        this.session.setBackgroundMode(mode);
       },
     });
     this.cropEditor.setDebugEnabled(this.debugEnabled);
@@ -316,6 +326,28 @@ export class ScrollStitchApp {
     });
     scaleField.append(scaleLabel, this.scaleSelect);
 
+    // Background mode selector (Result view — triggers Stage 1 re-stitch)
+    const resultBgField = document.createElement('label');
+    resultBgField.className = 'control-field';
+    const resultBgLabel = document.createElement('span');
+    resultBgLabel.className = 'control-label';
+    resultBgLabel.textContent = 'Background';
+
+    this.resultBgModeSelect = document.createElement('select');
+    this.resultBgModeSelect.className = 'select-input';
+    this.resultBgModeSelect.dataset.testid = 'result-bg-mode';
+    for (const [val, text] of BACKGROUND_MODE_OPTIONS) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = text;
+      this.resultBgModeSelect.append(opt);
+    }
+    this.resultBgModeSelect.addEventListener('change', () => {
+      this.clearJpegDebounce();
+      this.session.setBackgroundMode(this.resultBgModeSelect.value as BackgroundMode);
+    });
+    resultBgField.append(resultBgLabel, this.resultBgModeSelect);
+
     // JPEG quality slider
     this.jpegQualityField = document.createElement('label');
     this.jpegQualityField.className = 'control-field hidden';
@@ -340,12 +372,20 @@ export class ScrollStitchApp {
     });
     this.jpegQualityField.append(qualityLabelRow, this.jpegQualityInput);
 
-    exportControlsRow.append(formatField, scaleField, this.jpegQualityField);
+    exportControlsRow.append(formatField, scaleField, resultBgField, this.jpegQualityField);
 
-    this.outputMetaEl = document.createElement('div');
-    this.outputMetaEl.className = 'output-meta-bar';
+    const metaRow = document.createElement('div');
+    metaRow.className = 'output-meta-bar';
+
+    this.outputMetaEl = document.createElement('span');
     this.outputMetaEl.dataset.testid = 'output-meta';
     this.outputMetaEl.textContent = 'Encoding…';
+
+    this.resultStaticBgBadge = document.createElement('span');
+    this.resultStaticBgBadge.className = 'status-pill status-pill-accent hidden';
+    this.resultStaticBgBadge.dataset.testid = 'result-static-bg-badge';
+
+    metaRow.append(this.outputMetaEl, this.resultStaticBgBadge);
 
     const primaryActions = document.createElement('div');
     primaryActions.className = 'btn-row';
@@ -411,7 +451,7 @@ export class ScrollStitchApp {
 
     secondaryActions.append(adjustCropBtn, newVideoBtn);
 
-    exportCard.append(exportControlsRow, this.outputMetaEl, primaryActions, secondaryActions);
+    exportCard.append(exportControlsRow, metaRow, primaryActions, secondaryActions);
 
     this.tiledPreview = new TiledPreview({
       onRequestTile: (tileIndex, startRow, rowCount, targetWidth) => {
@@ -550,19 +590,38 @@ export class ScrollStitchApp {
     this.jpegQualityInput.value = String(snap.jpegQuality);
     this.jpegQualityVal.textContent = `${snap.jpegQuality}%`;
     this.scaleSelect.value = snap.scalePreset;
+    this.cropEditor.setBackgroundMode(snap.backgroundMode);
+    this.resultBgModeSelect.value = snap.backgroundMode;
+
+    if (snap.staticBackground?.detected) {
+      this.resultStaticBgBadge.textContent = formatStaticBgBadge(snap.staticBackground);
+      this.resultStaticBgBadge.classList.remove('hidden');
+    } else {
+      this.resultStaticBgBadge.textContent = '';
+      this.resultStaticBgBadge.classList.add('hidden');
+    }
 
     this.outputMetaEl.textContent = snap.outputMetaText;
     this.shareBtn.disabled = !snap.canExport;
     this.downloadBtn.disabled = !snap.canExport;
 
     this.debugPanel.setVisible(this.debugEnabled && snap.view === 'result');
-    if (snap.stitchResult) {
+    if (snap.stitchResult && snap.probeResult) {
       this.debugPanel.update({
         probeMs: snap.stitchResult.probeMs,
         stitchMs: snap.stitchResult.stitchMs,
         encodeMs: snap.encodeResult?.encodeMs ?? 0,
+        stitchBreakdown: snap.stitchResult.stitchBreakdown,
+        autoTrimStartSec: snap.probeResult.autoTrimStartSec,
+        autoTrimEndSec: snap.probeResult.autoTrimEndSec,
+        trimStartReason: snap.probeResult.trimStartReason,
+        trimEndReason: snap.probeResult.trimEndReason,
+        chromeTopStopReason: snap.probeResult.chromeTopStopReason,
+        chromeBottomStopReason: snap.probeResult.chromeBottomStopReason,
+        staticBackground: snap.stitchResult.staticBackground,
+        backgroundMode: snap.stitchResult.backgroundMode,
         stats: snap.stitchResult.stats,
-        seamCount: snap.stitchResult.seams.length,
+        seams: snap.stitchResult.seams,
         opfsStripBytes: snap.stitchResult.opfsStripBytes,
         opfsOutputBytes: snap.encodeResult?.opfsOutputBytes ?? 0,
         wasmMemoryBytes:

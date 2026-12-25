@@ -1,8 +1,19 @@
-import { MIN_ACTIVE_BAND_PX } from '../protocol.ts';
+import {
+  MIN_ACTIVE_BAND_PX,
+  type BackgroundMode,
+  type StaticBgSummary,
+  type TrimReason,
+} from '../protocol.ts';
 import { formatDurationSec } from './format.ts';
 import type { CropTrimValues } from './session.ts';
 
 export type { CropTrimValues };
+
+export const BACKGROUND_MODE_OPTIONS: ReadonlyArray<readonly [BackgroundMode, string]> = [
+  ['crossfade', 'Crossfade (Auto)'],
+  ['mirror', 'Mirror Wallpaper'],
+  ['solid', 'Clean Solid'],
+];
 
 export interface CropEditorSource {
   readonly width: number;
@@ -10,6 +21,11 @@ export interface CropEditorSource {
   readonly durationSec: number;
   readonly autoCropTop: number;
   readonly autoCropBottom: number;
+  readonly autoTrimStartSec: number;
+  readonly autoTrimEndSec: number;
+  readonly trimStartReason: TrimReason;
+  readonly trimEndReason: TrimReason;
+  readonly staticBackground: StaticBgSummary;
   readonly movingPairs: number;
   readonly totalPairs: number;
   readonly previewRgba: Uint8Array;
@@ -19,6 +35,33 @@ export interface CropEditorSource {
 
 export interface CropEditorCallbacks {
   readonly onRequestTrimPreview: (timestampSec: number) => void;
+  readonly onBackgroundModeChange?: (mode: BackgroundMode) => void;
+}
+
+function formatAutoTrimNote(
+  startSec: number,
+  endSec: number,
+  startReason: TrimReason,
+  endReason: TrimReason,
+): string | null {
+  const trimmedStart = startReason !== 'none';
+  const trimmedEnd = endReason !== 'none';
+  if (!trimmedStart && !trimmedEnd) {
+    return null;
+  }
+  const rangeText = `${startSec.toFixed(2)}s – ${endSec.toFixed(2)}s`;
+  if (trimmedStart && trimmedEnd) {
+    return `Auto-trimmed leading & trailing scene transitions (${rangeText})`;
+  }
+  if (trimmedStart) {
+    return `Auto-trimmed leading scene transition (${rangeText})`;
+  }
+  return `Auto-trimmed trailing scene transition (${rangeText})`;
+}
+
+export function formatStaticBgBadge(summary: StaticBgSummary): string {
+  const pct = Math.round(Math.max(0, Math.min(1, summary.coverageFraction)) * 100);
+  return `Static background detected (${pct}%)`;
 }
 
 const TRIM_PREVIEW_DEBOUNCE_MS = 150;
@@ -29,6 +72,9 @@ export class CropEditor {
 
   private readonly callbacks: CropEditorCallbacks;
   private readonly metaEl: HTMLElement;
+  private readonly badgesRowEl: HTMLElement;
+  private readonly autoTrimNoteEl: HTMLElement;
+  private readonly staticBgBadgeEl: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly shadeTop: HTMLElement;
   private readonly shadeBottom: HTMLElement;
@@ -41,6 +87,7 @@ export class CropEditor {
   private readonly cropBottomInput: HTMLInputElement;
   private readonly trimStartInput: HTMLInputElement;
   private readonly trimEndInput: HTMLInputElement;
+  private readonly bgModeSelect: HTMLSelectElement;
   private readonly cropTopVal: HTMLElement;
   private readonly cropBottomVal: HTMLElement;
   private readonly trimStartVal: HTMLElement;
@@ -66,6 +113,9 @@ export class CropEditor {
     this.metaEl = document.createElement('div');
     this.metaEl.className = 'editor-meta';
 
+    const headerActions = document.createElement('div');
+    headerActions.className = 'editor-actions';
+
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
     resetBtn.className = 'btn btn-sm';
@@ -75,7 +125,30 @@ export class CropEditor {
       this.resetToAuto();
     });
 
-    header.append(this.metaEl, resetBtn);
+    const resetFullBtn = document.createElement('button');
+    resetFullBtn.type = 'button';
+    resetFullBtn.className = 'btn btn-sm';
+    resetFullBtn.dataset.testid = 'reset-full-video-btn';
+    resetFullBtn.textContent = 'Reset Full Video';
+    resetFullBtn.addEventListener('click', () => {
+      this.resetToFullVideo();
+    });
+
+    headerActions.append(resetBtn, resetFullBtn);
+    header.append(this.metaEl, headerActions);
+
+    this.badgesRowEl = document.createElement('div');
+    this.badgesRowEl.className = 'editor-badges-row hidden';
+
+    this.autoTrimNoteEl = document.createElement('div');
+    this.autoTrimNoteEl.className = 'editor-note hidden';
+    this.autoTrimNoteEl.dataset.testid = 'auto-trim-note';
+
+    this.staticBgBadgeEl = document.createElement('span');
+    this.staticBgBadgeEl.className = 'status-pill status-pill-accent hidden';
+    this.staticBgBadgeEl.dataset.testid = 'static-bg-badge';
+
+    this.badgesRowEl.append(this.autoTrimNoteEl, this.staticBgBadgeEl);
 
     const stageWrap = document.createElement('div');
     stageWrap.className = 'crop-stage-wrap';
@@ -174,8 +247,28 @@ export class CropEditor {
       this.scheduleTrimPreview(this.trimEndSec);
     });
 
-    controlsGrid.append(topCtrl.field, bottomCtrl.field, startCtrl.field, endCtrl.field);
-    this.element.append(header, stageWrap, controlsGrid);
+    const bgField = document.createElement('label');
+    bgField.className = 'control-field';
+    const bgLabel = document.createElement('span');
+    bgLabel.className = 'control-label';
+    bgLabel.textContent = 'Background';
+
+    this.bgModeSelect = document.createElement('select');
+    this.bgModeSelect.className = 'select-input';
+    this.bgModeSelect.dataset.testid = 'review-bg-mode';
+    for (const [val, text] of BACKGROUND_MODE_OPTIONS) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = text;
+      this.bgModeSelect.append(opt);
+    }
+    this.bgModeSelect.addEventListener('change', () => {
+      this.callbacks.onBackgroundModeChange?.(this.bgModeSelect.value as BackgroundMode);
+    });
+    bgField.append(bgLabel, this.bgModeSelect);
+
+    controlsGrid.append(topCtrl.field, bottomCtrl.field, startCtrl.field, endCtrl.field, bgField);
+    this.element.append(header, this.badgesRowEl, stageWrap, controlsGrid);
   }
 
   setSource(source: CropEditorSource, initialValues?: CropTrimValues): void {
@@ -184,8 +277,8 @@ export class CropEditor {
 
     this.cropTop = initialValues ? initialValues.cropTop : source.autoCropTop;
     this.cropBottom = initialValues ? initialValues.cropBottom : source.autoCropBottom;
-    this.trimStartSec = initialValues ? initialValues.trimStartSec : 0;
-    this.trimEndSec = initialValues ? initialValues.trimEndSec : source.durationSec;
+    this.trimStartSec = initialValues ? initialValues.trimStartSec : source.autoTrimStartSec;
+    this.trimEndSec = initialValues ? initialValues.trimEndSec : source.autoTrimEndSec;
 
     this.cropTopInput.min = '0';
     this.cropTopInput.max = String(Math.max(0, source.height - MIN_ACTIVE_BAND_PX));
@@ -204,8 +297,40 @@ export class CropEditor {
     this.trimEndInput.value = String(this.trimEndSec);
 
     this.metaEl.textContent = `${source.width}×${source.height} · ${formatDurationSec(source.durationSec)} · Auto-crop [${source.autoCropTop}..${source.autoCropBottom}]`;
+
+    const autoTrimNote = formatAutoTrimNote(
+      source.autoTrimStartSec,
+      source.autoTrimEndSec,
+      source.trimStartReason,
+      source.trimEndReason,
+    );
+    if (autoTrimNote !== null) {
+      this.autoTrimNoteEl.textContent = autoTrimNote;
+      this.autoTrimNoteEl.classList.remove('hidden');
+    } else {
+      this.autoTrimNoteEl.textContent = '';
+      this.autoTrimNoteEl.classList.add('hidden');
+    }
+
+    if (source.staticBackground.detected) {
+      this.staticBgBadgeEl.textContent = formatStaticBgBadge(source.staticBackground);
+      this.staticBgBadgeEl.classList.remove('hidden');
+    } else {
+      this.staticBgBadgeEl.textContent = '';
+      this.staticBgBadgeEl.classList.add('hidden');
+    }
+
+    this.badgesRowEl.classList.toggle(
+      'hidden',
+      autoTrimNote === null && !source.staticBackground.detected,
+    );
+
     this.paintPreviewFrame(source.previewRgba, source.previewWidth, source.previewHeight);
     this.syncOverlayAndLabels();
+  }
+
+  setBackgroundMode(mode: BackgroundMode): void {
+    this.bgModeSelect.value = mode;
   }
 
   paintPreviewFrame(rgba: Uint8Array, width: number, height: number): void {
@@ -237,6 +362,32 @@ export class CropEditor {
 
   resetToAuto(): void {
     if (!this.source) return;
+    const trimChanged =
+      Math.abs(this.trimStartSec - this.source.autoTrimStartSec) > 1e-6 ||
+      Math.abs(this.trimEndSec - this.source.autoTrimEndSec) > 1e-6;
+
+    this.cropTop = this.source.autoCropTop;
+    this.cropBottom = this.source.autoCropBottom;
+    this.trimStartSec = this.source.autoTrimStartSec;
+    this.trimEndSec = this.source.autoTrimEndSec;
+
+    this.cropTopInput.value = String(this.cropTop);
+    this.cropBottomInput.value = String(this.cropBottom);
+    this.trimStartInput.value = String(this.trimStartSec);
+    this.trimEndInput.value = String(this.trimEndSec);
+
+    this.syncOverlayAndLabels();
+    if (trimChanged) {
+      this.scheduleTrimPreview(this.trimStartSec);
+    }
+  }
+
+  resetToFullVideo(): void {
+    if (!this.source) return;
+    const trimChanged =
+      Math.abs(this.trimStartSec - 0) > 1e-6 ||
+      Math.abs(this.trimEndSec - this.source.durationSec) > 1e-6;
+
     this.cropTop = this.source.autoCropTop;
     this.cropBottom = this.source.autoCropBottom;
     this.trimStartSec = 0;
@@ -248,12 +399,19 @@ export class CropEditor {
     this.trimEndInput.value = String(this.trimEndSec);
 
     this.syncOverlayAndLabels();
-    this.scheduleTrimPreview(0);
+    if (trimChanged) {
+      this.scheduleTrimPreview(0);
+    }
   }
 
   clear(): void {
     this.clearDebounce();
     this.source = null;
+    this.badgesRowEl.classList.add('hidden');
+    this.autoTrimNoteEl.textContent = '';
+    this.autoTrimNoteEl.classList.add('hidden');
+    this.staticBgBadgeEl.textContent = '';
+    this.staticBgBadgeEl.classList.add('hidden');
     this.canvas.width = 0;
     this.canvas.height = 0;
   }

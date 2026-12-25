@@ -1,5 +1,29 @@
-import type { FrameTraceSample, StitchStats } from '../protocol.ts';
+import type {
+  BackgroundMode,
+  ChromeStopReason,
+  FrameTraceSample,
+  SeamRecord,
+  StaticBgSummary,
+  StitchBreakdownMs,
+  StitchStats,
+  TrimReason,
+} from '../protocol.ts';
+import {
+  computeSparklineGeometry,
+  summarizeSeamMetrics,
+  type SeamQualitySummary,
+  type SparklineGeometry,
+  type SparklinePoint,
+} from './debug-math.ts';
 import { formatBytes, formatMs } from './format.ts';
+
+export {
+  computeSparklineGeometry,
+  summarizeSeamMetrics,
+  type SeamQualitySummary,
+  type SparklineGeometry,
+  type SparklinePoint,
+};
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -7,8 +31,17 @@ export interface DebugTelemetrySnapshot {
   readonly probeMs: number;
   readonly stitchMs: number;
   readonly encodeMs: number;
+  readonly stitchBreakdown: StitchBreakdownMs;
+  readonly autoTrimStartSec: number;
+  readonly autoTrimEndSec: number;
+  readonly trimStartReason: TrimReason;
+  readonly trimEndReason: TrimReason;
+  readonly chromeTopStopReason: ChromeStopReason | null;
+  readonly chromeBottomStopReason: ChromeStopReason | null;
+  readonly staticBackground: StaticBgSummary;
+  readonly backgroundMode: BackgroundMode;
   readonly stats: StitchStats;
-  readonly seamCount: number;
+  readonly seams: readonly SeamRecord[];
   readonly opfsStripBytes: number;
   readonly opfsOutputBytes: number;
   readonly wasmMemoryBytes: number;
@@ -23,59 +56,39 @@ export interface DebugPanelCallbacks {
  * Builds an inline SVG sparkline plotting per-frame Δy (solid accent line), match confidence
  * (dashed green line), and low-confidence gap markers (amber circles) with zero inline styles.
  */
-export function buildSparklineSvg(trace: readonly FrameTraceSample[]): SVGSVGElement {
-  const width = 480;
-  const height = 120;
-  const padX = 8;
-  const padY = 10;
-  const plotW = width - padX * 2;
-  const plotH = height - padY * 2;
+export function buildSparklineSvg(
+  trace: readonly FrameTraceSample[],
+  totalFramesProcessed?: number,
+): SVGSVGElement {
+  const geom = computeSparklineGeometry(trace, totalFramesProcessed);
 
   const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('viewBox', `0 0 ${geom.width} ${geom.height}`);
   svg.setAttribute('class', 'sparkline-svg');
   svg.setAttribute('role', 'img');
   svg.setAttribute('aria-label', 'Per-frame scroll delta and match confidence trace');
 
-  const midY = padY + plotH / 2;
   const axis = document.createElementNS(SVG_NS, 'line');
-  axis.setAttribute('x1', String(padX));
-  axis.setAttribute('y1', String(midY));
-  axis.setAttribute('x2', String(width - padX));
-  axis.setAttribute('y2', String(midY));
+  axis.setAttribute('x1', String(geom.padX));
+  axis.setAttribute('y1', String(geom.midY));
+  axis.setAttribute('x2', String(geom.width - geom.padX));
+  axis.setAttribute('y2', String(geom.midY));
   axis.setAttribute('class', 'sparkline-axis');
   svg.append(axis);
 
-  if (trace.length === 0) {
+  if (geom.points.length === 0) {
     return svg;
   }
 
-  let maxAbsDy = 1;
-  for (const sample of trace) {
-    const absDy = Math.abs(sample.dy);
-    if (absDy > maxAbsDy) {
-      maxAbsDy = absDy;
-    }
-  }
-
-  const denom = Math.max(1, trace.length - 1);
   const dyPoints: string[] = [];
   const confPoints: string[] = [];
   const gapCoords: Array<{ x: number; y: number }> = [];
 
-  for (let i = 0; i < trace.length; i++) {
-    const s = trace[i]!;
-    const x = padX + (i / denom) * plotW;
-    const dyNorm = s.dy / maxAbsDy; // [-1, 1]
-    const yDy = midY - dyNorm * (plotH * 0.45);
-    dyPoints.push(`${x.toFixed(1)},${yDy.toFixed(1)}`);
-
-    const confClamped = Math.max(0, Math.min(1, s.confidence));
-    const yConf = padY + (1 - confClamped) * plotH;
-    confPoints.push(`${x.toFixed(1)},${yConf.toFixed(1)}`);
-
-    if (s.action === 'LowConfidenceGap') {
-      gapCoords.push({ x, y: yConf });
+  for (const pt of geom.points) {
+    dyPoints.push(`${pt.x.toFixed(1)},${pt.yDy.toFixed(1)}`);
+    confPoints.push(`${pt.x.toFixed(1)},${pt.yConf.toFixed(1)}`);
+    if (pt.isGap) {
+      gapCoords.push({ x: pt.x, y: pt.yConf });
     }
   }
 
@@ -99,6 +112,27 @@ export function buildSparklineSvg(trace: readonly FrameTraceSample[]): SVGSVGEle
   }
 
   return svg;
+}
+
+function formatChromeStop(stop: ChromeStopReason | null): string {
+  if (stop === null) {
+    return '—';
+  }
+  const staticPct = Math.round(Math.max(0, Math.min(1, stop.staticPixelFraction)) * 100);
+  return `y=${stop.y} (${staticPct}%)`;
+}
+
+function formatTrimSummary(
+  startSec: number,
+  endSec: number,
+  startReason: TrimReason,
+  endReason: TrimReason,
+): string {
+  const windowText = `${startSec.toFixed(2)}s–${endSec.toFixed(2)}s`;
+  if (startReason === 'none' && endReason === 'none') {
+    return `${windowText} (none)`;
+  }
+  return `${windowText} (${startReason}/${endReason})`;
 }
 
 export class DebugPanel {
@@ -172,16 +206,44 @@ export class DebugPanel {
       snapshot.stitchMs > 0
         ? ((snapshot.stats.framesProcessed * 1000) / snapshot.stitchMs).toFixed(1)
         : '—';
+    const seamSummary = summarizeSeamMetrics(snapshot.seams);
+    const bd = snapshot.stitchBreakdown;
+    const bg = snapshot.staticBackground;
+    const bgLabel = `${bg.detected ? 'Yes' : 'No'} · ${Math.round(bg.coverageFraction * 100)}% · σ=${bg.bgSpatialStd.toFixed(1)} · fg ${Math.round(bg.foregroundFraction * 100)}% (${snapshot.backgroundMode})`;
+    const seamJumpText =
+      seamSummary.maxJumpRatio !== null ? `${seamSummary.maxJumpRatio.toFixed(2)}×` : '—';
+    const confSummaryText =
+      seamSummary.minConfidence !== null && seamSummary.maxRunnerUpConfidence !== null
+        ? `min ${(seamSummary.minConfidence * 100).toFixed(0)}% · 2nd ${(seamSummary.maxRunnerUpConfidence * 100).toFixed(0)}%`
+        : `${(snapshot.stats.meanConfidence * 100).toFixed(1)}%`;
 
     const metrics: Array<[string, string]> = [
       ['Probe', formatMs(snapshot.probeMs)],
       ['Stitch', formatMs(snapshot.stitchMs)],
       ['Encode', formatMs(snapshot.encodeMs)],
+      ['Decode / Read', `${formatMs(bd.decodeDrawMs)} / ${formatMs(bd.getImageDataMs)}`],
+      ['WASM / OPFS', `${formatMs(bd.wasmMatchMs)} / ${formatMs(bd.opfsWriteMs)}`],
       ['Decode FPS', `${decodeFps} fps`],
+      [
+        'Auto-Trim',
+        formatTrimSummary(
+          snapshot.autoTrimStartSec,
+          snapshot.autoTrimEndSec,
+          snapshot.trimStartReason,
+          snapshot.trimEndReason,
+        ),
+      ],
+      [
+        'Chrome Stops',
+        `T ${formatChromeStop(snapshot.chromeTopStopReason)} · B ${formatChromeStop(snapshot.chromeBottomStopReason)}`,
+      ],
+      ['Static BG', bgLabel],
       ['Frames', `${snapshot.stats.framesProcessed} (${snapshot.stats.framesSkipped} skipped)`],
-      ['Seams / Gaps', `${snapshot.seamCount} (${snapshot.stats.gapCount} gaps)`],
-      ['Upward Fixes', String(snapshot.stats.upwardCorrections)],
+      ['Seams / Gaps', `${seamSummary.seamCount} (${snapshot.stats.gapCount} gaps)`],
+      ['Max Seam Jump', seamJumpText],
+      ['Conf / Runner-Up', confSummaryText],
       ['Mean Conf', `${(snapshot.stats.meanConfidence * 100).toFixed(1)}%`],
+      ['Upward Fixes', String(snapshot.stats.upwardCorrections)],
       ['OPFS Strip', formatBytes(snapshot.opfsStripBytes)],
       ['OPFS Output', formatBytes(snapshot.opfsOutputBytes)],
       ['WASM Heap', formatBytes(snapshot.wasmMemoryBytes)],
@@ -203,6 +265,8 @@ export class DebugPanel {
       this.gridEl.append(item);
     }
 
-    this.sparklineContainer.append(buildSparklineSvg(snapshot.trace));
+    this.sparklineContainer.append(
+      buildSparklineSvg(snapshot.trace, snapshot.stats.framesProcessed),
+    );
   }
 }
