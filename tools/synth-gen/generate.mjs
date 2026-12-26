@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -238,25 +238,21 @@ function composeFrame(
   return frame;
 }
 
-function encodeFramesToVideo(frames, width, height, fps, outVideoPath, containerFormat) {
-  const rawBuffer = Buffer.concat(frames);
-  const res = spawnSync(
-    'ffmpeg',
-    [
-      '-y',
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-f',
-      'rawvideo',
-      '-pix_fmt',
-      'rgb24',
-      '-s',
-      `${width}x${height}`,
-      '-r',
-      String(fps),
-      '-i',
-      'pipe:0',
+export async function encodeFramesToVideo(
+  frames,
+  width,
+  height,
+  fps,
+  outVideoPath,
+  containerFormat,
+  options = {},
+) {
+  const {
+    inputArgs = [],
+    extraInputs = [],
+    videoFilters = [],
+    mapArgs = [],
+    codecArgs = [
       '-c:v',
       'libx264',
       '-pix_fmt',
@@ -269,22 +265,159 @@ function encodeFramesToVideo(frames, width, height, fps, outVideoPath, container
       '18',
       '-preset',
       'ultrafast',
-      '-movflags',
-      '+faststart',
-      '-f',
-      containerFormat,
-      outVideoPath,
     ],
-    { input: rawBuffer, maxBuffer: 64 * 1024 * 1024 },
-  );
+    fpsMode = null,
+    faststart = true,
+    outputArgs = [],
+  } = options;
 
-  if (res.error || res.status !== 0) {
-    const errMsg = res.error?.message ?? '';
-    const stderr = res.stderr?.toString('utf8') ?? '';
+  const args = [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    ...inputArgs,
+    '-f',
+    'rawvideo',
+    '-pix_fmt',
+    'rgb24',
+    '-s',
+    `${width}x${height}`,
+    '-r',
+    String(fps),
+    '-i',
+    'pipe:0',
+    ...extraInputs,
+  ];
+
+  if (videoFilters.length > 0) {
+    args.push('-vf', videoFilters.join(','));
+  }
+  if (mapArgs.length > 0) {
+    args.push(...mapArgs);
+  }
+  args.push(...codecArgs);
+  if (fpsMode !== null) {
+    args.push('-fps_mode', fpsMode);
+  }
+  if (faststart) {
+    args.push('-movflags', '+faststart');
+  }
+  args.push(...outputArgs, '-f', containerFormat, outVideoPath);
+
+  const expectedFrameBytes = width * height * 3;
+  const child = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] });
+
+  const stderrChunks = [];
+  child.stderr.on('data', (chunk) => {
+    stderrChunks.push(chunk);
+  });
+
+  let spawnError = null;
+  let stdinError = null;
+  let childClosed = false;
+  let exitCode = null;
+  let exitSignal = null;
+
+  let wakeDrain = null;
+  const notifyDrainWaiter = () => {
+    if (wakeDrain !== null) {
+      const fn = wakeDrain;
+      wakeDrain = null;
+      fn();
+    }
+  };
+
+  const closePromise = new Promise((resolve) => {
+    child.once('error', (err) => {
+      spawnError = err;
+      childClosed = true;
+      notifyDrainWaiter();
+      resolve();
+    });
+    child.once('close', (code, signal) => {
+      exitCode = code;
+      exitSignal = signal;
+      childClosed = true;
+      notifyDrainWaiter();
+      resolve();
+    });
+  });
+
+  child.stdin.on('error', (err) => {
+    stdinError = err;
+    notifyDrainWaiter();
+  });
+  child.stdin.once('close', () => {
+    notifyDrainWaiter();
+  });
+
+  const waitForDrainOrClose = () =>
+    new Promise((resolve) => {
+      if (childClosed || stdinError !== null || child.stdin.destroyed) {
+        resolve();
+        return;
+      }
+      const onDrain = () => {
+        wakeDrain = null;
+        resolve();
+      };
+      wakeDrain = () => {
+        child.stdin.off('drain', onDrain);
+        resolve();
+      };
+      child.stdin.once('drain', onDrain);
+    });
+
+  let frameCount = 0;
+  let writeAborted = false;
+  try {
+    for await (const frame of frames) {
+      if (childClosed || stdinError !== null || child.stdin.destroyed) {
+        writeAborted = true;
+        break;
+      }
+      if (!Buffer.isBuffer(frame) || frame.byteLength !== expectedFrameBytes) {
+        throw new Error(
+          `Invalid RGB24 frame buffer for ${outVideoPath}: got ${frame?.byteLength ?? 0} bytes, expected ${expectedFrameBytes}`,
+        );
+      }
+      const ok = child.stdin.write(frame);
+      frameCount += 1;
+      if (!ok) {
+        await waitForDrainOrClose();
+      }
+    }
+  } catch (err) {
+    child.stdin.destroy();
+    if (!childClosed) {
+      child.kill('SIGKILL');
+    }
+    await closePromise;
+    throw err;
+  }
+
+  if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+    child.stdin.end();
+  }
+  await closePromise;
+
+  if (spawnError !== null || stdinError !== null || exitCode !== 0 || writeAborted) {
+    const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+    const details = [
+      spawnError ? `spawn error: ${spawnError.message}` : null,
+      exitSignal ? `signal ${exitSignal}` : null,
+      stdinError ? `stdin: ${stdinError.code ?? stdinError.message}` : null,
+      stderr || null,
+    ]
+      .filter(Boolean)
+      .join(' | ');
     throw new Error(
-      `ffmpeg failed for ${outVideoPath} (status ${res.status}): ${errMsg} ${stderr}`.trim(),
+      `ffmpeg failed for ${outVideoPath} (status ${exitCode}, wrote ${frameCount} frames): ${details}`.trim(),
     );
   }
+
+  return frameCount;
 }
 
 function buildGroundTruthRgb(page, width, topH, bandH, bottomH, maxScrollY, topChrome, bottomChrome, frostedTop) {
@@ -553,7 +686,7 @@ function renderStaticPhotoBgFrame(
   return frame;
 }
 
-function generateStaticPhotoBgFixture(outDir) {
+async function generateStaticPhotoBgFixture(outDir) {
   const topH = 56;
   const bottomH = 44;
   const bandH = HEIGHT - topH - bottomH; // 380
@@ -570,22 +703,31 @@ function generateStaticPhotoBgFixture(outDir) {
   for (let y = 540; y <= 780; y += 30) offsets.push(y);
   offsets.push(780, 780, 780, 780);
 
-  const frames = offsets.map((scrollY, idx) =>
-    renderStaticPhotoBgFrame(
-      wallpaper,
-      topChrome,
-      bottomChrome,
-      WIDTH,
-      HEIGHT,
-      topH,
-      bottomH,
-      scrollY,
-      idx,
-    ),
-  );
+  function* frameStream() {
+    for (let idx = 0; idx < offsets.length; idx++) {
+      yield renderStaticPhotoBgFrame(
+        wallpaper,
+        topChrome,
+        bottomChrome,
+        WIDTH,
+        HEIGHT,
+        topH,
+        bottomH,
+        offsets[idx],
+        idx,
+      );
+    }
+  }
 
   const videoFile = 'static-photo-bg.mp4';
-  encodeFramesToVideo(frames, WIDTH, HEIGHT, FPS, path.join(outDir, videoFile), 'mp4');
+  const frameCount = await encodeFramesToVideo(
+    frameStream(),
+    WIDTH,
+    HEIGHT,
+    FPS,
+    path.join(outDir, videoFile),
+    'mp4',
+  );
 
   return {
     videoFile,
@@ -593,7 +735,7 @@ function generateStaticPhotoBgFixture(outDir) {
     width: WIDTH,
     height: HEIGHT,
     fps: FPS,
-    frameCount: frames.length,
+    frameCount,
     cropTop: topH,
     cropBottom: HEIGHT - bottomH,
     expectedStitchedWidth: WIDTH,
@@ -604,7 +746,7 @@ function generateStaticPhotoBgFixture(outDir) {
   };
 }
 
-function generateStopRecordingEndFixture(outDir) {
+async function generateStopRecordingEndFixture(outDir) {
   const topH = 64;
   const bottomH = 48;
   const bandH = HEIGHT - topH - bottomH; // 368
@@ -628,49 +770,57 @@ function generateStopRecordingEndFixture(outDir) {
   const stopOverlayStartIdx = cleanOffsets.length; // 57 (t = 3.80s)
   const totalFrames = 75;
 
-  const frames = [];
-  for (let i = 0; i < totalFrames; i++) {
-    const scrollY = i < cleanOffsets.length ? cleanOffsets[i] : maxScrollY;
-    const topChrome = Buffer.from(topChromeBase);
-    // Pulsing red recording indicator pill (10% of width = 32px) toggling every frame inside top bar!
-    const isBright = (i % 2) === 0;
-    fillRect(
-      topChrome,
-      WIDTH,
-      topH,
-      16,
-      10,
-      32,
-      14,
-      isBright ? 245 : 30,
-      isBright ? 36 : 24,
-      isBright ? 36 : 32,
-    );
+  function* frameStream() {
+    for (let i = 0; i < totalFrames; i++) {
+      const scrollY = i < cleanOffsets.length ? cleanOffsets[i] : maxScrollY;
+      const topChrome = Buffer.from(topChromeBase);
+      // Pulsing red recording indicator pill (10% of width = 32px) toggling every frame inside top bar!
+      const isBright = (i % 2) === 0;
+      fillRect(
+        topChrome,
+        WIDTH,
+        topH,
+        16,
+        10,
+        32,
+        14,
+        isBright ? 245 : 30,
+        isBright ? 36 : 24,
+        isBright ? 36 : 32,
+      );
 
-    const frame = composeFrame(page, WIDTH, HEIGHT, topH, bottomH, scrollY, {
-      topChrome,
-      bottomChrome,
-      frostedTop: false,
-    });
+      const frame = composeFrame(page, WIDTH, HEIGHT, topH, bottomH, scrollY, {
+        topChrome,
+        bottomChrome,
+        frostedTop: false,
+      });
 
-    if (i >= stopOverlayStartIdx) {
-      // Simulate iOS "Stop Recording" modal / Control Center dimming over last 1.2s.
-      for (let p = 0; p < frame.length; p++) {
-        frame[p] = Math.floor(frame[p] * 0.36);
+      if (i >= stopOverlayStartIdx) {
+        // Simulate iOS "Stop Recording" modal / Control Center dimming over last 1.2s.
+        for (let p = 0; p < frame.length; p++) {
+          frame[p] = Math.floor(frame[p] * 0.36);
+        }
+        // Dark sheet across bottom 35% with centered red Stop button.
+        const sheetY = Math.floor(HEIGHT * 0.65);
+        fillRect(frame, WIDTH, HEIGHT, 0, sheetY, WIDTH, HEIGHT - sheetY, 24, 26, 32);
+        fillRect(frame, WIDTH, HEIGHT, 60, sheetY + 40, WIDTH - 120, 44, 210, 42, 42);
+        // Darkened top bar banner.
+        fillRect(frame, WIDTH, HEIGHT, 0, 0, WIDTH, 36, 18, 20, 26);
       }
-      // Dark sheet across bottom 35% with centered red Stop button.
-      const sheetY = Math.floor(HEIGHT * 0.65);
-      fillRect(frame, WIDTH, HEIGHT, 0, sheetY, WIDTH, HEIGHT - sheetY, 24, 26, 32);
-      fillRect(frame, WIDTH, HEIGHT, 60, sheetY + 40, WIDTH - 120, 44, 210, 42, 42);
-      // Darkened top bar banner.
-      fillRect(frame, WIDTH, HEIGHT, 0, 0, WIDTH, 36, 18, 20, 26);
-    }
 
-    frames.push(frame);
+      yield frame;
+    }
   }
 
   const videoFile = 'stop-recording-end.mp4';
-  encodeFramesToVideo(frames, WIDTH, HEIGHT, FPS, path.join(outDir, videoFile), 'mp4');
+  const frameCount = await encodeFramesToVideo(
+    frameStream(),
+    WIDTH,
+    HEIGHT,
+    FPS,
+    path.join(outDir, videoFile),
+    'mp4',
+  );
 
   // Ground truth matches the clean stitched image (with initial frame's bright red recording pill on top bar).
   const firstTop = Buffer.from(topChromeBase);
@@ -695,7 +845,7 @@ function generateStopRecordingEndFixture(outDir) {
     width: WIDTH,
     height: HEIGHT,
     fps: FPS,
-    frameCount: frames.length,
+    frameCount,
     cropTop: topH,
     cropBottom: HEIGHT - bottomH,
     expectedStitchedWidth: WIDTH,
@@ -706,7 +856,7 @@ function generateStopRecordingEndFixture(outDir) {
   };
 }
 
-export function generateFixtures(outDir) {
+export async function generateFixtures(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const manifest = {};
 
@@ -729,18 +879,27 @@ export function generateFixtures(outDir) {
       isTop: false,
     });
 
-    const frames = sc.offsets.map((scrollY) =>
-      composeFrame(page, WIDTH, HEIGHT, sc.topH, sc.bottomH, scrollY, {
-        topChrome,
-        bottomChrome,
-        frostedTop: sc.frostedTop,
-      }),
-    );
+    function* frameStream() {
+      for (const scrollY of sc.offsets) {
+        yield composeFrame(page, WIDTH, HEIGHT, sc.topH, sc.bottomH, scrollY, {
+          topChrome,
+          bottomChrome,
+          frostedTop: sc.frostedTop,
+        });
+      }
+    }
 
     const container = sc.container ?? 'mp4';
     const videoFile = `${sc.name}.${container}`;
     const videoPath = path.join(outDir, videoFile);
-    encodeFramesToVideo(frames, WIDTH, HEIGHT, FPS, videoPath, container);
+    const frameCount = await encodeFramesToVideo(
+      frameStream(),
+      WIDTH,
+      HEIGHT,
+      FPS,
+      videoPath,
+      container,
+    );
 
     let truthPngFile = null;
     let expectedStitchedHeight = HEIGHT + sc.expectedMaxScrollY;
@@ -770,7 +929,7 @@ export function generateFixtures(outDir) {
       width: WIDTH,
       height: HEIGHT,
       fps: FPS,
-      frameCount: frames.length,
+      frameCount,
       cropTop: sc.topH,
       cropBottom: HEIGHT - sc.bottomH,
       expectedStitchedWidth: WIDTH,
@@ -780,8 +939,8 @@ export function generateFixtures(outDir) {
     };
   }
 
-  manifest['static-photo-bg'] = generateStaticPhotoBgFixture(outDir);
-  manifest['stop-recording-end'] = generateStopRecordingEndFixture(outDir);
+  manifest['static-photo-bg'] = await generateStaticPhotoBgFixture(outDir);
+  manifest['stop-recording-end'] = await generateStopRecordingEndFixture(outDir);
 
   fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
   return manifest;
@@ -789,9 +948,15 @@ export function generateFixtures(outDir) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const outDir = process.argv[2] ?? '/tmp/synth-fixtures';
-  const manifest = generateFixtures(outDir);
-  console.log(
-    `Generated ${Object.keys(manifest).length} synthetic fixtures in ${outDir}:`,
-    Object.keys(manifest).join(', '),
-  );
+  generateFixtures(outDir)
+    .then((manifest) => {
+      console.log(
+        `Generated ${Object.keys(manifest).length} synthetic fixtures in ${outDir}:`,
+        Object.keys(manifest).join(', '),
+      );
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    });
 }
