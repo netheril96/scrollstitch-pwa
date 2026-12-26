@@ -32,9 +32,14 @@ const FROSTED_PADDING_EDGE_MAD: f32 = 2.0;
 /// Auto-trim vertical border fractions and thresholds.
 const AUTOTRIM_TOP_BORDER_PCT: u64 = 12;
 const AUTOTRIM_BOTTOM_BORDER_PCT: u64 = 15;
+const AUTOTRIM_TOP_PILL_PCT: u64 = 6;
 const AUTOTRIM_MAX_TRIM_PCT: u128 = 35;
 const AUTOTRIM_BORDER_STABLE_MAD: f32 = 6.0;
+const AUTOTRIM_MIN_BRIGHT_BORDER_LUMA: f32 = 24.0;
+const AUTOTRIM_BRIGHT_GLYPH_LUMA: u8 = 60;
 const AUTOTRIM_GLOBAL_DIM_THRESHOLD: f32 = 18.0;
+const AUTOTRIM_DARK_REL_MIN_DIFF: f32 = 6.0;
+const AUTOTRIM_DARK_REL_DROP_FRAC: f32 = 0.40;
 const AUTOTRIM_BOTH_BORDERS_MIN_MAD: f32 = 18.0;
 const AUTOTRIM_BOTH_BORDERS_SCALE: f32 = 3.0;
 const AUTOTRIM_SINGLE_BORDER_SPIKE_MAD: f32 = 32.0;
@@ -441,11 +446,169 @@ fn compute_median_region(
     out
 }
 
+struct StableBorderBand {
+    band_start_row: usize,
+    band_h: usize,
+    row_width: usize,
+    ref_bytes: Vec<u8>,
+    stable_rows: Vec<usize>,
+    stable_ref_mean_luma: f32,
+    bright_glyph_offsets: Vec<usize>,
+    min_glyph_pixels: usize,
+}
+
+impl StableBorderBand {
+    fn analyze(
+        frames: &[ProbeLumaFrame<'_>],
+        mid_indices: &[usize],
+        band_start_row: usize,
+        band_h: usize,
+        row_width: usize,
+        frame_height: usize,
+    ) -> Self {
+        let band_byte_start = band_start_row * row_width;
+        let band_bytes = band_h * row_width;
+        let ref_bytes = compute_median_region(frames, mid_indices, band_byte_start, band_bytes);
+        let min_stable_rows = (frame_height / 100).max(2);
+        let min_glyph_pixels = (row_width * min_stable_rows / 50).max(4);
+
+        let mut candidate_rows = Vec::with_capacity(band_h);
+        let mut row_mads = Vec::with_capacity(mid_indices.len());
+        for r in 0..band_h {
+            row_mads.clear();
+            let ref_row = &ref_bytes[r * row_width..(r + 1) * row_width];
+            let frame_row_start = (band_start_row + r) * row_width;
+            for &fi in mid_indices {
+                let frame_row = &frames[fi].luma[frame_row_start..frame_row_start + row_width];
+                row_mads.push(slice_mad(frame_row, ref_row));
+            }
+            if median_f32(&mut row_mads) <= AUTOTRIM_BORDER_STABLE_MAD {
+                candidate_rows.push(r);
+            }
+        }
+
+        let stable_rows = if candidate_rows.len() >= min_stable_rows {
+            candidate_rows
+        } else {
+            Vec::new()
+        };
+
+        let mut stable_ref_mean_luma = 0.0f32;
+        let mut bright_glyph_offsets = Vec::new();
+        if !stable_rows.is_empty() {
+            let mut sum: u64 = 0;
+            let count = (stable_rows.len() * row_width) as u64;
+            for &r in &stable_rows {
+                let row = &ref_bytes[r * row_width..(r + 1) * row_width];
+                sum += row.iter().map(|&v| u64::from(v)).sum::<u64>();
+            }
+            stable_ref_mean_luma = (sum as f64 / count as f64) as f32;
+
+            if stable_ref_mean_luma < AUTOTRIM_MIN_BRIGHT_BORDER_LUMA {
+                for &r in &stable_rows {
+                    let row_offset = r * row_width;
+                    for x in 0..row_width {
+                        let offset = row_offset + x;
+                        if ref_bytes[offset] >= AUTOTRIM_BRIGHT_GLYPH_LUMA {
+                            bright_glyph_offsets.push(offset);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            band_start_row,
+            band_h,
+            row_width,
+            ref_bytes,
+            stable_rows,
+            stable_ref_mean_luma,
+            bright_glyph_offsets,
+            min_glyph_pixels,
+        }
+    }
+
+    const fn has_stable(&self) -> bool {
+        !self.stable_rows.is_empty()
+    }
+
+    fn band_slice<'a>(&self, frame_luma: &'a [u8]) -> &'a [u8] {
+        let start = self.band_start_row * self.row_width;
+        let len = self.band_h * self.row_width;
+        &frame_luma[start..start + len]
+    }
+
+    fn effective_mad_between(&self, a_band: &[u8], b_band: &[u8]) -> f32 {
+        if !self.has_stable() {
+            return slice_mad(a_band, b_band);
+        }
+        let mut sum_diff: u64 = 0;
+        let mut count: u64 = 0;
+        for &r in &self.stable_rows {
+            let start = r * self.row_width;
+            let end = start + self.row_width;
+            for (&pa, &pb) in a_band[start..end].iter().zip(b_band[start..end].iter()) {
+                sum_diff += u64::from(pa.abs_diff(pb));
+            }
+            count += self.row_width as u64;
+        }
+        if count == 0 {
+            0.0
+        } else {
+            (sum_diff as f64 / count as f64) as f32
+        }
+    }
+
+    fn effective_mad_against_ref(&self, frame_luma: &[u8]) -> f32 {
+        self.effective_mad_between(self.band_slice(frame_luma), &self.ref_bytes)
+    }
+
+    fn effective_pair_mad(&self, a_luma: &[u8], b_luma: &[u8]) -> f32 {
+        self.effective_mad_between(self.band_slice(a_luma), self.band_slice(b_luma))
+    }
+
+    /// Returns `true` when this intact stable border can reliably prove that no global dimming
+    /// scrim occurred between `a_band` and `b_band` (either because the stable border itself is
+    /// bright enough for a dimming scrim to exceed `AUTOTRIM_BORDER_STABLE_MAD`, or—for OLED
+    /// near-black chrome—because enough bright foreground glyphs inside the stable rows stayed
+    /// un-dimmed).
+    fn proves_no_dimming_between(&self, a_band: &[u8], b_band: &[u8]) -> bool {
+        if !self.has_stable() {
+            return false;
+        }
+        if self.stable_ref_mean_luma >= AUTOTRIM_MIN_BRIGHT_BORDER_LUMA {
+            return true;
+        }
+        if self.bright_glyph_offsets.len() < self.min_glyph_pixels {
+            return false;
+        }
+        let mut sum_diff: u64 = 0;
+        for &offset in &self.bright_glyph_offsets {
+            sum_diff += u64::from(a_band[offset].abs_diff(b_band[offset]));
+        }
+        let glyph_mad = (sum_diff as f64 / self.bright_glyph_offsets.len() as f64) as f32;
+        glyph_mad <= AUTOTRIM_BORDER_STABLE_MAD
+    }
+
+    fn proves_no_dimming_against_ref(&self, frame_luma: &[u8]) -> bool {
+        self.proves_no_dimming_between(self.band_slice(frame_luma), &self.ref_bytes)
+    }
+
+    fn proves_no_dimming_for_pair(&self, a_luma: &[u8], b_luma: &[u8]) -> bool {
+        self.proves_no_dimming_between(self.band_slice(a_luma), self.band_slice(b_luma))
+    }
+}
+
 /// Automatically detects leading/trailing out-of-session scene cuts (e.g. Control Center
-/// dismissal or dimmed "Stop Recording" sheet) on `4×`-downscaled ROI probe frames.
+/// dismissal, OLED dark-mode dimmed "Stop Recording" sheet, or Dynamic Island Stop expansion)
+/// on `4×`-downscaled ROI probe frames.
 ///
 /// - Selects canonical middle-session frames strictly by timestamp fraction `[0.25..0.75]`.
-/// - Preserves legitimate light↔dark scrolling content when static borders remain intact.
+/// - Identifies per-row stable chrome masks inside the top 12% and bottom 15% bands so realistic
+///   `< 15%` iPhone chrome heights preserve legitimate light↔dark scrolling content.
+/// - Guards against pure-black OLED chrome falsely suppressing dark-mode dimming while still
+///   protecting dark-mode scrolling when bright status glyphs stay un-dimmed.
 /// - Never trims `> 35%` from either end and always preserves at least `2` clean frames.
 pub fn detect_auto_trim(
     layout: RoiHorizontalLayout,
@@ -495,9 +658,10 @@ pub fn detect_auto_trim(
     let bottom_h = ((h_u64 * AUTOTRIM_BOTTOM_BORDER_PCT) / 100)
         .max(1)
         .min(h_u64) as usize;
-    let top_bytes = top_h * w;
-    let bottom_start = (h - bottom_h) * w;
-    let bottom_bytes = bottom_h * w;
+    let top_pill_h = ((h_u64 * AUTOTRIM_TOP_PILL_PCT) / 100)
+        .max(1)
+        .min(top_h as u64) as usize;
+    let top_pill_bytes = top_pill_h * w;
     let central_y0 = (h_u64 / 4) as usize;
     let central_y1 = ((h_u64 * 3) / 4)
         .max((central_y0 as u64) + 1)
@@ -535,7 +699,7 @@ pub fn detect_auto_trim(
         mid_indices.sort_unstable();
     }
 
-    // 2. Compute per-frame mean luma and canonical middle-session references.
+    // 2. Compute per-frame mean luma, per-row stable border masks, and canonical references.
     let mean_lumas: Vec<f32> = frames.iter().map(|f| frame_mean_luma(f.luma)).collect();
     let mut mid_lumas: Vec<f32> = mid_indices.iter().map(|&i| mean_lumas[i]).collect();
     let session_luma = median_f32(&mut mid_lumas);
@@ -545,34 +709,48 @@ pub fn detect_auto_trim(
         .collect();
     let session_luma_mad = median_f32(&mut mid_luma_devs);
 
-    let ref_top = compute_median_region(frames, &mid_indices, 0, top_bytes);
-    let ref_bottom = compute_median_region(frames, &mid_indices, bottom_start, bottom_bytes);
+    let top_band = StableBorderBand::analyze(frames, &mid_indices, 0, top_h, w, h);
+    let bottom_band = StableBorderBand::analyze(frames, &mid_indices, h - bottom_h, bottom_h, w, h);
 
-    let mut mid_top_mads: Vec<f32> = mid_indices
+    let mut mid_eff_top_mads: Vec<f32> = mid_indices
         .iter()
-        .map(|&i| slice_mad(&frames[i].luma[..top_bytes], &ref_top))
+        .map(|&i| top_band.effective_mad_against_ref(frames[i].luma))
         .collect();
-    let session_top_mad = median_f32(&mut mid_top_mads);
+    let session_eff_top_mad = median_f32(&mut mid_eff_top_mads);
 
-    let mut mid_bottom_mads: Vec<f32> = mid_indices
+    let mut mid_eff_bottom_mads: Vec<f32> = mid_indices
         .iter()
-        .map(|&i| slice_mad(&frames[i].luma[bottom_start..bottom_start + bottom_bytes], &ref_bottom))
+        .map(|&i| bottom_band.effective_mad_against_ref(frames[i].luma))
         .collect();
-    let session_bottom_mad = median_f32(&mut mid_bottom_mads);
+    let session_eff_bottom_mad = median_f32(&mut mid_eff_bottom_mads);
 
-    let borders_stable_in_session = session_top_mad <= AUTOTRIM_BORDER_STABLE_MAD
-        && session_bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD;
+    let session_top_pill_mad = if !top_band.has_stable() {
+        let mut mid_pill_mads: Vec<f32> = mid_indices
+            .iter()
+            .map(|&i| {
+                slice_mad(
+                    &frames[i].luma[..top_pill_bytes],
+                    &top_band.ref_bytes[..top_pill_bytes],
+                )
+            })
+            .collect();
+        median_f32(&mut mid_pill_mads)
+    } else {
+        0.0
+    };
+
     let dim_threshold = AUTOTRIM_GLOBAL_DIM_THRESHOLD.max(2.5 * session_luma_mad);
     let top_both_threshold =
-        AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_top_mad);
+        AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_eff_top_mad);
     let bottom_both_threshold =
-        AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_bottom_mad);
+        AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_eff_bottom_mad);
 
     // 3. Classify each frame against the canonical session.
     let max_trim_us = ((u128::from(span_us) * AUTOTRIM_MAX_TRIM_PCT) / 100) as u64;
     let max_lead_ts_us = first_ts_us.saturating_add(max_trim_us);
     let min_trail_ts_us = duration_us.saturating_sub(max_trim_us);
 
+    let has_any_stable_border = top_band.has_stable() || bottom_band.has_stable();
     let mut frame_reasons = vec![TrimReason::None; frames.len()];
     for (k, frame) in frames.iter().enumerate() {
         let in_boundary_window =
@@ -581,29 +759,52 @@ pub fn detect_auto_trim(
             continue;
         }
 
-        let top_ref_mad = slice_mad(&frame.luma[..top_bytes], &ref_top);
-        let bottom_ref_mad = slice_mad(
-            &frame.luma[bottom_start..bottom_start + bottom_bytes],
-            &ref_bottom,
-        );
+        let eff_top_mad = top_band.effective_mad_against_ref(frame.luma);
+        let eff_bottom_mad = bottom_band.effective_mad_against_ref(frame.luma);
 
-        // Light<->dark content guard: intact static borders guarantee in-session content
-        // regardless of global luma shifts.
-        if borders_stable_in_session
-            && top_ref_mad <= AUTOTRIM_BORDER_STABLE_MAD
-            && bottom_ref_mad <= AUTOTRIM_BORDER_STABLE_MAD
-        {
-            continue;
-        }
+        let top_intact = top_band.has_stable() && eff_top_mad <= AUTOTRIM_BORDER_STABLE_MAD;
+        let bottom_intact =
+            bottom_band.has_stable() && eff_bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD;
+        let all_stable_intact = has_any_stable_border
+            && (!top_band.has_stable() || top_intact)
+            && (!bottom_band.has_stable() || bottom_intact);
+
+        let is_darkening = mean_lumas[k] < session_luma;
+        let brightness_proof_ok = if is_darkening {
+            (top_intact && top_band.proves_no_dimming_against_ref(frame.luma))
+                || (bottom_intact && bottom_band.proves_no_dimming_against_ref(frame.luma))
+        } else {
+            true
+        };
+        // Scoped light<->dark content guard: suppresses ONLY global dimming (`is_dimmed`),
+        // never short-circuiting `both_borders` or `single_border` (e.g. Dynamic Island pill
+        // expansion on a frosted top bar when the bottom bar is opaque).
+        let dimming_guard_holds = all_stable_intact && brightness_proof_ok;
 
         let luma_diff = (mean_lumas[k] - session_luma).abs();
-        let is_dimmed = luma_diff > dim_threshold;
+        let is_abs_dimmed = luma_diff > dim_threshold;
+        let is_dark_rel_dimmed = is_darkening
+            && luma_diff >= AUTOTRIM_DARK_REL_MIN_DIFF
+            && luma_diff >= 2.5 * session_luma_mad
+            && (luma_diff / session_luma.max(1.0)) >= AUTOTRIM_DARK_REL_DROP_FRAC;
+        let is_dimmed = !dimming_guard_holds && (is_abs_dimmed || is_dark_rel_dimmed);
+
         let both_borders =
-            top_ref_mad > top_both_threshold && bottom_ref_mad > bottom_both_threshold;
-        let single_border = (top_ref_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD
-            && session_top_mad <= AUTOTRIM_BORDER_STABLE_MAD)
-            || (bottom_ref_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD
-                && session_bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD);
+            eff_top_mad > top_both_threshold && eff_bottom_mad > bottom_both_threshold;
+
+        let frosted_top_pill_spike = if !top_band.has_stable() {
+            let top_pill_mad = slice_mad(
+                &frame.luma[..top_pill_bytes],
+                &top_band.ref_bytes[..top_pill_bytes],
+            );
+            top_pill_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD
+                && top_pill_mad > AUTOTRIM_BOTH_BORDERS_SCALE * session_top_pill_mad
+        } else {
+            false
+        };
+        let single_border = (top_band.has_stable() && eff_top_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD)
+            || (bottom_band.has_stable() && eff_bottom_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD)
+            || frosted_top_pill_spike;
 
         frame_reasons[k] = if is_dimmed {
             TrimReason::GlobalDimming
@@ -616,27 +817,41 @@ pub fn detect_auto_trim(
         };
     }
 
-    // 4. Compute consecutive pair metrics for diagnostics.
+    // 4. Compute consecutive pair metrics for diagnostics using the exact same stable border masks
+    //    and OLED brightness/glyph proof as Step 3.
     let mut pairs = Vec::with_capacity(frames.len() - 1);
     for i in 0..(frames.len() - 1) {
         let a = frames[i].luma;
         let b = frames[i + 1].luma;
         let central_mad = slice_mad(&a[central_start..central_end], &b[central_start..central_end]);
-        let top_mad = slice_mad(&a[..top_bytes], &b[..top_bytes]);
-        let bottom_mad = slice_mad(
-            &a[bottom_start..bottom_start + bottom_bytes],
-            &b[bottom_start..bottom_start + bottom_bytes],
-        );
+        let top_mad = top_band.effective_pair_mad(a, b);
+        let bottom_mad = bottom_band.effective_pair_mad(a, b);
         let luma_shift = mean_lumas[i + 1] - mean_lumas[i];
 
         let transition_in_out =
             (frame_reasons[i] != TrimReason::None) != (frame_reasons[i + 1] != TrimReason::None);
-        let borders_intact_pair = borders_stable_in_session
-            && top_mad <= AUTOTRIM_BORDER_STABLE_MAD
-            && bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD;
-        let sharp_pair_cut = !borders_intact_pair
-            && (luma_shift.abs() > dim_threshold
-                || (top_mad > top_both_threshold && bottom_mad > bottom_both_threshold));
+        let top_intact_pair = top_band.has_stable() && top_mad <= AUTOTRIM_BORDER_STABLE_MAD;
+        let bottom_intact_pair =
+            bottom_band.has_stable() && bottom_mad <= AUTOTRIM_BORDER_STABLE_MAD;
+        let all_stable_intact_pair = has_any_stable_border
+            && (!top_band.has_stable() || top_intact_pair)
+            && (!bottom_band.has_stable() || bottom_intact_pair);
+        let pair_brightness_proof_ok = if luma_shift < 0.0 {
+            (top_intact_pair && top_band.proves_no_dimming_for_pair(a, b))
+                || (bottom_intact_pair && bottom_band.proves_no_dimming_for_pair(a, b))
+        } else {
+            true
+        };
+        let borders_intact_pair = all_stable_intact_pair && pair_brightness_proof_ok;
+
+        let pair_luma_diff = luma_shift.abs();
+        let is_pair_abs_dim = pair_luma_diff > dim_threshold;
+        let is_pair_dark_rel_dim = luma_shift < 0.0
+            && pair_luma_diff >= AUTOTRIM_DARK_REL_MIN_DIFF
+            && pair_luma_diff >= 2.5 * session_luma_mad
+            && (pair_luma_diff / mean_lumas[i].max(1.0)) >= AUTOTRIM_DARK_REL_DROP_FRAC;
+        let sharp_pair_cut = (!borders_intact_pair && (is_pair_abs_dim || is_pair_dark_rel_dim))
+            || (top_mad > top_both_threshold && bottom_mad > bottom_both_threshold);
 
         pairs.push(ProbePairMetrics {
             t0_us: frames[i].timestamp_us,
@@ -3362,5 +3577,538 @@ mod tests {
         assert_eq!(res.crop.bottom(), (top_h + band_h) as u32);
         assert_eq!(res.top_stop_reason.unwrap().y, top_h as u32);
         assert_eq!(res.bottom_stop_reason.unwrap().y, (top_h + band_h - 1) as u32);
+    }
+
+    #[test]
+    fn auto_trim_sub_15pct_iphone_chrome_preserves_light_dark_scrolling() {
+        // Realistic 402x874 (1/3 iPhone 16 Pro) proportions:
+        // top 12% = 104 px, bottom 15% = 131 px, min_stable_rows = 8.
+        let layout = RoiHorizontalLayout::for_width(402).unwrap();
+        let w = layout.ds_width() as usize; // 90 px
+        let h = 874usize;
+        let timestamps_us: Vec<u64> = (0..12).map(|i| i as u64 * 800_000).collect();
+        let duration_us = 9_600_000u64;
+
+        // Subtest A: 9.5% opaque bottom tab bar (83 px < 131 px bottom 15% band) + 7% opaque
+        // top bar (61 px < 104 px top 12% band), with real scrolling textured content and dramatic
+        // dark hero (frames 0..2) / dark footer (frames 10..11) transitions (luma ~210 <-> ~20).
+        let top_bar_h = 61usize;
+        let tab_bar_h = 83usize; // 9.5% of 874
+        let light_page = make_textured_page(w, h + 1200);
+        let owned_tab: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let mut frame = vec![0u8; w * h];
+                let sy = i * 45;
+                let is_dark = i <= 1 || i >= 10;
+                for y in 0..h {
+                    let row = &mut frame[y * w..(y + 1) * w];
+                    if y < top_bar_h {
+                        row.fill(236);
+                    } else if y >= h - tab_bar_h {
+                        row.fill(232);
+                    } else if is_dark {
+                        for (x, px) in row.iter_mut().enumerate() {
+                            *px = if ((x + y + sy) % 9) < 3 { 40 } else { 14 };
+                        }
+                    } else {
+                        row.copy_from_slice(&light_page[(sy + y) * w..(sy + y + 1) * w]);
+                    }
+                }
+                frame
+            })
+            .collect();
+        let probe_tab: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_tab.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let res_tab = detect_auto_trim(layout, h as u32, &probe_tab, 0, duration_us).unwrap();
+        assert_eq!(res_tab.start_reason, TrimReason::None);
+        assert_eq!(res_tab.end_reason, TrimReason::None);
+        assert_eq!(res_tab.trim_start_us, 0);
+        assert_eq!(res_tab.trim_end_us, duration_us);
+        assert_eq!(res_tab.clean_start_idx, 0);
+        assert_eq!(res_tab.clean_end_idx, 12);
+        assert!(res_tab.pairs.iter().all(|p| !p.is_scene_cut));
+
+        // Subtest B: 3.9% Home Indicator safe-area bar (34 px < 131 px bottom 15% band) +
+        // realistic frosted top status bar (80/20 translucent glass varying continuously across
+        // scrolling cards so `!has_stable_top`), with dark hero/footer transitions -> bottom
+        // stable rows (34 >= min_stable_rows 8) still protect legitimate light<->dark scrolling!
+        let hi_bar_h = 34usize; // 3.9% of 874
+        let frosted_top_h = 48usize;
+        let pill_w = (w * 31) / 100;
+        let pill_x0 = (w - pill_w) / 2;
+        // Spread across [196..244] in mid_indices (i=3..=9 -> median 220, dev >= 18 on 6/7 frames)
+        // so even Dynamic Island rows have row_median_mad ~15.2 > 6.0 (`!has_stable_top`).
+        let frosted_glass_luma: [u8; 12] = [196, 196, 224, 196, 242, 202, 220, 244, 198, 238, 196, 196];
+        let owned_hi: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let mut frame = vec![0u8; w * h];
+                let sy = i * 45;
+                let is_dark = i <= 1 || i >= 10;
+                let glass_luma = frosted_glass_luma[i];
+                for y in 0..h {
+                    let row = &mut frame[y * w..(y + 1) * w];
+                    if y < frosted_top_h {
+                        row.fill(glass_luma);
+                        if (6..24).contains(&y) {
+                            row[pill_x0..pill_x0 + pill_w].fill(6);
+                        }
+                    } else if y >= h - hi_bar_h {
+                        row.fill(234);
+                    } else if is_dark {
+                        for (x, px) in row.iter_mut().enumerate() {
+                            *px = if ((x + y + sy) % 9) < 3 { 42 } else { 16 };
+                        }
+                    } else {
+                        row.copy_from_slice(&light_page[(sy + y) * w..(sy + y + 1) * w]);
+                    }
+                }
+                frame
+            })
+            .collect();
+        let probe_hi: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_hi.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let mid_indices_hi: Vec<usize> = (3..=9).collect();
+        let top_band_hi = StableBorderBand::analyze(
+            &probe_hi,
+            &mid_indices_hi,
+            0,
+            ((h as u64 * AUTOTRIM_TOP_BORDER_PCT) / 100) as usize,
+            w,
+            h,
+        );
+        let bottom_band_h_hi = ((h as u64 * AUTOTRIM_BOTTOM_BORDER_PCT) / 100) as usize;
+        let bottom_band_hi = StableBorderBand::analyze(
+            &probe_hi,
+            &mid_indices_hi,
+            h - bottom_band_h_hi,
+            bottom_band_h_hi,
+            w,
+            h,
+        );
+        assert!(
+            !top_band_hi.has_stable(),
+            "frosted top bar in Subtest B must exercise !has_stable_top"
+        );
+        assert!(
+            bottom_band_hi.has_stable(),
+            "3.9% Home Indicator bar must produce stable bottom rows"
+        );
+        let res_hi = detect_auto_trim(layout, h as u32, &probe_hi, 0, duration_us).unwrap();
+        assert_eq!(res_hi.start_reason, TrimReason::None);
+        assert_eq!(res_hi.end_reason, TrimReason::None);
+        assert_eq!(res_hi.trim_start_us, 0);
+        assert_eq!(res_hi.trim_end_us, duration_us);
+        assert!(res_hi.pairs.iter().all(|p| !p.is_scene_cut));
+    }
+
+    #[test]
+    fn auto_trim_oled_dark_mode_dimming_and_bright_glyph_guard() {
+        let layout = RoiHorizontalLayout::for_width(402).unwrap();
+        let w = layout.ds_width() as usize; // 90 px
+        let h = 400usize;
+        let top_h = 36usize;
+        let bot_h = 36usize;
+        let timestamps_us: Vec<u64> = (0..12).map(|i| i as u64 * 800_000).collect();
+        let duration_us = 9_600_000u64;
+
+        let light_page = make_textured_page(w, h + 1200);
+        let build_oled_frame = |frame_idx: usize,
+                                dark_content_base: Option<u8>,
+                                paint_glyphs: bool,
+                                glyph_luma: u8|
+         -> Vec<u8> {
+            let mut frame = vec![0u8; w * h];
+            let sy = frame_idx * 45;
+            // OLED pure-black top & bottom bars (luma = 0), optional 80 bright status-glyph pixels
+            // (10 rows x 8 cols >= min_glyph_pixels = 7) so even when dimmed by 55% the overall
+            // border MAD stays ~3.26 <= 6.0 (`top_intact == true`) while `glyph_mad = 132 > 6.0`.
+            if paint_glyphs {
+                for y in 10..20 {
+                    for x in 8..12 {
+                        frame[y * w + x] = glyph_luma;
+                    }
+                    for x in (w - 12)..(w - 8) {
+                        frame[y * w + x] = glyph_luma;
+                    }
+                }
+            }
+            for y in top_h..(h - bot_h) {
+                let row = &mut frame[y * w..(y + 1) * w];
+                if let Some(base) = dark_content_base {
+                    // Realistic dark-mode scrolling cards/text (varying between base and base + 36
+                    // so scrolling content rows inside the 12%/15% window have row MAD > 6.0).
+                    let doc_y = sy + y;
+                    let in_text = (doc_y % 18) < 9;
+                    for (x, px) in row.iter_mut().enumerate() {
+                        *px = if in_text && (((x + (doc_y / 18) * 13) % 7) < 3) {
+                            base.saturating_add(36)
+                        } else {
+                            base
+                        };
+                    }
+                } else {
+                    row.copy_from_slice(&light_page[(sy + y) * w..(sy + y + 1) * w]);
+                }
+            }
+            frame
+        };
+
+        // Case A: Pure-black OLED chrome (0 bright glyphs), dark-mode app (mean_luma ~26).
+        // Trailing Stop Recording scrim dims by 55% (luma_diff ~14 < 18, relative drop 55% >= 40%).
+        // Pure-black bar MUST NOT falsely veto dark-mode dimming!
+        let owned_pure_black: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let base = build_oled_frame(i, Some(22), false, 0);
+                if i >= 10 {
+                    base.into_iter().map(|v| (u16::from(v) * 45 / 100) as u8).collect()
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let probe_a: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_pure_black.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let res_a = detect_auto_trim(layout, h as u32, &probe_a, 0, duration_us).unwrap();
+        assert_eq!(res_a.start_reason, TrimReason::None);
+        assert_eq!(res_a.end_reason, TrimReason::GlobalDimming);
+        assert!(res_a.trim_end_us < timestamps_us[10]);
+        assert!(res_a.pairs[9].is_scene_cut);
+        assert!(!res_a.pairs[4].is_scene_cut);
+
+        // Case B: OLED near-black chrome WITH bright status-bar glyphs (luma = 240, row mean < 24)
+        // that ALSO dim under the Stop Recording scrim (240 -> 108, glyph_mad = 132 > 6.0).
+        // Must trim cleanly as GlobalDimming!
+        let owned_dimmed_glyphs: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let base = build_oled_frame(i, Some(22), true, 240);
+                if i >= 10 {
+                    base.into_iter().map(|v| (u16::from(v) * 45 / 100) as u8).collect()
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let probe_b: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_dimmed_glyphs.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let mid_indices_oled: Vec<usize> = (3..=9).collect();
+        let top_band_b = StableBorderBand::analyze(
+            &probe_b,
+            &mid_indices_oled,
+            0,
+            ((h as u64 * AUTOTRIM_TOP_BORDER_PCT) / 100) as usize,
+            w,
+            h,
+        );
+        assert!(top_band_b.has_stable());
+        assert!(
+            top_band_b.effective_mad_against_ref(probe_b[10].luma) <= AUTOTRIM_BORDER_STABLE_MAD,
+            "overall OLED border MAD must stay <= 6.0 so bright-glyph proof is the sole discriminator"
+        );
+        assert!(
+            !top_band_b.proves_no_dimming_against_ref(probe_b[10].luma),
+            "dimmed bright glyphs must reject the no-dimming proof"
+        );
+        let res_b = detect_auto_trim(layout, h as u32, &probe_b, 0, duration_us).unwrap();
+        assert_eq!(res_b.end_reason, TrimReason::GlobalDimming);
+        assert!(res_b.trim_end_us < timestamps_us[10]);
+        assert!(res_b.pairs[9].is_scene_cut);
+
+        // Case C: OLED dark-mode light<->dark scrolling negative guardrail!
+        // Near-black chrome with bright status glyphs (luma = 240) staying UN-DIMMED while
+        // scrolling content shifts from a bright textured card (~185) to a pitch-black card (~10).
+        // Bright glyphs prove no dimming scrim occurred -> MUST NOT falsely trim!
+        let owned_guard: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                if i >= 10 {
+                    build_oled_frame(i, Some(4), true, 240)
+                } else {
+                    build_oled_frame(i, None, true, 240)
+                }
+            })
+            .collect();
+        let probe_c: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_guard.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let top_band_c = StableBorderBand::analyze(
+            &probe_c,
+            &mid_indices_oled,
+            0,
+            ((h as u64 * AUTOTRIM_TOP_BORDER_PCT) / 100) as usize,
+            w,
+            h,
+        );
+        assert!(top_band_c.has_stable());
+        assert!(
+            top_band_c.proves_no_dimming_against_ref(probe_c[10].luma),
+            "un-dimmed bright glyphs must satisfy the OLED no-dimming proof"
+        );
+        let res_c = detect_auto_trim(layout, h as u32, &probe_c, 0, duration_us).unwrap();
+        assert_eq!(res_c.start_reason, TrimReason::None);
+        assert_eq!(res_c.end_reason, TrimReason::None);
+        assert_eq!(res_c.trim_start_us, 0);
+        assert_eq!(res_c.trim_end_us, duration_us);
+        assert!(res_c.pairs.iter().all(|p| !p.is_scene_cut));
+    }
+
+    #[test]
+    fn auto_trim_short_video_animated_dark_mode_stop_recording_ramp() {
+        // Short ~3.0 s OLED dark-mode recording sampled at 150 ms intervals (20 frames).
+        // Clean dark-mode scrolling through t = 2.25 s, then a 0.5 s animated Stop Recording
+        // fade + bottom sheet ramp starting at t = 2.35 s (frames 16..19 at 2.40s..2.85s).
+        let layout = RoiHorizontalLayout::for_width(402).unwrap();
+        let w = layout.ds_width() as usize;
+        let h = 400usize;
+        let top_h = 36usize;
+        let bot_h = 36usize;
+        let duration_us = 3_000_000u64;
+        let anim_start_us = 2_350_000u64;
+        let timestamps_us: Vec<u64> = (0..20).map(|i| i as u64 * 150_000).collect();
+
+        let owned: Vec<Vec<u8>> = timestamps_us
+            .iter()
+            .enumerate()
+            .map(|(i, &ts)| {
+                let mut frame = vec![0u8; w * h];
+                // Near-black OLED top/bottom bars with crisp white glyphs (luma = 230).
+                for y in 8..22 {
+                    for x in 8..14 {
+                        frame[y * w + x] = 230;
+                    }
+                    for x in (w - 14)..(w - 8) {
+                        frame[y * w + x] = 230;
+                    }
+                }
+                for y in top_h..(h - bot_h) {
+                    let row = &mut frame[y * w..(y + 1) * w];
+                    for (x, px) in row.iter_mut().enumerate() {
+                        *px = 30 + (((x + y + i * 11) % 8) as u8);
+                    }
+                }
+
+                if ts >= anim_start_us {
+                    // Realistic iOS ease-out / spring 0.5 s Stop Recording fade + sheet ramp:
+                    // progress = 1 - (1 - t_frac)^3 reaches ~78% by t_frac = 0.40 (2.55s).
+                    let t_frac = ((ts - anim_start_us) as f32 / 500_000.0).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t_frac).powi(3);
+                    let dim_factor = 1.0 - 0.62 * eased;
+                    for px in &mut frame {
+                        *px = (f32::from(*px) * dim_factor).round() as u8;
+                    }
+                    // Sliding dark-mode "Stop Recording" modal sheet rises from the bottom edge.
+                    let sheet_h = ((h as f32 * 0.22) * eased).round() as usize;
+                    for y in (h - sheet_h)..h {
+                        frame[y * w..(y + 1) * w].fill(10);
+                    }
+                }
+                frame
+            })
+            .collect();
+        let probe: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let res = detect_auto_trim(layout, h as u32, &probe, 0, duration_us).unwrap();
+        assert_eq!(res.start_reason, TrimReason::None);
+        assert_eq!(res.trim_start_us, 0);
+        assert_eq!(res.end_reason, TrimReason::GlobalDimming);
+        assert!(
+            res.trim_end_us < anim_start_us,
+            "expected trim_end_us ({}) strictly before 0.5s animation start ({anim_start_us})",
+            res.trim_end_us
+        );
+    }
+
+    #[test]
+    fn auto_trim_dynamic_island_stop_expansion_light_and_hybrid_frosted_top() {
+        let layout = RoiHorizontalLayout::for_width(402).unwrap();
+        let w = layout.ds_width() as usize; // 90 px
+        let h = 400usize;
+        let top_h = 40usize;
+        let bot_h = 40usize;
+        let pill_h = ((h as u64 * AUTOTRIM_TOP_PILL_PCT) / 100) as usize; // 24 px
+        let timestamps_us: Vec<u64> = (0..12).map(|i| i as u64 * 800_000).collect();
+        let duration_us = 9_600_000u64;
+        let page = make_textured_page(w, 2400);
+
+        // Subtest A: Light opaque top header + opaque bottom tab bar, NO full-screen dimming.
+        // Trailing frames 10..11 expand the black Dynamic Island Stop pill across the top header.
+        let owned_light: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let mut frame = render_frame_with_opaque_chrome(&page, w, h, i * 45, top_h, bot_h);
+                for y in 0..top_h {
+                    frame[y * w..(y + 1) * w].fill(238);
+                }
+                for y in (h - bot_h)..h {
+                    frame[y * w..(y + 1) * w].fill(232);
+                }
+                if i >= 10 {
+                    // Expanded black Dynamic Island Stop pill covering ~60% of top header.
+                    for y in 2..(top_h - 4) {
+                        for x in (w / 5)..(w * 4 / 5) {
+                            frame[y * w + x] = 8;
+                        }
+                    }
+                }
+                frame
+            })
+            .collect();
+        let probe_light: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_light.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let res_light = detect_auto_trim(layout, h as u32, &probe_light, 0, duration_us).unwrap();
+        assert_eq!(res_light.start_reason, TrimReason::None);
+        assert_eq!(res_light.end_reason, TrimReason::BorderChange);
+        assert!(res_light.trim_end_us < timestamps_us[10]);
+        assert!(res_light.pairs[9].is_scene_cut);
+
+        // Subtest B: Frosted shifting top header (!has_stable_top) paired with an OPAQUE
+        // static bottom tab bar (has_stable_bottom), NO full-screen dimming!
+        // Explicitly verifies that `dimming_guard_holds` from the intact opaque bottom bar
+        // does NOT short-circuit `top_pill_mad` Dynamic Island Stop expansion!
+        // mid_indices (i=3..=9): [210, 234, 212, 222, 236, 210, 232] -> median 222, median MAD 12.0 > 6.0.
+        let frosted_tints: [u8; 12] = [210, 232, 212, 210, 234, 212, 222, 236, 210, 232, 218, 220];
+        let owned_hybrid: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let mut frame = render_frame_with_opaque_chrome(&page, w, h, i * 45, top_h, bot_h);
+                // Shifting frosted top bar (row median MAD = 12.0 > 6.0 -> !has_stable_top, while
+                // session_top_pill_mad = 12.0 so expanded pill MAD ~132 > 32 and > 3 * 12.0).
+                for y in 0..top_h {
+                    frame[y * w..(y + 1) * w].fill(frosted_tints[i]);
+                }
+                // Intact opaque light bottom tab bar (has_stable_bottom == true!).
+                for y in (h - bot_h)..h {
+                    frame[y * w..(y + 1) * w].fill(232);
+                }
+                if i >= 10 {
+                    // Expanded black Dynamic Island Stop pill in top 6% band (0..pill_h).
+                    for y in 2..pill_h {
+                        for x in (w / 6)..(w * 5 / 6) {
+                            frame[y * w + x] = 6;
+                        }
+                    }
+                }
+                frame
+            })
+            .collect();
+        let probe_hybrid: Vec<ProbeLumaFrame<'_>> = timestamps_us
+            .iter()
+            .zip(owned_hybrid.iter())
+            .map(|(&ts, buf)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let mid_indices_hybrid: Vec<usize> = (3..=9).collect();
+        let top_band_h = ((h as u64 * AUTOTRIM_TOP_BORDER_PCT) / 100) as usize;
+        let bot_band_h = ((h as u64 * AUTOTRIM_BOTTOM_BORDER_PCT) / 100) as usize;
+        let top_band_hybrid =
+            StableBorderBand::analyze(&probe_hybrid, &mid_indices_hybrid, 0, top_band_h, w, h);
+        let bottom_band_hybrid = StableBorderBand::analyze(
+            &probe_hybrid,
+            &mid_indices_hybrid,
+            h - bot_band_h,
+            bot_band_h,
+            w,
+            h,
+        );
+        assert!(
+            !top_band_hybrid.has_stable(),
+            "frosted top bar must exercise !has_stable_top so frosted_top_pill_spike is tested"
+        );
+        assert!(
+            bottom_band_hybrid.has_stable(),
+            "opaque bottom tab bar must be stable so dimming_guard_holds is active"
+        );
+        let res_hybrid = detect_auto_trim(layout, h as u32, &probe_hybrid, 0, duration_us).unwrap();
+        assert_eq!(res_hybrid.start_reason, TrimReason::None);
+        assert_eq!(res_hybrid.end_reason, TrimReason::BorderChange);
+        assert!(res_hybrid.trim_end_us < timestamps_us[10]);
+        assert!(res_hybrid.pairs[9].is_scene_cut);
+    }
+
+    #[test]
+    fn auto_trim_handles_1x1_extreme_dimensions_without_panic() {
+        let layout = RoiHorizontalLayout::for_width(1).unwrap();
+        assert_eq!(layout.ds_width(), 1);
+
+        let bright = [200u8];
+        let dark = [30u8];
+        let clean_probe = [
+            ProbeLumaFrame {
+                timestamp_us: 0,
+                luma: &bright,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 1_000_000,
+                luma: &bright,
+            },
+        ];
+        let clean_res = detect_auto_trim(layout, 1, &clean_probe, 0, 2_000_000).unwrap();
+        assert_eq!(clean_res.trim_start_us, 0);
+        assert_eq!(clean_res.trim_end_us, 2_000_000);
+        assert_eq!(clean_res.start_reason, TrimReason::None);
+        assert_eq!(clean_res.end_reason, TrimReason::None);
+
+        let dimmed_probe = [
+            ProbeLumaFrame {
+                timestamp_us: 0,
+                luma: &bright,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 1_200_000,
+                luma: &bright,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 2_400_000,
+                luma: &bright,
+            },
+            ProbeLumaFrame {
+                timestamp_us: 3_800_000,
+                luma: &dark,
+            },
+        ];
+        let dimmed_res = detect_auto_trim(layout, 1, &dimmed_probe, 0, 4_000_000).unwrap();
+        assert_eq!(dimmed_res.end_reason, TrimReason::GlobalDimming);
+        assert!(dimmed_res.trim_end_us < 3_800_000);
+        assert!(dimmed_res.clean_end_idx - dimmed_res.clean_start_idx >= 2);
     }
 }
