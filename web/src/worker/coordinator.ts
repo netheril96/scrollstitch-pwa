@@ -32,6 +32,7 @@ export interface WorkerPipelineLike {
     requestId: number,
     trimStartSec: number,
     trimEndSec: number,
+    collapsingBars: boolean,
     isCancelled: () => boolean,
   ): Promise<ReprobeTrimResultEvent>;
   previewTrimFrame(timestampSec: number): Promise<PreviewFrame>;
@@ -299,6 +300,7 @@ export class WorkerCoordinator {
           req.requestId,
           req.trimStartSec,
           req.trimEndSec,
+          req.collapsingBars,
           reprobeCancelled,
         );
         if (reprobeCancelled()) {

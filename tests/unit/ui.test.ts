@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildDiagnosticBundle } from '../../web/src/debug.ts';
 import {
   ERROR_CODES,
+  type CollapsingEnvelopeTelemetry,
   type EncodeCompleteEvent,
   type FrameTraceSample,
   type ProbeResultEvent,
@@ -1373,12 +1374,14 @@ describe('UiSessionController headless state & race tests', () => {
       requestId: id1,
       trimStartSec: 0.6,
       trimEndSec: 3.0,
+      collapsingBars: false,
     });
     expect(req2).toEqual({
       type: 'reprobeTrimRange',
       requestId: id2,
       trimStartSec: 1.0,
       trimEndSec: 3.2,
+      collapsingBars: false,
     });
 
     // Stale result #1 dropped -> isReprobing remains true, probeResult unchanged.
@@ -1387,8 +1390,12 @@ describe('UiSessionController headless state & race tests', () => {
       requestId: id1,
       trimStartSec: 0.6,
       trimEndSec: 3.0,
+      collapsingBars: false,
       autoCropTop: 99,
       autoCropBottom: 190,
+      baseCropTop: 99,
+      baseCropBottom: 190,
+      envelopeExpanded: false,
       movingPairs: 3,
       totalPairs: 4,
       chromeTopStopReason: null,
@@ -1430,8 +1437,12 @@ describe('UiSessionController headless state & race tests', () => {
       requestId: id2,
       trimStartSec: 1.0,
       trimEndSec: 3.2,
+      collapsingBars: false,
       autoCropTop: 44,
       autoCropBottom: 204,
+      baseCropTop: 44,
+      baseCropBottom: 204,
+      envelopeExpanded: false,
       movingPairs: 9,
       totalPairs: 12,
       chromeTopStopReason: topStop,
@@ -1462,8 +1473,12 @@ describe('UiSessionController headless state & race tests', () => {
       requestId: id3,
       trimStartSec: 3.2,
       trimEndSec: 3.6,
+      collapsingBars: false,
       autoCropTop: 0,
       autoCropBottom: 240,
+      baseCropTop: 0,
+      baseCropBottom: 240,
+      envelopeExpanded: false,
       movingPairs: 0,
       totalPairs: 5,
       chromeTopStopReason: null,
@@ -1527,8 +1542,12 @@ describe('UiSessionController headless state & race tests', () => {
       requestId: id5,
       trimStartSec: 1.0,
       trimEndSec: 3.2,
+      collapsingBars: false,
       autoCropTop: 10,
       autoCropBottom: 230,
+      baseCropTop: 10,
+      baseCropBottom: 230,
+      envelopeExpanded: false,
       movingPairs: 2,
       totalPairs: 2,
       chromeTopStopReason: null,
@@ -1828,8 +1847,12 @@ describe('UiSessionController headless state & race tests', () => {
         requestId: 1,
         trimStartSec: 0.4,
         trimEndSec: 3.0,
+        collapsingBars: false,
         autoCropTop: 48,
         autoCropBottom: 200,
+        baseCropTop: 48,
+        baseCropBottom: 200,
+        envelopeExpanded: false,
         movingPairs: 7,
         totalPairs: 10,
         chromeTopStopReason: null,
@@ -1852,8 +1875,12 @@ describe('UiSessionController headless state & race tests', () => {
         requestId: 2,
         trimStartSec: 2.8,
         trimEndSec: 3.0,
+        collapsingBars: false,
         autoCropTop: 0,
         autoCropBottom: 240,
+        baseCropTop: 0,
+        baseCropBottom: 240,
+        envelopeExpanded: false,
         movingPairs: 0,
         totalPairs: 4,
         chromeTopStopReason: null,
@@ -1934,6 +1961,592 @@ describe('UiSessionController headless state & race tests', () => {
       editor.setReprobing(false);
 
       editor.clear();
+    } finally {
+      vi.useRealTimers();
+      if (hadDocument) {
+        g.document = prevDocument;
+      } else {
+        delete g.document;
+      }
+    }
+  });
+
+  it('manages opt-in collapsingBars single source of truth in UiSessionController (defaults, toggle ON/OFF, reopenCropEditor preservation, stationary/error clearing, and resets)', async () => {
+    const workers: FakeWorker[] = [];
+    const reprobeCallbacks: ReprobeTrimResultEvent[] = [];
+
+    const controller = new UiSessionController({
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+      loadOutputFile: async (_jobId, _fn, name, mime) =>
+        new File([new Uint8Array([1, 2, 3])], name, { type: mime }),
+      callbacks: {
+        onTrimReprobeResult: (ev) => reprobeCallbacks.push(ev),
+      },
+    });
+
+    // 1. Default OFF on fresh controller; setCollapsingBars outside review is a no-op.
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+    controller.setCollapsingBars(true, 0, 2.0);
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(workers).toHaveLength(0);
+
+    // 2. Start probe -> review starts with collapsingBars=false, collapsingEnvelope=null.
+    controller.startProbe(new File([new Uint8Array([1])], 'safari.mov'));
+    const w1 = workers[0]!;
+    w1.emit({ type: 'ready' });
+    w1.emit({
+      ...makeProbeEvent(),
+      height: 874,
+      width: 402,
+      autoCropTop: 56,
+      autoCropBottom: 874,
+      durationSec: 4.0,
+      autoTrimStartSec: 0,
+      autoTrimEndSec: 4.0,
+    });
+    expect(controller.getSnapshot().view).toBe('review');
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+
+    // 3. Toggle ON immediately sends reprobeTrimRange with collapsingBars: true.
+    w1.posted.length = 0;
+    controller.setCollapsingBars(true, 0.2, 3.8);
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+    expect(controller.getSnapshot().isReprobing).toBe(true);
+    expect(w1.posted).toHaveLength(1);
+    const reqOn = w1.posted[0]!;
+    expect(reqOn.type).toBe('reprobeTrimRange');
+    if (reqOn.type !== 'reprobeTrimRange') throw new Error('expected reprobeTrimRange');
+    expect(reqOn).toEqual({
+      type: 'reprobeTrimRange',
+      requestId: reqOn.requestId,
+      trimStartSec: 0.2,
+      trimEndSec: 3.8,
+      collapsingBars: true,
+    });
+
+    // Moving result with expanded envelope populates probeResult and collapsingEnvelope.
+    w1.emit({
+      type: 'reprobeTrimResult',
+      requestId: reqOn.requestId,
+      trimStartSec: 0.2,
+      trimEndSec: 3.8,
+      collapsingBars: true,
+      autoCropTop: 104,
+      autoCropBottom: 790,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      envelopeExpanded: true,
+      movingPairs: 10,
+      totalPairs: 12,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
+    });
+    const snapExpanded = controller.getSnapshot();
+    expect(snapExpanded.isReprobing).toBe(false);
+    expect(snapExpanded.collapsingBars).toBe(true);
+    expect(snapExpanded.collapsingEnvelope).toEqual({
+      enabled: true,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      expanded: true,
+    });
+    expect(snapExpanded.probeResult?.autoCropTop).toBe(104);
+    expect(snapExpanded.probeResult?.autoCropBottom).toBe(790);
+
+    // Subsequent trim drag reprobe preserves collapsingBars: true.
+    w1.posted.length = 0;
+    controller.requestTrimReprobe(0.5, 3.5);
+    const reqDrag = w1.posted[0]!;
+    expect(reqDrag).toMatchObject({
+      type: 'reprobeTrimRange',
+      trimStartSec: 0.5,
+      trimEndSec: 3.5,
+      collapsingBars: true,
+    });
+    if (reqDrag.type !== 'reprobeTrimRange') throw new Error('expected reprobeTrimRange');
+    w1.emit({
+      type: 'reprobeTrimResult',
+      requestId: reqDrag.requestId,
+      trimStartSec: 0.5,
+      trimEndSec: 3.5,
+      collapsingBars: true,
+      autoCropTop: 104,
+      autoCropBottom: 790,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      envelopeExpanded: true,
+      movingPairs: 8,
+      totalPairs: 10,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
+    });
+
+    // 4. Preserve collapsingBars & collapsingEnvelope across stitch -> result -> reopenCropEditor()!
+    controller.startStitch({
+      cropTop: 104,
+      cropBottom: 790,
+      trimStartSec: 0.5,
+      trimEndSec: 3.5,
+    });
+    w1.emit(makeStitchEvent(402, 2400));
+    w1.emit(makeEncodeEvent(1, 'image/png', 402, 2400));
+    await flushMicrotasks();
+    expect(controller.getSnapshot().view).toBe('result');
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    expect(controller.getSnapshot().collapsingEnvelope).toEqual({
+      enabled: true,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      expanded: true,
+    });
+
+    controller.reopenCropEditor();
+    expect(controller.getSnapshot().view).toBe('review');
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    expect(controller.getSnapshot().collapsingEnvelope).toEqual({
+      enabled: true,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      expanded: true,
+    });
+
+    // 5. Stationary result (movingPairs === 0) clears collapsingEnvelope to null while preserving collapsingBars=true!
+    w1.posted.length = 0;
+    controller.requestTrimReprobe(3.5, 3.9);
+    const reqStat = w1.posted[0]!;
+    if (reqStat.type !== 'reprobeTrimRange') throw new Error('expected reprobeTrimRange');
+    w1.emit({
+      type: 'reprobeTrimResult',
+      requestId: reqStat.requestId,
+      trimStartSec: 3.5,
+      trimEndSec: 3.9,
+      collapsingBars: true,
+      autoCropTop: 0,
+      autoCropBottom: 874,
+      baseCropTop: 0,
+      baseCropBottom: 874,
+      envelopeExpanded: false,
+      movingPairs: 0,
+      totalPairs: 5,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 0,
+      },
+    });
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+
+    // Restore expanded envelope, then verify 'reprobe' error clears isReprobing & collapsingEnvelope while preserving checkbox!
+    w1.posted.length = 0;
+    controller.setCollapsingBars(true, 0.2, 3.8);
+    const reqBeforeErr = w1.posted[0]!;
+    if (reqBeforeErr.type !== 'reprobeTrimRange') throw new Error('expected reprobeTrimRange');
+    w1.emit({
+      type: 'reprobeTrimResult',
+      requestId: reqBeforeErr.requestId,
+      trimStartSec: 0.2,
+      trimEndSec: 3.8,
+      collapsingBars: true,
+      autoCropTop: 104,
+      autoCropBottom: 790,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      envelopeExpanded: true,
+      movingPairs: 9,
+      totalPairs: 10,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
+    });
+    expect(controller.getSnapshot().collapsingEnvelope?.expanded).toBe(true);
+
+    w1.posted.length = 0;
+    controller.requestTrimReprobe(0.2, 0.21);
+    const reqErr = w1.posted[0]!;
+    if (reqErr.type !== 'reprobeTrimRange') throw new Error('expected reprobeTrimRange');
+    w1.emit({
+      type: 'error',
+      code: 'INSUFFICIENT_FRAMES_IN_TRIM_RANGE',
+      message: 'too narrow',
+      stage: 'reprobe',
+      requestId: reqErr.requestId,
+    });
+    expect(controller.getSnapshot().isReprobing).toBe(false);
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+    expect(controller.getSnapshot().errorMessage).toContain('too narrow');
+
+    // 6. Toggle OFF immediately clears collapsingEnvelope and dispatches collapsingBars: false.
+    w1.posted.length = 0;
+    controller.setCollapsingBars(false, 0.2, 3.8);
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+    const reqOff = w1.posted[0]!;
+    if (reqOff.type !== 'reprobeTrimRange') throw new Error('expected reprobeTrimRange');
+    expect(reqOff.collapsingBars).toBe(false);
+    w1.emit({
+      type: 'reprobeTrimResult',
+      requestId: reqOff.requestId,
+      trimStartSec: 0.2,
+      trimEndSec: 3.8,
+      collapsingBars: false,
+      autoCropTop: 56,
+      autoCropBottom: 874,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      envelopeExpanded: false,
+      movingPairs: 9,
+      totalPairs: 10,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
+    });
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+    expect(controller.getSnapshot().probeResult?.autoCropTop).toBe(56);
+
+    // 7. Reset on startProbe (new video), resetToPicker, resetBrokenWorker, and dispose.
+    controller.setCollapsingBars(true, 0.2, 3.8);
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    controller.startProbe(new File([new Uint8Array([2])], 'second.mov'));
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+
+    w1.emit(makeProbeEvent());
+    controller.setCollapsingBars(true, 0, 2.0);
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    controller.resetToPicker();
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+
+    // resetBrokenWorker via worker error event resets collapsingBars & collapsingEnvelope.
+    controller.startProbe(new File([new Uint8Array([3])], 'third.mov'));
+    w1.emit(makeProbeEvent());
+    controller.setCollapsingBars(true, 0, 2.0);
+    w1.emitError('worker crashed');
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+
+    // dispose resets collapsingBars & collapsingEnvelope.
+    controller.setCollapsingBars(true, 0, 2.0);
+    expect(controller.getSnapshot().collapsingBars).toBe(true);
+    controller.dispose();
+    expect(controller.getSnapshot().collapsingBars).toBe(false);
+    expect(controller.getSnapshot().collapsingEnvelope).toBeNull();
+    expect(reprobeCallbacks.length).toBeGreaterThan(0);
+  });
+
+  it('wires CropEditor collapsing-bars-toggle checkbox, clears pending debounce timers on toggle, and manages collapsing-envelope-note badge visibility', async () => {
+    interface FakeEditorEl {
+      readonly tagName: string;
+      className: string;
+      readonly dataset: Record<string, string>;
+      readonly style: Record<string, string>;
+      readonly classList: {
+        add: (...names: string[]) => void;
+        remove: (...names: string[]) => void;
+        toggle: (name: string, force?: boolean) => boolean;
+        contains: (name: string) => boolean;
+      };
+      type: string;
+      checked: boolean;
+      min: string;
+      max: string;
+      step: string;
+      value: string;
+      width: number;
+      height: number;
+      textContent: string;
+      readonly children: FakeEditorEl[];
+      append: (...nodes: FakeEditorEl[]) => void;
+      addEventListener: (ev: string, fn: () => void) => void;
+      dispatch: (ev: string) => void;
+      getContext: () => null;
+    }
+
+    const allCreated: FakeEditorEl[] = [];
+    const createFakeEditorEl = (tag: string): FakeEditorEl => {
+      const classes = new Set<string>();
+      const listeners = new Map<string, Array<() => void>>();
+      const children: FakeEditorEl[] = [];
+      let text = '';
+      const el: FakeEditorEl = {
+        tagName: tag.toUpperCase(),
+        get className() {
+          return Array.from(classes).join(' ');
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const part of v.split(/\s+/u)) {
+            if (part) classes.add(part);
+          }
+        },
+        dataset: {},
+        style: {},
+        classList: {
+          add: (...names: string[]) => {
+            for (const n of names) classes.add(n);
+          },
+          remove: (...names: string[]) => {
+            for (const n of names) classes.delete(n);
+          },
+          toggle: (name: string, force?: boolean) => {
+            const shouldHave = force !== undefined ? force : !classes.has(name);
+            if (shouldHave) {
+              classes.add(name);
+            } else {
+              classes.delete(name);
+            }
+            return shouldHave;
+          },
+          contains: (name: string) => classes.has(name),
+        },
+        type: '',
+        checked: false,
+        min: '',
+        max: '',
+        step: '',
+        value: '',
+        width: 0,
+        height: 0,
+        get textContent() {
+          return text;
+        },
+        set textContent(v: string) {
+          text = v;
+        },
+        children,
+        append: (...nodes: FakeEditorEl[]) => {
+          children.push(...nodes);
+        },
+        addEventListener: (ev: string, fn: () => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        dispatch: (ev: string) => {
+          for (const fn of listeners.get(ev) ?? []) {
+            fn();
+          }
+        },
+        getContext: () => null,
+      };
+      allCreated.push(el);
+      return el;
+    };
+
+    const findByTestId = (id: string): FakeEditorEl => {
+      const found = allCreated.find((e) => e.dataset.testid === id);
+      expect(found, `expected element with data-testid="${id}"`).toBeDefined();
+      return found!;
+    };
+
+    const cropEditorModulePath = '../../web/src/ui/crop-editor.ts';
+    const mod = (await import(cropEditorModulePath)) as {
+      CropEditor: new (callbacks: {
+        readonly onRequestTrimPreview: (timestampSec: number) => void;
+        readonly onRequestTrimReprobe?: (trimStartSec: number, trimEndSec: number) => void;
+        readonly onCollapsingBarsChange?: (
+          enabled: boolean,
+          trimStartSec: number,
+          trimEndSec: number,
+        ) => void;
+      }) => {
+        readonly element: FakeEditorEl;
+        setSource: (source: ProbeResultEvent) => void;
+        setCollapsingBars: (
+          enabled: boolean,
+          envelope: CollapsingEnvelopeTelemetry | null,
+        ) => void;
+        applyReprobeResult: (event: ReprobeTrimResultEvent) => void;
+        getValues: () => {
+          readonly cropTop: number;
+          readonly cropBottom: number;
+          readonly trimStartSec: number;
+          readonly trimEndSec: number;
+        };
+        clear: () => void;
+      };
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const hadDocument = Object.prototype.hasOwnProperty.call(g, 'document');
+    const prevDocument = g.document;
+
+    vi.useFakeTimers();
+    g.document = {
+      createElement: (tag: string) => createFakeEditorEl(tag),
+    };
+
+    try {
+      const previewCalls: number[] = [];
+      const reprobeCalls: Array<{ readonly start: number; readonly end: number }> = [];
+      const toggleCalls: Array<{
+        readonly enabled: boolean;
+        readonly start: number;
+        readonly end: number;
+      }> = [];
+
+      const editor = new mod.CropEditor({
+        onRequestTrimPreview: (ts) => previewCalls.push(ts),
+        onRequestTrimReprobe: (start, end) => reprobeCalls.push({ start, end }),
+        onCollapsingBarsChange: (enabled, start, end) =>
+          toggleCalls.push({ enabled, start, end }),
+      });
+
+      const source: ProbeResultEvent = {
+        ...makeProbeEvent(),
+        width: 402,
+        height: 874,
+        durationSec: 4.0,
+        firstTimestampSec: 0,
+        autoCropTop: 56,
+        autoCropBottom: 874,
+        autoTrimStartSec: 0,
+        autoTrimEndSec: 4.0,
+      };
+      editor.setSource(source);
+
+      const toggleInput = findByTestId('collapsing-bars-toggle');
+      const envelopeNoteEl = findByTestId('collapsing-envelope-note');
+      const trimStartInput = findByTestId('trim-start-input');
+      const badgesRowEl = editor.element.children[1]!;
+
+      // 1. Default unchecked, envelope note & badges row hidden.
+      expect(toggleInput.type).toBe('checkbox');
+      expect(toggleInput.checked).toBe(false);
+      expect(envelopeNoteEl.classList.contains('hidden')).toBe(true);
+      expect(badgesRowEl.classList.contains('hidden')).toBe(true);
+
+      // 2. Drag trim slider (arming debounce timers), then check collapsing-bars-toggle ->
+      //    clears pending preview/reprobe timers and dispatches onCollapsingBarsChange immediately!
+      trimStartInput.value = '0.5';
+      trimStartInput.dispatch('input');
+      toggleInput.checked = true;
+      toggleInput.dispatch('change');
+
+      expect(toggleCalls).toEqual([{ enabled: true, start: 0.5, end: 4.0 }]);
+      vi.advanceTimersByTime(1000);
+      expect(previewCalls).toEqual([]);
+      expect(reprobeCalls).toEqual([]);
+
+      // 3. Apply expanded reprobe result + sync setCollapsingBars -> Preference B slider snap & envelope note visible!
+      editor.applyReprobeResult({
+        type: 'reprobeTrimResult',
+        requestId: 1,
+        trimStartSec: 0.5,
+        trimEndSec: 4.0,
+        collapsingBars: true,
+        autoCropTop: 104,
+        autoCropBottom: 790,
+        baseCropTop: 56,
+        baseCropBottom: 874,
+        envelopeExpanded: true,
+        movingPairs: 10,
+        totalPairs: 12,
+        chromeTopStopReason: null,
+        chromeBottomStopReason: null,
+        staticBackground: {
+          detected: false,
+          coverageFraction: 0,
+          bgSpatialStd: 0,
+          foregroundFraction: 1,
+        },
+      });
+      editor.setCollapsingBars(true, {
+        enabled: true,
+        baseCropTop: 56,
+        baseCropBottom: 874,
+        expanded: true,
+      });
+      expect(editor.getValues().cropTop).toBe(104);
+      expect(editor.getValues().cropBottom).toBe(790);
+      expect(envelopeNoteEl.classList.contains('hidden')).toBe(false);
+      expect(envelopeNoteEl.textContent).toBe(
+        'Collapsing bars detected — safe envelope [104..790]',
+      );
+      expect(badgesRowEl.classList.contains('hidden')).toBe(false);
+
+      // 4. Re-calling setSource (as on reopenCropEditor) preserves the envelope note cleanly!
+      editor.setSource({
+        ...source,
+        autoCropTop: 104,
+        autoCropBottom: 790,
+      });
+      expect(toggleInput.checked).toBe(true);
+      expect(envelopeNoteEl.classList.contains('hidden')).toBe(false);
+      expect(envelopeNoteEl.textContent).toBe(
+        'Collapsing bars detected — safe envelope [104..790]',
+      );
+
+      // 5. Non-expanded envelope hides the note and collapses badgesRowEl.
+      editor.setCollapsingBars(true, {
+        enabled: true,
+        baseCropTop: 56,
+        baseCropBottom: 874,
+        expanded: false,
+      });
+      expect(toggleInput.checked).toBe(true);
+      expect(envelopeNoteEl.classList.contains('hidden')).toBe(true);
+      expect(badgesRowEl.classList.contains('hidden')).toBe(true);
+
+      // 6. Turning OFF syncs checkbox false & hides note; clear() resets cleanly.
+      editor.setCollapsingBars(true, {
+        enabled: true,
+        baseCropTop: 56,
+        baseCropBottom: 874,
+        expanded: true,
+      });
+      expect(envelopeNoteEl.classList.contains('hidden')).toBe(false);
+
+      editor.setCollapsingBars(false, null);
+      expect(toggleInput.checked).toBe(false);
+      expect(envelopeNoteEl.classList.contains('hidden')).toBe(true);
+      expect(badgesRowEl.classList.contains('hidden')).toBe(true);
+
+      editor.setCollapsingBars(true, {
+        enabled: true,
+        baseCropTop: 56,
+        baseCropBottom: 874,
+        expanded: true,
+      });
+      editor.clear();
+      expect(toggleInput.checked).toBe(false);
+      expect(envelopeNoteEl.classList.contains('hidden')).toBe(true);
+      expect(badgesRowEl.classList.contains('hidden')).toBe(true);
     } finally {
       vi.useRealTimers();
       if (hadDocument) {

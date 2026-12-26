@@ -176,6 +176,7 @@ export type WorkerRequest =
       readonly requestId: number;
       readonly trimStartSec: number;
       readonly trimEndSec: number;
+      readonly collapsingBars: boolean;
     }
   | { readonly type: 'previewTrimFrame'; readonly timestampSec: number }
   | StitchRequest
@@ -218,13 +219,24 @@ export interface ProbeResultEvent {
   readonly previewHeight: number;
 }
 
+export interface CollapsingEnvelopeTelemetry {
+  readonly enabled: boolean;
+  readonly baseCropTop: number;
+  readonly baseCropBottom: number;
+  readonly expanded: boolean;
+}
+
 export interface ReprobeTrimResultEvent {
   readonly type: 'reprobeTrimResult';
   readonly requestId: number;
   readonly trimStartSec: number;
   readonly trimEndSec: number;
+  readonly collapsingBars: boolean;
   readonly autoCropTop: number;
   readonly autoCropBottom: number;
+  readonly baseCropTop: number;
+  readonly baseCropBottom: number;
+  readonly envelopeExpanded: boolean;
   readonly movingPairs: number;
   readonly totalPairs: number;
   readonly chromeTopStopReason: ChromeStopReason | null;
@@ -332,6 +344,7 @@ export interface DiagnosticBundle {
     readonly chromeTopStopReason: ChromeStopReason | null;
     readonly chromeBottomStopReason: ChromeStopReason | null;
     readonly pairs: readonly ProbePairMetrics[];
+    readonly collapsingEnvelope: CollapsingEnvelopeTelemetry;
   };
   readonly staticBackground: {
     readonly detected: boolean;
@@ -349,6 +362,7 @@ export interface DiagnosticBundle {
     readonly jpegQuality: number;
     readonly scalePreset: ScalePreset;
     readonly backgroundMode: BackgroundMode;
+    readonly collapsingBars: boolean;
   };
   readonly output: {
     readonly stitchedWidth: number;

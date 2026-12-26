@@ -32,6 +32,7 @@ import type { OpfsJobManager, SyncAccessHandleLike } from './opfs.ts';
 
 export const MAX_PROBE_SAMPLES = 24;
 export const MAX_REPROBE_SAMPLES = 20;
+export const MAX_COLLAPSING_REPROBE_SAMPLES = 22;
 export const DEFAULT_PREVIEW_MAX_WIDTH = 480;
 export const DEFAULT_PNG_STEP_ROWS = 256;
 export const BG_MEDIAN_MAX_CANDIDATES = 15;
@@ -39,6 +40,8 @@ export const BG_MEDIAN_MAX_FRAMES = 9;
 const MIN_PROBE_SAMPLE_GAP_SEC = 0.08;
 const MIN_REPROBE_SAMPLE_GAP_SEC = 0.04;
 const PROBE_END_SAFETY_MARGIN_SEC = 0.02;
+const COLLAPSING_LEAD_OFFSETS = [0, 0.1, 0.22, 0.38, 0.62, 1.0] as const;
+const COLLAPSING_TRAIL_SEGMENTS = 16;
 
 export function yieldToMacrotask(): Promise<void> {
   return new Promise((resolve) => {
@@ -153,6 +156,9 @@ export interface WasmProbeV2Result {
 export interface WasmManualTrimProbeResult {
   readonly cropTop: number;
   readonly cropBottom: number;
+  readonly baseCropTop: number;
+  readonly baseCropBottom: number;
+  readonly envelopeExpanded: boolean;
   readonly frameHeight: number;
   readonly movingPairs: number;
   readonly totalPairs: number;
@@ -175,7 +181,7 @@ export interface WasmChromeProbeLike {
   pushFrameRgba(rgba: Uint8Array): void;
   detect(): WasmChromeDetectionResult;
   detectV2(firstTsUs: number, durationUs: number): WasmProbeV2Result;
-  detectForManualTrim(): WasmManualTrimProbeResult;
+  detectForManualTrim(collapsingBars?: boolean): WasmManualTrimProbeResult;
   exportStaticBgLuma(): CachedStaticBgLuma;
   free(): void;
 }
@@ -627,14 +633,20 @@ export function buildProbeTimestamps(firstTimestampSec: number, durationSec: num
 }
 
 /**
- * Generates up to `MAX_REPROBE_SAMPLES` strictly increasing timestamps inside a user's manual
- * `[startSec .. endSec]` trim window (clamped against `firstTimestampSec` and EOF safety margin).
+ * Generates strictly increasing timestamps inside a user's manual `[startSec .. endSec]` trim
+ * window (clamped against `firstTimestampSec` and EOF safety margin).
+ *
+ * When `collapsingBars === false`, produces up to `MAX_REPROBE_SAMPLES` (20) uniform samples
+ * (bit-for-bit identical to Wave 1). When `collapsingBars === true`, front-loads 6 geometric
+ * leading samples across `min(0.6, span * 0.25)` plus 16 uniform samples across the remainder
+ * (deduplicated `>= 0.04s`, guaranteed `>= 2` endpoints, capped at `MAX_COLLAPSING_REPROBE_SAMPLES`).
  */
 export function buildTrimRangeProbeTimestamps(
   firstTimestampSec: number,
   startSec: number,
   endSec: number,
   durationSec: number,
+  collapsingBars = false,
 ): number[] {
   if (
     !Number.isFinite(firstTimestampSec) ||
@@ -674,22 +686,63 @@ export function buildTrimRangeProbeTimestamps(
   }
 
   const span = safeEnd - safeStart;
-  const rawCount = Math.min(
-    MAX_REPROBE_SAMPLES,
-    Math.max(2, Math.floor(span / MIN_REPROBE_SAMPLE_GAP_SEC) + 1),
-  );
+  if (!collapsingBars) {
+    const rawCount = Math.min(
+      MAX_REPROBE_SAMPLES,
+      Math.max(2, Math.floor(span / MIN_REPROBE_SAMPLE_GAP_SEC) + 1),
+    );
+    const deduped: number[] = [safeStart];
+    for (let i = 1; i < rawCount - 1; i++) {
+      const ts = safeStart + (span * i) / (rawCount - 1);
+      const prev = deduped[deduped.length - 1]!;
+      if (ts - prev >= MIN_REPROBE_SAMPLE_GAP_SEC - 1e-9 && ts < safeEnd) {
+        deduped.push(ts);
+      }
+    }
+    if (safeEnd > deduped[deduped.length - 1]!) {
+      deduped.push(safeEnd);
+    }
+    return deduped.slice(0, MAX_REPROBE_SAMPLES);
+  }
+
+  const leadSpan = Math.min(0.6, span * 0.25);
+  const leadEnd = safeStart + leadSpan;
+  const remSpan = safeEnd - leadEnd;
+
+  const raw: number[] = [];
+  for (const offset of COLLAPSING_LEAD_OFFSETS) {
+    raw.push(safeStart + leadSpan * offset);
+  }
+  for (let i = 1; i < COLLAPSING_TRAIL_SEGMENTS; i++) {
+    raw.push(leadEnd + (remSpan * i) / COLLAPSING_TRAIL_SEGMENTS);
+  }
+
   const deduped: number[] = [safeStart];
-  for (let i = 1; i < rawCount - 1; i++) {
-    const ts = safeStart + (span * i) / (rawCount - 1);
+  for (const ts of raw) {
+    if (ts <= safeStart || ts >= safeEnd) {
+      continue;
+    }
     const prev = deduped[deduped.length - 1]!;
-    if (ts - prev >= MIN_REPROBE_SAMPLE_GAP_SEC - 1e-9 && ts < safeEnd) {
+    if (ts - prev >= MIN_REPROBE_SAMPLE_GAP_SEC - 1e-9) {
       deduped.push(ts);
     }
   }
-  if (safeEnd > deduped[deduped.length - 1]!) {
+
+  if (deduped.length < 2) {
     deduped.push(safeEnd);
+  } else {
+    const last = deduped[deduped.length - 1]!;
+    if (
+      safeEnd - last >= MIN_REPROBE_SAMPLE_GAP_SEC - 1e-9 &&
+      deduped.length < MAX_COLLAPSING_REPROBE_SAMPLES
+    ) {
+      deduped.push(safeEnd);
+    } else if (safeEnd > last) {
+      deduped[deduped.length - 1] = safeEnd;
+    }
   }
-  return deduped.slice(0, MAX_REPROBE_SAMPLES);
+
+  return deduped.slice(0, MAX_COLLAPSING_REPROBE_SAMPLES);
 }
 
 function buildBgCandidateTimestamps(
@@ -950,6 +1003,7 @@ export class StitchPipeline {
     requestId: number,
     trimStartSec: number,
     trimEndSec: number,
+    collapsingBars: boolean,
     isCancelled: () => boolean,
   ): Promise<ReprobeTrimResultEvent> {
     this.assertNotDisposed('reprobe');
@@ -973,6 +1027,7 @@ export class StitchPipeline {
       startSec,
       endSec,
       decoder.durationSec,
+      collapsingBars,
     );
 
     if (isCancelled()) {
@@ -1013,7 +1068,7 @@ export class StitchPipeline {
         );
       }
 
-      const det = chromeProbe.detectForManualTrim();
+      const det = chromeProbe.detectForManualTrim(collapsingBars);
       if (isCancelled()) {
         throw new PipelineError('CANCELLED', 'reprobe', 'Trim re-probe cancelled');
       }
@@ -1027,8 +1082,12 @@ export class StitchPipeline {
         requestId,
         trimStartSec: startSec,
         trimEndSec: endSec,
+        collapsingBars,
         autoCropTop: det.cropTop,
         autoCropBottom: det.cropBottom,
+        baseCropTop: det.baseCropTop,
+        baseCropBottom: det.baseCropBottom,
+        envelopeExpanded: det.envelopeExpanded,
         movingPairs: det.movingPairs,
         totalPairs: det.totalPairs,
         chromeTopStopReason: det.chromeTopStopReason ?? null,

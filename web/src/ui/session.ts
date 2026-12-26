@@ -1,6 +1,7 @@
 import {
   DEFAULT_JPEG_QUALITY,
   type BackgroundMode,
+  type CollapsingEnvelopeTelemetry,
   type EncodeCompleteEvent,
   type ExportFormat,
   type OutputMimeType,
@@ -67,6 +68,8 @@ export interface UiSessionSnapshot {
   readonly jpegQuality: number;
   readonly scalePreset: ScalePreset;
   readonly backgroundMode: BackgroundMode;
+  readonly collapsingBars: boolean;
+  readonly collapsingEnvelope: CollapsingEnvelopeTelemetry | null;
   readonly staticBackground: StaticBgSummary | null;
   readonly autoTrim: AutoTrimSummary | null;
   readonly outputMetaText: string;
@@ -119,6 +122,8 @@ export class UiSessionController {
   private jpegQuality = DEFAULT_JPEG_QUALITY;
   private scalePreset: ScalePreset = 'full';
   private backgroundMode: BackgroundMode = 'crossfade';
+  private collapsingBars = false;
+  private collapsingEnvelope: CollapsingEnvelopeTelemetry | null = null;
   private outputMetaText = 'Encoding…';
   private errorMessage: string | null = null;
   private progress: ProgressState = { stageLabel: 'Preparing…', detailText: '', pct: 0 };
@@ -160,6 +165,8 @@ export class UiSessionController {
       jpegQuality: this.jpegQuality,
       scalePreset: this.scalePreset,
       backgroundMode: this.backgroundMode,
+      collapsingBars: this.collapsingBars,
+      collapsingEnvelope: this.collapsingEnvelope,
       staticBackground,
       autoTrim,
       outputMetaText: this.outputMetaText,
@@ -186,6 +193,8 @@ export class UiSessionController {
     this.isReprobing = false;
     this.errorMessage = null;
     this.backgroundMode = 'crossfade';
+    this.collapsingBars = false;
+    this.collapsingEnvelope = null;
     this.selectedFilename = file.name;
     this.probeResult = null;
     this.lastCropTrim = null;
@@ -225,7 +234,17 @@ export class UiSessionController {
       requestId,
       trimStartSec,
       trimEndSec,
+      collapsingBars: this.collapsingBars,
     });
+  }
+
+  setCollapsingBars(enabled: boolean, trimStartSec: number, trimEndSec: number): void {
+    if (this.view !== 'review' || !this.probeResult) {
+      return;
+    }
+    this.collapsingBars = enabled;
+    this.collapsingEnvelope = null;
+    this.requestTrimReprobe(trimStartSec, trimEndSec);
   }
 
   startStitch(cropTrim: CropTrimValues): void {
@@ -404,6 +423,8 @@ export class UiSessionController {
     this.isReprobing = false;
     this.errorMessage = null;
     this.backgroundMode = 'crossfade';
+    this.collapsingBars = false;
+    this.collapsingEnvelope = null;
     this.selectedFilename = undefined;
     this.probeResult = null;
     this.lastCropTrim = null;
@@ -444,6 +465,8 @@ export class UiSessionController {
     this.pendingAfterInit = [];
     this.isEncoding = false;
     this.isReprobing = false;
+    this.collapsingBars = false;
+    this.collapsingEnvelope = null;
     this.activeOp = 'idle';
     this.supersededInFlight = false;
     this.userCancelPending = false;
@@ -514,6 +537,8 @@ export class UiSessionController {
     this.pendingAfterInit = [];
     this.isEncoding = false;
     this.isReprobing = false;
+    this.collapsingBars = false;
+    this.collapsingEnvelope = null;
     this.activeOp = 'idle';
     this.supersededInFlight = false;
     this.userCancelPending = false;
@@ -595,6 +620,16 @@ export class UiSessionController {
             chromeBottomStopReason: event.chromeBottomStopReason,
             staticBackground: event.staticBackground,
           };
+          this.collapsingEnvelope = event.collapsingBars
+            ? {
+                enabled: true,
+                baseCropTop: event.baseCropTop,
+                baseCropBottom: event.baseCropBottom,
+                expanded: event.envelopeExpanded,
+              }
+            : null;
+        } else {
+          this.collapsingEnvelope = null;
         }
         this.callbacks.onTrimReprobeResult?.(event);
         this.notifyState();
@@ -747,6 +782,7 @@ export class UiSessionController {
             return;
           }
           this.isReprobing = false;
+          this.collapsingEnvelope = null;
           this.errorMessage = formatErrorMessage(event.code, event.message);
           this.notifyState();
           return;

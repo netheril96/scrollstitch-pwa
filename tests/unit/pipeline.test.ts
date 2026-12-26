@@ -13,6 +13,7 @@ import {
 } from '../../web/src/protocol.ts';
 import { OpfsJobManager } from '../../web/src/worker/opfs.ts';
 import {
+  MAX_COLLAPSING_REPROBE_SAMPLES,
   MAX_PROBE_SAMPLES,
   MAX_REPROBE_SAMPLES,
   StitchPipeline,
@@ -160,6 +161,7 @@ class FakeScrollingDecoder implements MediaDecoder {
   readonly faults: FakeDecoderFaults;
 
   probeCallCount = 0;
+  lastProbeTimestamps: number[] = [];
   sampleActiveBandsCallCount = 0;
   lastBgCandidateTimestamps: number[] = [];
   sampleAtCallCount = 0;
@@ -287,6 +289,7 @@ class FakeScrollingDecoder implements MediaDecoder {
   ): Promise<number> {
     this.assertNotPoisoned();
     this.probeCallCount += 1;
+    this.lastProbeTimestamps = [...timestampsSec];
     const limit = this.faults.overrideProbeSampleCount ?? timestampsSec.length;
     let count = 0;
     for (let i = 0; i < Math.min(timestampsSec.length, limit); i++) {
@@ -2513,7 +2516,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
     try {
       // 1. Fail-fast before probe (no open decoder) with stage === 'reprobe'.
       const noDecoderErr = await expectPipelineError(
-        pipeline.reprobeTrimRange(1, 0.4, 2.0, () => false),
+        pipeline.reprobeTrimRange(1, 0.4, 2.0, false, () => false),
         'UNSUPPORTED_MEDIA',
       );
       expect(noDecoderErr.stage).toBe('reprobe');
@@ -2523,25 +2526,33 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
       expect(probeRes.firstTimestampSec).toBeCloseTo(0.4, 6);
 
       // 3. Reprobe Segment A [0.4..1.8]: movingPairs > 0, detects taller 48px top chrome, no static bg.
-      const reprobeA = await pipeline.reprobeTrimRange(2, 0.4, 1.8, () => false);
+      const reprobeA = await pipeline.reprobeTrimRange(2, 0.4, 1.8, false, () => false);
       expect(reprobeA.type).toBe('reprobeTrimResult');
       expect(reprobeA.requestId).toBe(2);
+      expect(reprobeA.collapsingBars).toBe(false);
       expect(reprobeA.movingPairs).toBeGreaterThan(0);
       expect(reprobeA.autoCropTop).toBe(48);
       expect(reprobeA.autoCropBottom).toBe(216);
+      expect(reprobeA.baseCropTop).toBe(48);
+      expect(reprobeA.baseCropBottom).toBe(216);
+      expect(reprobeA.envelopeExpanded).toBe(false);
       expect(reprobeA.staticBackground.detected).toBe(false);
 
       // 4. Reprobe Segment B [2.0..3.6]: movingPairs > 0, detects 32px top chrome AND static wallpaper,
       //    updating cachedStaticBg in the pipeline!
-      const reprobeB = await pipeline.reprobeTrimRange(3, 2.0, 3.6, () => false);
+      const reprobeB = await pipeline.reprobeTrimRange(3, 2.0, 3.6, false, () => false);
       expect(reprobeB.requestId).toBe(3);
+      expect(reprobeB.collapsingBars).toBe(false);
       expect(reprobeB.movingPairs).toBeGreaterThan(0);
       expect(reprobeB.autoCropTop).toBe(32);
       expect(reprobeB.autoCropBottom).toBe(216);
+      expect(reprobeB.baseCropTop).toBe(32);
+      expect(reprobeB.baseCropBottom).toBe(216);
+      expect(reprobeB.envelopeExpanded).toBe(false);
       expect(reprobeB.staticBackground.detected).toBe(true);
 
       // 5. Reprobe Segment C [3.8..4.6] (stationary): movingPairs === 0, MUST preserve Segment B's cachedStaticBg!
-      const reprobeC = await pipeline.reprobeTrimRange(4, 3.8, 4.6, () => false);
+      const reprobeC = await pipeline.reprobeTrimRange(4, 3.8, 4.6, false, () => false);
       expect(reprobeC.requestId).toBe(4);
       expect(reprobeC.movingPairs).toBe(0);
 
@@ -2564,7 +2575,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
       // 6. Insufficient frames (< 2) fails fast with INSUFFICIENT_FRAMES_IN_TRIM_RANGE at stage 'reprobe'.
       decoder.faults.overrideProbeSampleCount = 1;
       const fewErr = await expectPipelineError(
-        pipeline.reprobeTrimRange(5, 2.0, 3.6, () => false),
+        pipeline.reprobeTrimRange(5, 2.0, 3.6, false, () => false),
         'INSUFFICIENT_FRAMES_IN_TRIM_RANGE',
       );
       expect(fewErr.stage).toBe('reprobe');
@@ -2579,7 +2590,7 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
         },
       };
       const cancelErr = await expectPipelineError(
-        pipeline.reprobeTrimRange(6, 2.0, 3.6, () => cancelFlag),
+        pipeline.reprobeTrimRange(6, 2.0, 3.6, false, () => cancelFlag),
         'CANCELLED',
       );
       expect(cancelErr.stage).toBe('reprobe');
@@ -2588,12 +2599,206 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
       // 8. Disposed pipeline fails fast with STORAGE_UNAVAILABLE at stage 'reprobe'.
       await pipeline.dispose();
       const disposedErr = await expectPipelineError(
-        pipeline.reprobeTrimRange(7, 2.0, 3.6, () => false),
+        pipeline.reprobeTrimRange(7, 2.0, 3.6, false, () => false),
         'STORAGE_UNAVAILABLE',
       );
       expect(disposedErr.stage).toBe('reprobe');
     } finally {
       await pipeline.dispose();
+    }
+  });
+
+  it('generates front-loaded geometric probe timestamps for collapsingBars=true while keeping collapsingBars=false identical to Wave 1', () => {
+    // 1. collapsingBars=false is bit-for-bit identical to omitted parameter.
+    const omitted = buildTrimRangeProbeTimestamps(0, 1.0, 9.0, 10.0);
+    const explicitFalse = buildTrimRangeProbeTimestamps(0, 1.0, 9.0, 10.0, false);
+    expect(explicitFalse).toEqual(omitted);
+    expect(explicitFalse).toHaveLength(MAX_REPROBE_SAMPLES);
+
+    // 2. Standard 4.0s window with collapsingBars=true -> 6 geometric leading samples over leadSpan=0.6s + 16 uniform trailing = 22 samples.
+    const collapsing4s = buildTrimRangeProbeTimestamps(0, 0.0, 4.0, 5.0, true);
+    expect(collapsing4s).toHaveLength(MAX_COLLAPSING_REPROBE_SAMPLES);
+    expect(collapsing4s[0]).toBeCloseTo(0.0, 6);
+    expect(collapsing4s[1]).toBeCloseTo(0.06, 6);
+    expect(collapsing4s[2]).toBeCloseTo(0.132, 6);
+    expect(collapsing4s[3]).toBeCloseTo(0.228, 6);
+    expect(collapsing4s[4]).toBeCloseTo(0.372, 6);
+    expect(collapsing4s[5]).toBeCloseTo(0.6, 6);
+    expect(collapsing4s[collapsing4s.length - 1]).toBeCloseTo(4.0, 6);
+    // Remaining 16 segments are uniform across [0.6 .. 4.0] with step 3.4 / 16 = 0.2125.
+    for (let i = 6; i < collapsing4s.length; i++) {
+      expect(collapsing4s[i]! - collapsing4s[i - 1]!).toBeCloseTo(3.4 / 16, 6);
+    }
+    for (let i = 1; i < collapsing4s.length; i++) {
+      expect(collapsing4s[i]! - collapsing4s[i - 1]!).toBeGreaterThanOrEqual(0.04 - 1e-6);
+    }
+
+    // 3. Shorter window (span=1.0s, leadSpan=0.25s) deduplicates >= 0.04s, preserves exact endpoints, stays <= 22.
+    const collapsing1s = buildTrimRangeProbeTimestamps(0, 0.5, 1.5, 2.0, true);
+    expect(collapsing1s.length).toBeGreaterThanOrEqual(2);
+    expect(collapsing1s.length).toBeLessThanOrEqual(MAX_COLLAPSING_REPROBE_SAMPLES);
+    expect(collapsing1s[0]).toBeCloseTo(0.5, 6);
+    expect(collapsing1s[collapsing1s.length - 1]).toBeCloseTo(1.5, 6);
+    for (let i = 1; i < collapsing1s.length; i++) {
+      expect(collapsing1s[i]! - collapsing1s[i - 1]!).toBeGreaterThanOrEqual(0.04 - 1e-6);
+    }
+
+    // 4. Narrow windows (0.05s and 0.02s) guarantee >= 2 exact endpoints.
+    expect(buildTrimRangeProbeTimestamps(0, 1.0, 1.05, 5.0, true)).toEqual([1.0, 1.05]);
+    expect(buildTrimRangeProbeTimestamps(0, 1.0, 1.02, 5.0, true)).toEqual([1.0, 1.02]);
+
+    // 5. Non-zero firstTimestampSec and EOF safety margin clamping work for collapsingBars=true.
+    const clamped = buildTrimRangeProbeTimestamps(0.4, 0.1, 2.0, 2.0, true);
+    expect(clamped[0]).toBeCloseTo(0.4, 6);
+    expect(clamped[clamped.length - 1]).toBeCloseTo(1.98, 6);
+    expect(clamped.length).toBeLessThanOrEqual(MAX_COLLAPSING_REPROBE_SAMPLES);
+    for (let i = 1; i < clamped.length; i++) {
+      expect(clamped[i]!).toBeGreaterThan(clamped[i - 1]!);
+    }
+  });
+
+  it('reprobes collapsing top/bottom bars via real compiled stitch-wasm when collapsingBars=true while keeping initial probe and collapsingBars=false unchanged', async () => {
+    const width = 200;
+    const topChromeH = 36;
+    const activeBandH = 444;
+    const bottomChromeH = 0;
+    const height = topChromeH + activeBandH + bottomChromeH; // 480
+    const fullPage = makeTexturedPageRgba(width, 2000);
+
+    // Safari-like collapsing header (extra 36px below 36px compact bar -> 72px expanded) and
+    // auto-hiding bottom toolbar (44px -> 0px) that collapse quickly after t=0 and re-expand on mid-scroll upward nudge.
+    const collapsingSchedule: Array<{
+      readonly timestampSec: number;
+      readonly scrollY: number;
+      readonly barProgress: number; // 1 = expanded, 0 = collapsed
+    }> = [
+      { timestampSec: 0.0, scrollY: 0, barProgress: 1.0 },
+      { timestampSec: 0.06, scrollY: 16, barProgress: 0.7 },
+      { timestampSec: 0.13, scrollY: 36, barProgress: 0.35 },
+      { timestampSec: 0.23, scrollY: 64, barProgress: 0.0 },
+      { timestampSec: 0.4, scrollY: 112, barProgress: 0.0 },
+      { timestampSec: 0.7, scrollY: 176, barProgress: 0.0 },
+      { timestampSec: 1.1, scrollY: 240, barProgress: 0.0 },
+      { timestampSec: 1.5, scrollY: 304, barProgress: 0.0 },
+      { timestampSec: 1.9, scrollY: 280, barProgress: 1.0 }, // upward nudge re-expands both bars!
+      { timestampSec: 2.3, scrollY: 344, barProgress: 0.0 },
+      { timestampSec: 2.8, scrollY: 416, barProgress: 0.0 },
+      { timestampSec: 3.3, scrollY: 488, barProgress: 0.0 },
+      { timestampSec: 3.8, scrollY: 560, barProgress: 0.0 },
+    ];
+
+    const renderCollapsingBand = (scrollY: number, spec: FakeFrameSpec): Uint8Array => {
+      const band = sliceBandRgba(fullPage, width, scrollY, activeBandH);
+      const entry =
+        collapsingSchedule.find((e) => Math.abs(e.timestampSec - spec.timestampSec) < 1e-6) ??
+        collapsingSchedule[0]!;
+      const extraTopPx = Math.round(36 * entry.barProgress);
+      const bottomBarPx = Math.round(44 * entry.barProgress);
+
+      if (extraTopPx > 0) {
+        const bar = makeSolidChromeRgba(width, extraTopPx, 232, 236, 244);
+        band.set(bar, 0);
+      }
+      if (bottomBarPx > 0) {
+        const bar = makeSolidChromeRgba(width, bottomBarPx, 226, 232, 240);
+        band.set(bar, (activeBandH - bottomBarPx) * width * 4);
+      }
+      return band;
+    };
+
+    const sys = new FakeOpfsSystem();
+    const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'collapsing-wasm' }));
+    const decoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames: collapsingSchedule.map((e) => ({
+        timestampSec: e.timestampSec,
+        scrollY: e.scrollY,
+      })),
+      firstTimestampSec: 0,
+      durationSec: 4.0,
+      renderBandOverride: renderCollapsingBand,
+    });
+    const pipeline = new StitchPipeline({
+      opfs,
+      openDecoder: async () => decoder,
+      wasm: createRealWasmBackend(wasmModule),
+      yieldFn: async () => {},
+    });
+
+    try {
+      // 1. Initial probe stays strictly at collapsingBars=false (compact base crop).
+      const probeRes = await pipeline.probe(
+        new File([new Uint8Array([1])], 'safari-collapsing.mov'),
+        () => false,
+      );
+      expect(probeRes.autoCropTop).toBeLessThanOrEqual(42);
+      expect(probeRes.autoCropBottom).toBeGreaterThanOrEqual(height - 6);
+
+      // 2. Manual reprobe with collapsingBars=false -> uniform timestamps, envelopeExpanded=false.
+      const reprobeOff = await pipeline.reprobeTrimRange(1, 0, 3.8, false, () => false);
+      expect(reprobeOff.collapsingBars).toBe(false);
+      expect(reprobeOff.envelopeExpanded).toBe(false);
+      expect(reprobeOff.autoCropTop).toBe(reprobeOff.baseCropTop);
+      expect(reprobeOff.autoCropBottom).toBe(reprobeOff.baseCropBottom);
+      expect(decoder.lastProbeTimestamps).toHaveLength(MAX_REPROBE_SAMPLES);
+
+      // 3. Manual reprobe with collapsingBars=true -> front-loaded timestamps & expanded safe envelope!
+      const reprobeOn = await pipeline.reprobeTrimRange(2, 0, 3.8, true, () => false);
+      expect(reprobeOn.collapsingBars).toBe(true);
+      expect(reprobeOn.movingPairs).toBeGreaterThan(0);
+      expect(reprobeOn.envelopeExpanded).toBe(true);
+      expect(reprobeOn.baseCropTop).toBe(reprobeOff.baseCropTop);
+      expect(reprobeOn.baseCropBottom).toBe(reprobeOff.baseCropBottom);
+      expect(reprobeOn.autoCropTop).toBeGreaterThan(reprobeOn.baseCropTop);
+      expect(reprobeOn.autoCropTop).toBeGreaterThanOrEqual(66);
+      expect(reprobeOn.autoCropBottom).toBeLessThan(reprobeOn.baseCropBottom);
+      expect(reprobeOn.autoCropBottom).toBeLessThanOrEqual(height - 38);
+      expect(decoder.lastProbeTimestamps).toHaveLength(MAX_COLLAPSING_REPROBE_SAMPLES);
+      expect(decoder.lastProbeTimestamps[1]).toBeCloseTo(0.06, 6);
+    } finally {
+      await pipeline.dispose();
+    }
+
+    // 4. Negative guardrail: fixed-chrome non-collapsing recording with collapsingBars=true -> envelopeExpanded=false.
+    const fixedSys = new FakeOpfsSystem();
+    const fixedOpfs = await OpfsJobManager.create(
+      fixedSys.createEnvironment({ jobId: 'fixed-chrome-collapsing-noop' }),
+    );
+    const fixedDecoder = new FakeScrollingDecoder({
+      width: 200,
+      topChromeH: 36,
+      activeBandH: 400,
+      bottomChromeH: 44,
+      frames: [
+        { timestampSec: 0.0, scrollY: 0 },
+        { timestampSec: 0.1, scrollY: 20 },
+        { timestampSec: 0.25, scrollY: 50 },
+        { timestampSec: 0.5, scrollY: 100 },
+        { timestampSec: 1.0, scrollY: 200 },
+        { timestampSec: 1.5, scrollY: 300 },
+        { timestampSec: 2.0, scrollY: 400 },
+      ],
+      durationSec: 2.2,
+    });
+    const fixedPipeline = new StitchPipeline({
+      opfs: fixedOpfs,
+      openDecoder: async () => fixedDecoder,
+      wasm: createRealWasmBackend(wasmModule),
+      yieldFn: async () => {},
+    });
+
+    try {
+      await fixedPipeline.probe(new File([new Uint8Array([1])], 'fixed.mov'), () => false);
+      const fixedOn = await fixedPipeline.reprobeTrimRange(1, 0, 2.0, true, () => false);
+      expect(fixedOn.collapsingBars).toBe(true);
+      expect(fixedOn.envelopeExpanded).toBe(false);
+      expect(fixedOn.autoCropTop).toBe(fixedOn.baseCropTop);
+      expect(fixedOn.autoCropBottom).toBe(fixedOn.baseCropBottom);
+    } finally {
+      await fixedPipeline.dispose();
     }
   });
 });

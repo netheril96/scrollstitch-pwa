@@ -198,6 +198,10 @@ export class ScrollStitchApp {
         this.clearJpegDebounce();
         this.session.setBackgroundMode(mode);
       },
+      onCollapsingBarsChange: (enabled, trimStartSec, trimEndSec) => {
+        this.clearJpegDebounce();
+        this.session.setCollapsingBars(enabled, trimStartSec, trimEndSec);
+      },
     });
     this.cropEditor.setDebugEnabled(this.debugEnabled);
 
@@ -599,6 +603,7 @@ export class ScrollStitchApp {
     this.scaleSelect.value = snap.scalePreset;
     this.cropEditor.setBackgroundMode(snap.backgroundMode);
     this.cropEditor.setReprobing(snap.isReprobing);
+    this.cropEditor.setCollapsingBars(snap.collapsingBars, snap.collapsingEnvelope);
     this.resultBgModeSelect.value = snap.backgroundMode;
 
     if (snap.staticBackground?.detected) {
@@ -667,6 +672,7 @@ export class ScrollStitchApp {
         chromeTopStopReason: snap.probeResult.chromeTopStopReason,
         chromeBottomStopReason: snap.probeResult.chromeBottomStopReason,
         pairs: snap.probeResult.probePairs,
+        collapsingEnvelope: snap.collapsingEnvelope,
       },
       staticBackground: {
         ...snap.stitchResult.staticBackground,
@@ -682,6 +688,7 @@ export class ScrollStitchApp {
         jpegQuality: snap.jpegQuality,
         scalePreset: snap.scalePreset,
         backgroundMode: snap.stitchResult.backgroundMode,
+        collapsingBars: snap.collapsingBars,
       },
       output: {
         stitchedWidth: snap.stitchResult.stitchedWidth,

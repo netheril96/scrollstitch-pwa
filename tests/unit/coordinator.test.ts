@@ -120,13 +120,18 @@ function makeFakePipeline(overrides: Partial<WorkerPipelineLike> = {}): WorkerPi
       requestId: number,
       trimStartSec: number,
       trimEndSec: number,
+      collapsingBars: boolean,
     ): Promise<ReprobeTrimResultEvent> => ({
       type: 'reprobeTrimResult',
       requestId,
       trimStartSec,
       trimEndSec,
+      collapsingBars,
       autoCropTop: 32,
       autoCropBottom: 216,
+      baseCropTop: 32,
+      baseCropBottom: 216,
+      envelopeExpanded: false,
       movingPairs: 4,
       totalPairs: 5,
       chromeTopStopReason: null,
@@ -547,7 +552,13 @@ describe('WorkerCoordinator', () => {
     const previewTimestamps: number[] = [];
 
     const fakePipeline = makeFakePipeline({
-      reprobeTrimRange: async (requestId, trimStartSec, trimEndSec, isCancelled) => {
+      reprobeTrimRange: async (
+        requestId,
+        trimStartSec,
+        trimEndSec,
+        collapsingBars,
+        isCancelled,
+      ) => {
         startedReprobeIds.push(requestId);
         if (requestId === 1) {
           reprobe1Started.resolve();
@@ -564,8 +575,12 @@ describe('WorkerCoordinator', () => {
           requestId,
           trimStartSec,
           trimEndSec,
+          collapsingBars,
           autoCropTop: 40,
           autoCropBottom: 210,
+          baseCropTop: 40,
+          baseCropBottom: 210,
+          envelopeExpanded: false,
           movingPairs: 5,
           totalPairs: 6,
           chromeTopStopReason: null,
@@ -604,6 +619,7 @@ describe('WorkerCoordinator', () => {
       requestId: 1,
       trimStartSec: 0.1,
       trimEndSec: 1.4,
+      collapsingBars: false,
     });
     await reprobe1Started.promise;
 
@@ -613,12 +629,14 @@ describe('WorkerCoordinator', () => {
       requestId: 2,
       trimStartSec: 0.2,
       trimEndSec: 1.4,
+      collapsingBars: false,
     });
     coordinator.handleMessage({
       type: 'reprobeTrimRange',
       requestId: 3,
       trimStartSec: 0.3,
       trimEndSec: 1.4,
+      collapsingBars: false,
     });
 
     reprobe1Gate.resolve();
@@ -644,6 +662,7 @@ describe('WorkerCoordinator', () => {
       requestId: 4,
       trimStartSec: 0.5,
       trimEndSec: 1.2,
+      collapsingBars: false,
     });
     await coordinator.whenIdle();
     expect(events).toEqual([
@@ -661,7 +680,7 @@ describe('WorkerCoordinator', () => {
     const cancelReprobeStarted = createDeferred<void>();
     const cancelReprobeGate = createDeferred<void>();
     const cancelPipeline = makeFakePipeline({
-      reprobeTrimRange: async (requestId, trimStartSec, trimEndSec) => {
+      reprobeTrimRange: async (requestId, trimStartSec, trimEndSec, collapsingBars) => {
         cancelReprobeStarted.resolve();
         await cancelReprobeGate.promise;
         return {
@@ -669,8 +688,12 @@ describe('WorkerCoordinator', () => {
           requestId,
           trimStartSec,
           trimEndSec,
+          collapsingBars,
           autoCropTop: 32,
           autoCropBottom: 216,
+          baseCropTop: 32,
+          baseCropBottom: 216,
+          envelopeExpanded: false,
           movingPairs: 3,
           totalPairs: 4,
           chromeTopStopReason: null,
@@ -697,11 +720,152 @@ describe('WorkerCoordinator', () => {
       requestId: 10,
       trimStartSec: 0.1,
       trimEndSec: 1.2,
+      collapsingBars: true,
     });
     await cancelReprobeStarted.promise;
     cancelCoord.handleMessage({ type: 'cancel' });
     cancelReprobeGate.resolve();
     await cancelCoord.whenIdle();
     expect(events).toEqual([{ type: 'cancelled' }]);
+  });
+
+  it('forwards collapsingBars in reprobeTrimRange and supersedes rapid toggles without dropping previewTrimFrame', async () => {
+    const events: WorkerEvent[] = [];
+    const toggle1Started = createDeferred<void>();
+    const toggle1Gate = createDeferred<void>();
+    const receivedCalls: Array<{ readonly requestId: number; readonly collapsingBars: boolean }> =
+      [];
+    const previewTimestamps: number[] = [];
+
+    const fakePipeline = makeFakePipeline({
+      reprobeTrimRange: async (
+        requestId,
+        trimStartSec,
+        trimEndSec,
+        collapsingBars,
+        isCancelled,
+      ) => {
+        receivedCalls.push({ requestId, collapsingBars });
+        if (requestId === 1) {
+          toggle1Started.resolve();
+          await toggle1Gate.promise;
+          if (isCancelled()) {
+            throw new PipelineError('CANCELLED', 'reprobe', 'superseded toggle');
+          }
+        }
+        return {
+          type: 'reprobeTrimResult',
+          requestId,
+          trimStartSec,
+          trimEndSec,
+          collapsingBars,
+          autoCropTop: collapsingBars ? 104 : 56,
+          autoCropBottom: collapsingBars ? 790 : 874,
+          baseCropTop: 56,
+          baseCropBottom: 874,
+          envelopeExpanded: collapsingBars,
+          movingPairs: 8,
+          totalPairs: 10,
+          chromeTopStopReason: null,
+          chromeBottomStopReason: null,
+          staticBackground: {
+            detected: false,
+            coverageFraction: 0,
+            bgSpatialStd: 0,
+            foregroundFraction: 1,
+          },
+        };
+      },
+      previewTrimFrame: async (timestampSec) => {
+        previewTimestamps.push(timestampSec);
+        return {
+          rgba: new Uint8Array([9, 8, 7, 255]),
+          width: 1,
+          height: 1,
+          timestampSec,
+        };
+      },
+    });
+
+    const coordinator = new WorkerCoordinator({
+      initPipeline: async () => fakePipeline,
+      postMessage: (ev) => events.push(ev),
+    });
+
+    coordinator.handleMessage({ type: 'init' });
+    await coordinator.whenIdle();
+    events.length = 0;
+
+    // Toggle ON (#1), interleave previewTrimFrame(0.75), rapidly toggle OFF (#2) then ON (#3).
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 1,
+      trimStartSec: 0,
+      trimEndSec: 4.0,
+      collapsingBars: true,
+    });
+    await toggle1Started.promise;
+
+    coordinator.handleMessage({ type: 'previewTrimFrame', timestampSec: 0.75 });
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 2,
+      trimStartSec: 0,
+      trimEndSec: 4.0,
+      collapsingBars: false,
+    });
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 3,
+      trimStartSec: 0,
+      trimEndSec: 4.0,
+      collapsingBars: true,
+    });
+
+    toggle1Gate.resolve();
+    await coordinator.whenIdle();
+
+    expect(receivedCalls).toEqual([
+      { requestId: 1, collapsingBars: true },
+      { requestId: 3, collapsingBars: true },
+    ]);
+    expect(previewTimestamps).toEqual([0.75]);
+    expect(events).toHaveLength(2);
+    expect(events[0]?.type).toBe('trimFramePreview');
+    expect(events[1]).toMatchObject({
+      type: 'reprobeTrimResult',
+      requestId: 3,
+      collapsingBars: true,
+      autoCropTop: 104,
+      autoCropBottom: 790,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      envelopeExpanded: true,
+    });
+
+    // Subsequent toggle OFF (#4) forwards collapsingBars: false cleanly.
+    events.length = 0;
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 4,
+      trimStartSec: 0,
+      trimEndSec: 4.0,
+      collapsingBars: false,
+    });
+    await coordinator.whenIdle();
+    expect(receivedCalls[receivedCalls.length - 1]).toEqual({
+      requestId: 4,
+      collapsingBars: false,
+    });
+    expect(events[0]).toMatchObject({
+      type: 'reprobeTrimResult',
+      requestId: 4,
+      collapsingBars: false,
+      autoCropTop: 56,
+      autoCropBottom: 874,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      envelopeExpanded: false,
+    });
   });
 });

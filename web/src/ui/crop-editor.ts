@@ -1,6 +1,7 @@
 import {
   MIN_ACTIVE_BAND_PX,
   type BackgroundMode,
+  type CollapsingEnvelopeTelemetry,
   type ReprobeTrimResultEvent,
   type StaticBgSummary,
   type TrimReason,
@@ -39,6 +40,11 @@ export interface CropEditorCallbacks {
   readonly onRequestTrimPreview: (timestampSec: number) => void;
   readonly onRequestTrimReprobe?: (trimStartSec: number, trimEndSec: number) => void;
   readonly onBackgroundModeChange?: (mode: BackgroundMode) => void;
+  readonly onCollapsingBarsChange?: (
+    enabled: boolean,
+    trimStartSec: number,
+    trimEndSec: number,
+  ) => void;
 }
 
 function formatAutoTrimNote(
@@ -80,6 +86,7 @@ export class CropEditor {
   private readonly badgesRowEl: HTMLElement;
   private readonly autoTrimNoteEl: HTMLElement;
   private readonly staticBgBadgeEl: HTMLElement;
+  private readonly collapsingEnvelopeNoteEl: HTMLElement;
   private readonly reprobeStatusEl: HTMLElement;
   private readonly stationaryNoteEl: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
@@ -95,6 +102,7 @@ export class CropEditor {
   private readonly trimStartInput: HTMLInputElement;
   private readonly trimEndInput: HTMLInputElement;
   private readonly bgModeSelect: HTMLSelectElement;
+  private readonly collapsingBarsInput: HTMLInputElement;
   private readonly cropTopVal: HTMLElement;
   private readonly cropBottomVal: HTMLElement;
   private readonly trimStartVal: HTMLElement;
@@ -106,8 +114,10 @@ export class CropEditor {
   private trimStartSec = 0;
   private trimEndSec = 1;
   private debugEnabled = false;
+  private collapsingEnvelope: CollapsingEnvelopeTelemetry | null = null;
   private hasAutoTrimNote = false;
   private hasStaticBgBadge = false;
+  private hasCollapsingEnvelopeNote = false;
   private isReprobing = false;
   private hasStationaryNote = false;
   private previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -160,6 +170,10 @@ export class CropEditor {
     this.staticBgBadgeEl.className = 'status-pill status-pill-accent hidden';
     this.staticBgBadgeEl.dataset.testid = 'static-bg-badge';
 
+    this.collapsingEnvelopeNoteEl = document.createElement('div');
+    this.collapsingEnvelopeNoteEl.className = 'editor-note hidden';
+    this.collapsingEnvelopeNoteEl.dataset.testid = 'collapsing-envelope-note';
+
     this.reprobeStatusEl = document.createElement('span');
     this.reprobeStatusEl.className = 'status-pill hidden';
     this.reprobeStatusEl.dataset.testid = 'reprobe-status';
@@ -172,6 +186,7 @@ export class CropEditor {
     this.badgesRowEl.append(
       this.autoTrimNoteEl,
       this.staticBgBadgeEl,
+      this.collapsingEnvelopeNoteEl,
       this.reprobeStatusEl,
       this.stationaryNoteEl,
     );
@@ -304,7 +319,38 @@ export class CropEditor {
     });
     bgField.append(bgLabel, this.bgModeSelect);
 
-    controlsGrid.append(topCtrl.field, bottomCtrl.field, startCtrl.field, endCtrl.field, bgField);
+    const collapsingField = document.createElement('label');
+    collapsingField.className = 'control-field checkbox-field';
+
+    this.collapsingBarsInput = document.createElement('input');
+    this.collapsingBarsInput.type = 'checkbox';
+    this.collapsingBarsInput.checked = false;
+    this.collapsingBarsInput.dataset.testid = 'collapsing-bars-toggle';
+    this.collapsingBarsInput.addEventListener('change', () => {
+      this.clearPendingTimers();
+      this.clearStationaryNote();
+      this.syncBadgesRowVisibility();
+      this.callbacks.onCollapsingBarsChange?.(
+        this.collapsingBarsInput.checked,
+        this.trimStartSec,
+        this.trimEndSec,
+      );
+    });
+
+    const collapsingLabel = document.createElement('span');
+    collapsingLabel.className = 'checkbox-label';
+    collapsingLabel.textContent = 'Collapsing bars (Safari / Large Titles)';
+
+    collapsingField.append(this.collapsingBarsInput, collapsingLabel);
+
+    controlsGrid.append(
+      topCtrl.field,
+      bottomCtrl.field,
+      startCtrl.field,
+      endCtrl.field,
+      bgField,
+      collapsingField,
+    );
     this.element.append(header, this.badgesRowEl, stageWrap, controlsGrid);
   }
 
@@ -357,6 +403,7 @@ export class CropEditor {
       this.hasAutoTrimNote = false;
     }
 
+    this.syncCollapsingEnvelopeNote();
     this.syncBadgesRowVisibility();
     this.paintPreviewFrame(source.previewRgba, source.previewWidth, source.previewHeight);
     this.syncOverlayAndLabels();
@@ -365,6 +412,13 @@ export class CropEditor {
   setReprobing(reprobing: boolean): void {
     this.isReprobing = reprobing;
     this.reprobeStatusEl.classList.toggle('hidden', !reprobing);
+    this.syncBadgesRowVisibility();
+  }
+
+  setCollapsingBars(enabled: boolean, envelope: CollapsingEnvelopeTelemetry | null): void {
+    this.collapsingBarsInput.checked = enabled;
+    this.collapsingEnvelope = envelope;
+    this.syncCollapsingEnvelopeNote();
     this.syncBadgesRowVisibility();
   }
 
@@ -388,6 +442,7 @@ export class CropEditor {
 
       this.clearStationaryNote();
       this.syncSourceMetaAndStaticBg();
+      this.syncCollapsingEnvelopeNote();
       this.syncBadgesRowVisibility();
       this.syncOverlayAndLabels();
       return;
@@ -521,8 +576,11 @@ export class CropEditor {
   clear(): void {
     this.clearPendingTimers();
     this.source = null;
+    this.collapsingBarsInput.checked = false;
+    this.collapsingEnvelope = null;
     this.hasAutoTrimNote = false;
     this.hasStaticBgBadge = false;
+    this.hasCollapsingEnvelopeNote = false;
     this.isReprobing = false;
     this.hasStationaryNote = false;
     this.badgesRowEl.classList.add('hidden');
@@ -530,6 +588,8 @@ export class CropEditor {
     this.autoTrimNoteEl.classList.add('hidden');
     this.staticBgBadgeEl.textContent = '';
     this.staticBgBadgeEl.classList.add('hidden');
+    this.collapsingEnvelopeNoteEl.textContent = '';
+    this.collapsingEnvelopeNoteEl.classList.add('hidden');
     this.reprobeStatusEl.classList.add('hidden');
     this.stationaryNoteEl.textContent = '';
     this.stationaryNoteEl.classList.add('hidden');
@@ -618,6 +678,23 @@ export class CropEditor {
     }
   }
 
+  private syncCollapsingEnvelopeNote(): void {
+    if (
+      this.source !== null &&
+      this.collapsingEnvelope !== null &&
+      this.collapsingEnvelope.enabled &&
+      this.collapsingEnvelope.expanded
+    ) {
+      this.collapsingEnvelopeNoteEl.textContent = `Collapsing bars detected — safe envelope [${this.source.autoCropTop}..${this.source.autoCropBottom}]`;
+      this.collapsingEnvelopeNoteEl.classList.remove('hidden');
+      this.hasCollapsingEnvelopeNote = true;
+    } else {
+      this.collapsingEnvelopeNoteEl.textContent = '';
+      this.collapsingEnvelopeNoteEl.classList.add('hidden');
+      this.hasCollapsingEnvelopeNote = false;
+    }
+  }
+
   private clearStationaryNote(): void {
     this.hasStationaryNote = false;
     this.stationaryNoteEl.textContent = '';
@@ -628,6 +705,7 @@ export class CropEditor {
     const anyVisible =
       this.hasAutoTrimNote ||
       this.hasStaticBgBadge ||
+      this.hasCollapsingEnvelopeNote ||
       this.isReprobing ||
       this.hasStationaryNote;
     this.badgesRowEl.classList.toggle('hidden', !anyVisible);

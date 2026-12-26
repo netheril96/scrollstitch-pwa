@@ -2,6 +2,7 @@ import {
   DIAGNOSTIC_BUNDLE_VERSION,
   type BackgroundMode,
   type ChromeStopReason,
+  type CollapsingEnvelopeTelemetry,
   type DiagnosticBundle,
   type ExportFormat,
   type FrameTraceSample,
@@ -108,6 +109,7 @@ export interface DiagnosticBundleInput {
     readonly chromeTopStopReason: ChromeStopReason | null;
     readonly chromeBottomStopReason: ChromeStopReason | null;
     readonly pairs: readonly ProbePairMetrics[];
+    readonly collapsingEnvelope?: CollapsingEnvelopeTelemetry | null;
   };
   readonly staticBackground: {
     readonly detected: boolean;
@@ -127,6 +129,7 @@ export interface DiagnosticBundleInput {
     readonly jpegQuality: number;
     readonly scalePreset: ScalePreset;
     readonly backgroundMode: BackgroundMode;
+    readonly collapsingBars?: boolean;
   };
   readonly output: {
     readonly stitchedWidth: number;
@@ -174,6 +177,25 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
     input.includeFilename === true &&
     typeof input.source.filename === 'string' &&
     input.source.filename.length > 0;
+  const collapsingBars = input.settings.collapsingBars === true;
+  const rawEnvelope = input.probe.collapsingEnvelope;
+  const collapsingEnvelope: CollapsingEnvelopeTelemetry =
+    collapsingBars &&
+    rawEnvelope !== undefined &&
+    rawEnvelope !== null &&
+    rawEnvelope.enabled === true
+      ? {
+          enabled: true,
+          baseCropTop: rawEnvelope.baseCropTop,
+          baseCropBottom: rawEnvelope.baseCropBottom,
+          expanded: rawEnvelope.expanded === true,
+        }
+      : {
+          enabled: false,
+          baseCropTop: input.source.autoCropTop,
+          baseCropBottom: input.source.autoCropBottom,
+          expanded: false,
+        };
 
   return {
     schemaVersion: DIAGNOSTIC_BUNDLE_VERSION,
@@ -205,6 +227,7 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
         lumaShift: p.lumaShift,
         isSceneCut: p.isSceneCut,
       })),
+      collapsingEnvelope,
     },
     staticBackground: {
       detected: input.staticBackground.detected,
@@ -222,6 +245,7 @@ export function buildDiagnosticBundle(input: DiagnosticBundleInput): DiagnosticB
       jpegQuality: input.settings.jpegQuality,
       scalePreset: input.settings.scalePreset,
       backgroundMode: input.settings.backgroundMode,
+      collapsingBars,
     },
     output: {
       stitchedWidth: input.output.stitchedWidth,

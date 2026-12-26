@@ -267,6 +267,12 @@ describe('debug configuration & diagnostic bundle', () => {
     expect(parsedDefault.probe.trimEndReason).toBe('globalDimming');
     expect(parsedDefault.probe.chromeTopStopReason?.y).toBe(140);
     expect(parsedDefault.probe.pairs).toHaveLength(2);
+    expect(parsedDefault.probe.collapsingEnvelope).toEqual({
+      enabled: false,
+      baseCropTop: 140,
+      baseCropBottom: 2380,
+      expanded: false,
+    });
     expect(parsedDefault.staticBackground).toEqual({
       detected: true,
       coverageFraction: 0.64,
@@ -275,6 +281,7 @@ describe('debug configuration & diagnostic bundle', () => {
       mode: 'crossfade',
     });
     expect(parsedDefault.settings.backgroundMode).toBe('crossfade');
+    expect(parsedDefault.settings.collapsingBars).toBe(false);
     expect(parsedDefault.timingsMs).toEqual({
       probeMs: 82,
       stitchMs: 1420,
@@ -334,6 +341,140 @@ describe('debug configuration & diagnostic bundle', () => {
       storage: { ...defaultBundle.storage, opfsStripBytes: 123n },
     } as unknown as DiagnosticBundle;
     expect(() => serializeDiagnosticBundle(withBigInt)).toThrow(/BigInt/);
+  });
+
+  it('populates probe.collapsingEnvelope and settings.collapsingBars accurately for OFF default, ON expanded, ON non-expanded, and allowlist stripping', () => {
+    // 1. Toggle OFF explicitly even if stale collapsingEnvelope object was supplied -> clean OFF defaults.
+    const baseInput = makeSampleBundleInput();
+    const offWithStaleEnv = buildDiagnosticBundle({
+      ...baseInput,
+      probe: {
+        ...baseInput.probe,
+        collapsingEnvelope: {
+          enabled: true,
+          baseCropTop: 56,
+          baseCropBottom: 874,
+          expanded: true,
+        },
+      },
+      settings: {
+        ...baseInput.settings,
+        collapsingBars: false,
+      },
+    });
+    expect(offWithStaleEnv.settings.collapsingBars).toBe(false);
+    expect(offWithStaleEnv.probe.collapsingEnvelope).toEqual({
+      enabled: false,
+      baseCropTop: 140,
+      baseCropBottom: 2380,
+      expanded: false,
+    });
+
+    // 2. Toggle ON with expanded envelope -> serialized cleanly and strips any extra fields.
+    const rawExpanded = {
+      enabled: true,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      expanded: true,
+      rgba: new Uint8Array([1, 2, 3, 4]),
+    };
+    const onExpanded = buildDiagnosticBundle({
+      ...baseInput,
+      source: {
+        ...baseInput.source,
+        autoCropTop: 104,
+        autoCropBottom: 790,
+      },
+      probe: {
+        ...baseInput.probe,
+        collapsingEnvelope: rawExpanded,
+      },
+      settings: {
+        ...baseInput.settings,
+        cropTop: 104,
+        cropBottom: 790,
+        collapsingBars: true,
+      },
+    });
+    expect('rgba' in onExpanded.probe.collapsingEnvelope).toBe(false);
+    const parsedExpanded = JSON.parse(serializeDiagnosticBundle(onExpanded)) as DiagnosticBundle;
+    expect(parsedExpanded.settings.collapsingBars).toBe(true);
+    expect(parsedExpanded.probe.collapsingEnvelope).toEqual({
+      enabled: true,
+      baseCropTop: 56,
+      baseCropBottom: 874,
+      expanded: true,
+    });
+
+    // 3. Toggle ON with non-expanded envelope (fixed-chrome video).
+    const onNotExpanded = buildDiagnosticBundle({
+      ...baseInput,
+      probe: {
+        ...baseInput.probe,
+        collapsingEnvelope: {
+          enabled: true,
+          baseCropTop: 140,
+          baseCropBottom: 2380,
+          expanded: false,
+        },
+      },
+      settings: {
+        ...baseInput.settings,
+        collapsingBars: true,
+      },
+    });
+    expect(onNotExpanded.settings.collapsingBars).toBe(true);
+    expect(onNotExpanded.probe.collapsingEnvelope).toEqual({
+      enabled: true,
+      baseCropTop: 140,
+      baseCropBottom: 2380,
+      expanded: false,
+    });
+
+    // 4. Toggle ON with null collapsingEnvelope (e.g. stationary range / reprobe error) -> safe non-expanded fallback.
+    const onNullEnv = buildDiagnosticBundle({
+      ...baseInput,
+      probe: {
+        ...baseInput.probe,
+        collapsingEnvelope: null,
+      },
+      settings: {
+        ...baseInput.settings,
+        collapsingBars: true,
+      },
+    });
+    expect(onNullEnv.settings.collapsingBars).toBe(true);
+    expect(onNullEnv.probe.collapsingEnvelope).toEqual({
+      enabled: false,
+      baseCropTop: 140,
+      baseCropBottom: 2380,
+      expanded: false,
+    });
+
+    // 5. Contradictory { enabled: false, expanded: true } normalizes cleanly to disabled non-expanded defaults.
+    const onContradictoryEnv = buildDiagnosticBundle({
+      ...baseInput,
+      probe: {
+        ...baseInput.probe,
+        collapsingEnvelope: {
+          enabled: false,
+          baseCropTop: 56,
+          baseCropBottom: 874,
+          expanded: true,
+        },
+      },
+      settings: {
+        ...baseInput.settings,
+        collapsingBars: true,
+      },
+    });
+    expect(onContradictoryEnv.settings.collapsingBars).toBe(true);
+    expect(onContradictoryEnv.probe.collapsingEnvelope).toEqual({
+      enabled: false,
+      baseCropTop: 140,
+      baseCropBottom: 2380,
+      expanded: false,
+    });
   });
 
   it('registers Service Worker only in production with updateViaCache: none and fails open on rejection', async () => {
