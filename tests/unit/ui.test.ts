@@ -70,6 +70,8 @@ describe('tile-math virtualization & coordinate mapping', () => {
 
       let expectedRow = 0;
       let cssAccum = 0;
+      expect(Number.isInteger(layout.totalPreviewCssHeight), tc.label).toBe(true);
+      expect(layout.totalPreviewCssHeight, tc.label).toBeGreaterThanOrEqual(0);
       for (let i = 0; i < layout.tiles.length; i++) {
         const tile = layout.tiles[i]!;
         expect(tile.tileIndex, tc.label).toBe(i);
@@ -79,19 +81,279 @@ describe('tile-math virtualization & coordinate mapping', () => {
         expect(tile.targetDeviceWidth * tile.targetDeviceHeight, tc.label).toBeLessThanOrEqual(
           MAX_TILE_DEVICE_PIXELS,
         );
-        expect(Math.abs(tile.cssTop - cssAccum), tc.label).toBeLessThan(1e-6);
+        expect(Number.isInteger(tile.cssTop), tc.label).toBe(true);
+        expect(Number.isInteger(tile.cssHeight), tc.label).toBe(true);
+        expect(tile.cssTop, tc.label).toBe(cssAccum);
 
         expectedRow += tile.rowCount;
         cssAccum += tile.cssHeight;
       }
 
       expect(expectedRow, tc.label).toBe(tc.h);
-      expect(Math.abs(cssAccum - layout.totalPreviewCssHeight), tc.label).toBeLessThan(1e-4);
+      expect(cssAccum, tc.label).toBe(layout.totalPreviewCssHeight);
     }
 
-    // Zero / invalid dims fail open to empty layout.
+    // Zero / sub-pixel / invalid dims fail open to empty layout.
     expect(computeTileLayout(0, 100, 360, 2).tiles).toEqual([]);
     expect(computeTileLayout(100, 0, 360, 2).tiles).toEqual([]);
+    expect(computeTileLayout(0.5, 100, 360, 2).tiles).toEqual([]);
+    expect(computeTileLayout(100, 0.5, 360, 2).tiles).toEqual([]);
+    expect(computeTileLayout(Number.NaN, 100, 360, 2).tiles).toEqual([]);
+  });
+
+  it('guarantees exact integer shared CSS tile edges across exhaustive (w, h, cssWidth, dpr) sweeps', () => {
+    const assertIntegerSharedEdges = (
+      w: number,
+      h: number,
+      cssW: number,
+      dpr: number,
+      maxTileDevicePx?: number,
+    ): void => {
+      const label = `${w}x${h} @ cssW=${cssW} dpr=${dpr}${maxTileDevicePx ? ` maxPx=${maxTileDevicePx}` : ''}`;
+      const layout = computeTileLayout(w, h, cssW, dpr, maxTileDevicePx);
+      expect(layout.tiles.length, label).toBeGreaterThan(0);
+      expect(Number.isInteger(layout.totalPreviewCssHeight), label).toBe(true);
+      expect(layout.totalPreviewCssHeight, label).toBeGreaterThanOrEqual(0);
+      expect(layout.tiles[0]!.cssTop, label).toBe(0);
+
+      for (let i = 0; i < layout.tiles.length; i++) {
+        const slot = layout.tiles[i]!;
+        expect(Number.isInteger(slot.cssTop), label).toBe(true);
+        expect(Number.isInteger(slot.cssHeight), label).toBe(true);
+        expect(slot.cssTop, label).toBeGreaterThanOrEqual(0);
+        expect(slot.cssHeight, label).toBeGreaterThanOrEqual(0);
+        expect(slot.targetDeviceHeight, label).toBeLessThanOrEqual(
+          maxTileDevicePx ?? DEFAULT_MAX_TILE_DEVICE_PX,
+        );
+        expect(slot.targetDeviceWidth * slot.targetDeviceHeight, label).toBeLessThanOrEqual(
+          MAX_TILE_DEVICE_PIXELS,
+        );
+        if (i + 1 < layout.tiles.length) {
+          const next = layout.tiles[i + 1]!;
+          expect(slot.cssTop + slot.cssHeight, label).toBe(next.cssTop);
+        }
+      }
+
+      const last = layout.tiles[layout.tiles.length - 1]!;
+      expect(last.cssTop + last.cssHeight, label).toBe(layout.totalPreviewCssHeight);
+    };
+
+    // 1. Real iPhone 16 Pro stitched height (1206x7143) across cssPreviewWidth = 340..420 & dpr = 1, 2, 3.
+    for (const dpr of [1, 2, 3]) {
+      for (let cssW = 340; cssW <= 420; cssW++) {
+        assertIntegerSharedEdges(1206, 7143, cssW, dpr);
+      }
+      // Sub-pixel viewport widths reported by mobile browsers.
+      for (const fracCssW of [375.5, 390.25, 393.33, 414.75]) {
+        assertIntegerSharedEdges(1206, 7143, fracCssW, dpr);
+      }
+    }
+
+    // 2. Extreme narrow, tall, short, prime, and small-max-tile-px combinations.
+    const extremeDims: Array<readonly [number, number]> = [
+      [1, 5000],
+      [2, 7143],
+      [17, 12345],
+      [402, 874],
+      [402, 65535],
+      [403, 7143],
+      [1179, 9973],
+      [1206, 1],
+      [1206, 3],
+      [1206, 100000],
+      [1290, 15437],
+      [4000, 1],
+      [10000, 1],
+    ];
+    for (const [w, h] of extremeDims) {
+      for (const cssW of [1, 123, 360, 393, 1280]) {
+        for (const dpr of [1, 2, 3]) {
+          assertIntegerSharedEdges(w, h, cssW, dpr);
+        }
+      }
+    }
+
+    // High tile-count sweep with tight maxTileDevicePx.
+    assertIntegerSharedEdges(1206, 7143, 393, 3, 64);
+    assertIntegerSharedEdges(402, 12000, 361, 2, 128);
+  });
+
+  it('emits strictly integer top/height pixel strings with zero gaps from TiledPreview.mount()', async () => {
+    interface FakeElement {
+      readonly tagName: string;
+      className: string;
+      readonly dataset: Record<string, string>;
+      readonly style: Record<string, string>;
+      readonly classList: {
+        add: (...names: string[]) => void;
+        remove: (...names: string[]) => void;
+      };
+      clientWidth: number;
+      width: number;
+      height: number;
+      readonly children: FakeElement[];
+      textContent: string;
+      append: (...nodes: FakeElement[]) => void;
+      addEventListener: () => void;
+    }
+
+    const createFakeElement = (tag: string, viewportWidthRef: { value: number }): FakeElement => {
+      const classes = new Set<string>();
+      const children: FakeElement[] = [];
+      let text = '';
+      const el: FakeElement = {
+        tagName: tag.toUpperCase(),
+        get className() {
+          return Array.from(classes).join(' ');
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const part of v.split(/\s+/u)) {
+            if (part) classes.add(part);
+          }
+        },
+        dataset: {},
+        style: {},
+        classList: {
+          add: (...names: string[]) => {
+            for (const n of names) classes.add(n);
+          },
+          remove: (...names: string[]) => {
+            for (const n of names) classes.delete(n);
+          },
+        },
+        get clientWidth() {
+          return classes.has('tiled-viewport') ? viewportWidthRef.value : 0;
+        },
+        set clientWidth(v: number) {
+          if (classes.has('tiled-viewport')) {
+            viewportWidthRef.value = v;
+          }
+        },
+        width: 0,
+        height: 0,
+        children,
+        get textContent() {
+          return text;
+        },
+        set textContent(v: string) {
+          text = v;
+          if (v === '') {
+            children.length = 0;
+          }
+        },
+        append: (...nodes: FakeElement[]) => {
+          children.push(...nodes);
+        },
+        addEventListener: () => {},
+      };
+      return el;
+    };
+
+    // Dynamic specifier avoids pulling DOM-only types into tsconfig.node.json while exercising the real module.
+    // Hoisted before global stubbing so the document/window stub window is strictly synchronous.
+    const tiledPreviewModulePath = '../../web/src/ui/tiled-preview.ts';
+    const mod = (await import(tiledPreviewModulePath)) as {
+      TiledPreview: new (callbacks: {
+        readonly onRequestTile: (
+          tileIndex: number,
+          startRow: number,
+          rowCount: number,
+          targetWidth: number,
+        ) => void;
+      }) => {
+        readonly element: FakeElement;
+        mount: (
+          stitchedWidth: number,
+          stitchedHeight: number,
+          seams: readonly SeamRecord[],
+          debugEnabled: boolean,
+        ) => void;
+        clear: () => void;
+      };
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const hadDocument = Object.prototype.hasOwnProperty.call(g, 'document');
+    const prevDocument = g.document;
+    const hadWindow = Object.prototype.hasOwnProperty.call(g, 'window');
+    const prevWindow = g.window;
+
+    const viewportWidthRef = { value: 393 };
+    const windowStub = { devicePixelRatio: 3 };
+    g.document = {
+      createElement: (tag: string) => createFakeElement(tag, viewportWidthRef),
+    };
+    g.window = windowStub;
+
+    try {
+      const requestedTiles: number[] = [];
+      const preview = new mod.TiledPreview({
+        onRequestTile: (tileIndex) => {
+          requestedTiles.push(tileIndex);
+        },
+      });
+
+      const mountCases: Array<readonly [number, number, number, number]> = [
+        [1206, 7143, 340, 1],
+        [1206, 7143, 375, 2],
+        [1206, 7143, 390, 3],
+        [1206, 7143, 393, 3],
+        [1206, 7143, 414, 3],
+        [1206, 7143, 420, 2],
+        [1170, 25000, 390, 3],
+        [402, 8740, 361, 2],
+      ];
+
+      const intPxRe = /^\d+px$/u;
+
+      for (const [w, h, cssW, dpr] of mountCases) {
+        const label = `mount ${w}x${h} @ cssW=${cssW} dpr=${dpr}`;
+        viewportWidthRef.value = cssW;
+        windowStub.devicePixelRatio = dpr;
+        requestedTiles.length = 0;
+
+        preview.mount(w, h, [], false);
+
+        const viewportEl = preview.element.children[1]!;
+        const containerEl = viewportEl.children[0]!;
+        expect(containerEl.className, label).toContain('tiled-container');
+        expect(containerEl.style.height, label).toMatch(intPxRe);
+
+        const totalHeightPx = Number.parseInt(containerEl.style.height!, 10);
+        const slots = containerEl.children;
+        expect(slots.length, label).toBeGreaterThan(1);
+        expect(requestedTiles.length, label).toBeGreaterThan(0);
+
+        let expectedTop = 0;
+        for (let i = 0; i < slots.length; i++) {
+          const slotEl = slots[i]!;
+          expect(slotEl.className, label).toContain('tile-slot');
+          expect(slotEl.style.top, `${label} slot[${i}].top`).toMatch(intPxRe);
+          expect(slotEl.style.height, `${label} slot[${i}].height`).toMatch(intPxRe);
+
+          const topPx = Number.parseInt(slotEl.style.top!, 10);
+          const heightPx = Number.parseInt(slotEl.style.height!, 10);
+          expect(topPx, `${label} slot[${i}] contiguous`).toBe(expectedTop);
+          expectedTop += heightPx;
+        }
+
+        expect(expectedTop, `${label} total container height`).toBe(totalHeightPx);
+      }
+
+      preview.clear();
+    } finally {
+      if (hadDocument) {
+        g.document = prevDocument;
+      } else {
+        delete g.document;
+      }
+      if (hadWindow) {
+        g.window = prevWindow;
+      } else {
+        delete g.window;
+      }
+    }
   });
 
   it('maps full-res seam Y to exact global and per-tile CSS Y coordinates', () => {
@@ -106,13 +368,25 @@ describe('tile-math virtualization & coordinate mapping', () => {
       mapSeamYToCssY(layout.stitchedHeight / 2, layout.stitchedHeight, layout.totalPreviewCssHeight),
     ).toBeCloseTo(layout.totalPreviewCssHeight / 2, 6);
 
-    // Every tile's local CSS Y plus tile.cssTop must match global mapSeamYToCssY!
-    for (const tile of layout.tiles) {
+    // Every tile's local CSS Y plus tile.cssTop must stay aligned with global mapSeamYToCssY
+    // within <= 0.5 px integer-edge rounding, and connect continuously at every shared boundary.
+    for (let i = 0; i < layout.tiles.length; i++) {
+      const tile = layout.tiles[i]!;
       const midY = tile.startRow + tile.rowCount / 2;
       const localY = mapSeamYToTileCssY(midY, tile);
       expect(localY).not.toBeNull();
       const globalY = mapSeamYToCssY(midY, layout.stitchedHeight, layout.totalPreviewCssHeight);
-      expect(tile.cssTop + localY!).toBeCloseTo(globalY, 5);
+      expect(Math.abs(tile.cssTop + localY! - globalY)).toBeLessThanOrEqual(0.5);
+
+      const endRow = tile.startRow + tile.rowCount;
+      expect(mapSeamYToTileCssY(tile.startRow, tile)).toBe(0);
+      expect(mapSeamYToTileCssY(endRow, tile)).toBe(tile.cssHeight);
+      if (i + 1 < layout.tiles.length) {
+        const nextTile = layout.tiles[i + 1]!;
+        expect(tile.cssTop + mapSeamYToTileCssY(endRow, tile)!).toBe(
+          nextTile.cssTop + mapSeamYToTileCssY(endRow, nextTile)!,
+        );
+      }
 
       // Out-of-tile coordinates return null.
       if (tile.startRow > 0) {

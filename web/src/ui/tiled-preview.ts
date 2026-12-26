@@ -85,7 +85,7 @@ export class TiledPreview {
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 
     this.layout = computeTileLayout(stitchedWidth, stitchedHeight, cssWidth, dpr);
-    this.containerEl.style.height = `${this.layout.totalPreviewCssHeight.toFixed(2)}px`;
+    this.containerEl.style.height = `${this.layout.totalPreviewCssHeight}px`;
 
     this.renderGapWarningBanner();
 
@@ -143,8 +143,8 @@ export class TiledPreview {
       const slotEl = document.createElement('div');
       slotEl.className = 'tile-slot';
       slotEl.dataset.tileIndex = String(slot.tileIndex);
-      slotEl.style.top = `${slot.cssTop.toFixed(2)}px`;
-      slotEl.style.height = `${slot.cssHeight.toFixed(2)}px`;
+      slotEl.style.top = `${slot.cssTop}px`;
+      slotEl.style.height = `${slot.cssHeight}px`;
 
       const canvas = document.createElement('canvas');
       canvas.className = 'tile-canvas';

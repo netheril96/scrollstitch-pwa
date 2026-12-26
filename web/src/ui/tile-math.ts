@@ -80,7 +80,10 @@ export interface VisibleTileDiff {
  * Guarantees every tile satisfies:
  * - `targetDeviceHeight <= maxTileDevicePx` (default `1024`)
  * - `targetDeviceWidth * targetDeviceHeight <= MAX_TILE_DEVICE_PIXELS` (`4,000,000`)
- * - contiguous `startRow`/`rowCount` covering `[0, stitchedHeight)` with zero gaps or overlaps.
+ * - contiguous `startRow`/`rowCount` covering `[0, stitchedHeight)` with zero gaps or overlaps
+ * - shared exact integer CSS edges: `cssTop`, `cssHeight`, and `totalPreviewCssHeight` are
+ *   non-negative integers with `tiles[i].cssTop + tiles[i].cssHeight === tiles[i + 1].cssTop`
+ *   and `tiles[last].cssTop + tiles[last].cssHeight === totalPreviewCssHeight`.
  */
 export function computeTileLayout(
   stitchedWidth: number,
@@ -89,12 +92,9 @@ export function computeTileLayout(
   dpr: number,
   maxTileDevicePx: number = DEFAULT_MAX_TILE_DEVICE_PX,
 ): TileLayout {
-  if (
-    !Number.isFinite(stitchedWidth) ||
-    !Number.isFinite(stitchedHeight) ||
-    stitchedWidth <= 0 ||
-    stitchedHeight <= 0
-  ) {
+  const safeW = Number.isFinite(stitchedWidth) ? Math.floor(stitchedWidth) : 0;
+  const safeH = Number.isFinite(stitchedHeight) ? Math.floor(stitchedHeight) : 0;
+  if (safeW <= 0 || safeH <= 0) {
     return {
       stitchedWidth: 0,
       stitchedHeight: 0,
@@ -105,11 +105,12 @@ export function computeTileLayout(
     };
   }
 
-  const safeW = Math.floor(stitchedWidth);
-  const safeH = Math.floor(stitchedHeight);
   const safeCssW = Math.max(1, Number.isFinite(cssPreviewWidth) ? cssPreviewWidth : safeW);
   const safeDpr = Math.max(1, Number.isFinite(dpr) ? dpr : 1);
-  const safeMaxPx = Math.max(1, Math.floor(Number.isFinite(maxTileDevicePx) ? maxTileDevicePx : DEFAULT_MAX_TILE_DEVICE_PX));
+  const safeMaxPx = Math.max(
+    1,
+    Math.floor(Number.isFinite(maxTileDevicePx) ? maxTileDevicePx : DEFAULT_MAX_TILE_DEVICE_PX),
+  );
 
   const targetDeviceWidth = Math.max(
     1,
@@ -126,7 +127,7 @@ export function computeTileLayout(
     Math.floor((maxTileDeviceHeight * safeW) / targetDeviceWidth),
   );
 
-  const totalPreviewCssHeight = (safeH / safeW) * safeCssW;
+  const exactTotalCssHeight = (safeH / safeW) * safeCssW;
   const tiles: TileSlot[] = [];
 
   let startRow = 0;
@@ -137,8 +138,8 @@ export function computeTileLayout(
       1,
       Math.floor((rowCount * targetDeviceWidth) / safeW),
     );
-    const cssTop = (startRow / safeH) * totalPreviewCssHeight;
-    const cssBottom = ((startRow + rowCount) / safeH) * totalPreviewCssHeight;
+    const cssTop = Math.round((startRow / safeH) * exactTotalCssHeight);
+    const cssBottom = Math.round(((startRow + rowCount) / safeH) * exactTotalCssHeight);
     const cssHeight = Math.max(0, cssBottom - cssTop);
 
     tiles.push({
@@ -154,6 +155,11 @@ export function computeTileLayout(
     startRow += rowCount;
     tileIndex += 1;
   }
+
+  const totalPreviewCssHeight =
+    tiles.length > 0
+      ? tiles[tiles.length - 1]!.cssTop + tiles[tiles.length - 1]!.cssHeight
+      : 0;
 
   return {
     stitchedWidth: safeW,
