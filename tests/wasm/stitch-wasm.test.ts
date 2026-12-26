@@ -1302,4 +1302,121 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
       bounceSession.free();
     }
   });
+
+  it('supports backward-compatible detectForManualTrim(undefined | false | true) for Safari collapsing bars', () => {
+    const width = 200;
+    const frameH = 440;
+    const baseTopH = 28; // compact fixed header 0..28
+    const extraTopMax = 24; // expanded top bar reaches 52
+    const botMaxH = 40; // auto-hiding bottom toolbar reaches 400..440
+    const page = makeTexturedPageRgba(width, 1400);
+
+    const paintBarRgba = (
+      frame: Uint8Array,
+      y0: number,
+      y1: number,
+      baseVal: number,
+      withGlyphs: boolean,
+    ) => {
+      for (let y = y0; y < y1; y++) {
+        for (let x = 0; x < width; x++) {
+          let v = baseVal;
+          if (withGlyphs) {
+            const isBorder = y === y0 || y + 1 === y1;
+            const isGlyph =
+              y > y0 + 2 &&
+              y + 2 < y1 &&
+              x >= 20 &&
+              x < width - 20 &&
+              y % 4 < 2 &&
+              x % 8 < 4;
+            if (isBorder) v = 120;
+            else if (isGlyph) v = 30;
+          }
+          const idx = (y * width + x) * 4;
+          frame[idx] = v;
+          frame[idx + 1] = v;
+          frame[idx + 2] = v;
+          frame[idx + 3] = 255;
+        }
+      }
+    };
+
+    const timeline: Array<[number, number]> = [
+      [0, 1.0],
+      [10, 0.7],
+      [24, 0.3],
+      [48, 0.0],
+      [84, 0.0],
+      [124, 0.0],
+      [164, 0.0],
+      [144, 1.0], // mid-scroll upward nudge re-expands both bars to 1.0
+      [184, 0.0],
+      [224, 0.0],
+    ];
+
+    const probe = new WasmChromeProbe(width, frameH);
+    try {
+      timeline.forEach(([sy, prog], idx) => {
+        const frame = sliceBandRgba(page, width, sy, frameH);
+        paintBarRgba(frame, 0, baseTopH, 240, true);
+        const extraTop = Math.round(extraTopMax * prog);
+        if (extraTop > 0) {
+          paintBarRgba(frame, baseTopH, baseTopH + extraTop, 236, true);
+        }
+        const botH = Math.round(botMaxH * prog);
+        if (botH > 0) {
+          paintBarRgba(frame, frameH - botH, frameH, 236, true);
+        }
+        probe.pushFrameRgbaAt(frame, idx * 250_000);
+      });
+
+      // 1. 0-arg call (backward-compatible default = false)
+      const omitted = probe.detectForManualTrim() as {
+        cropTop: number;
+        cropBottom: number;
+        baseCropTop: number;
+        baseCropBottom: number;
+        envelopeExpanded: boolean;
+        frameHeight: number;
+      };
+      assertNoBigInt(omitted);
+      expect(omitted.envelopeExpanded).toBe(false);
+      expect(omitted.cropTop).toBe(omitted.baseCropTop);
+      expect(omitted.cropBottom).toBe(omitted.baseCropBottom);
+      expect(omitted.cropTop).toBe(baseTopH);
+      expect(omitted.cropBottom).toBe(frameH);
+
+      // 2. Explicit false matches 0-arg call bit-for-bit
+      const disabled = probe.detectForManualTrim(false) as typeof omitted;
+      assertNoBigInt(disabled);
+      expect(disabled).toEqual(omitted);
+
+      // 3. Explicit true expands safe envelope over both collapsing top & bottom bars
+      const enabled = probe.detectForManualTrim(true) as typeof omitted;
+      assertNoBigInt(enabled);
+      expect(enabled.envelopeExpanded).toBe(true);
+      expect(enabled.baseCropTop).toBe(baseTopH);
+      expect(enabled.baseCropBottom).toBe(frameH);
+      expect(enabled.cropTop).toBeGreaterThan(enabled.baseCropTop);
+      expect(enabled.cropBottom).toBeLessThan(enabled.baseCropBottom);
+      expect(enabled.cropTop).toBeGreaterThanOrEqual(baseTopH + extraTopMax - 2);
+      expect(enabled.cropBottom).toBeLessThanOrEqual(frameH - botMaxH + 2);
+
+      // 4. exportStaticBgLuma remains valid after detectForManualTrim(true)
+      const bgExport = probe.exportStaticBgLuma() as {
+        sourceWidth: number;
+        dsWidth: number;
+        height: number;
+        bgLuma: Uint8Array;
+        inlierMask: Uint8Array;
+      };
+      expect(bgExport.sourceWidth).toBe(width);
+      expect(bgExport.height).toBe(frameH);
+      expect(bgExport.bgLuma.length).toBe(bgExport.dsWidth * frameH);
+      expect(bgExport.inlierMask.length).toBe(bgExport.dsWidth * frameH);
+    } finally {
+      probe.free();
+    }
+  });
 });

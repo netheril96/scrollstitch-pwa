@@ -1,6 +1,9 @@
+use crate::background::StaticBgLuma;
+use crate::matcher::{CONFIDENCE_THRESHOLD, DownscaledBand, match_bands, match_bands_local};
 use crate::types::{
     BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, ChromeStopReason, CropBand, FrameDims,
-    MIN_ACTIVE_BAND_PX, ProbePairMetrics, RoiHorizontalLayout, StitchError, TrimReason,
+    MIN_ACTIVE_BAND_PX, MatchOutcome, ProbePairMetrics, RoiHorizontalLayout, StitchError,
+    TrimReason,
 };
 
 /// Minimum central-band MAD between consecutive probe frames required to classify
@@ -43,6 +46,22 @@ const AUTOTRIM_DARK_REL_DROP_FRAC: f32 = 0.40;
 const AUTOTRIM_BOTH_BORDERS_MIN_MAD: f32 = 18.0;
 const AUTOTRIM_BOTH_BORDERS_SCALE: f32 = 3.0;
 const AUTOTRIM_SINGLE_BORDER_SPIKE_MAD: f32 = 32.0;
+
+/// Opt-in collapsing chrome safe-envelope detector constants.
+const COLLAPSE_CORE_TOP_PCT: u64 = 22;
+const COLLAPSE_CORE_BOT_PCT: u64 = 80;
+const COLLAPSE_MIN_PAIR_DY: u32 = 8;
+const COLLAPSE_CROSS_PAIR_REFINE_RADIUS: u32 = 12;
+const COLLAPSE_MAX_CORE_MAD: f32 = 16.0;
+const COLLAPSE_MIN_ROW_MAD: f32 = 14.0;
+const COLLAPSE_CORE_MAD_SCALE: f32 = 3.0;
+const MAX_ENVELOPE_EXPAND_PCT: u64 = 15;
+const COLLAPSE_PAD_GAP_PCT: u64 = 3;
+const COLLAPSE_PAD_GAP_MIN: usize = 4;
+const COLLAPSE_PAD_GAP_MAX: usize = 24;
+const MIN_ENVELOPE_EXPAND_ROWS: u32 = 6;
+const COLLAPSE_MIN_FG_COLS: usize = 4;
+const COLLAPSE_BG_FG_DIFF_THRESHOLD: u8 = 10;
 
 /// Borrowed `4×`-horizontally-downscaled ROI luma probe frame paired with its presentation timestamp.
 #[derive(Debug, Clone, Copy)]
@@ -1325,6 +1344,720 @@ pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetectio
     }
 
     detect_chrome_from_pairs(height_u32, &pairs)
+}
+
+/// Result of opt-in collapsing top header and auto-hiding bottom toolbar safe-envelope detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollapsingEnvelopeResult {
+    pub base_crop: CropBand,
+    pub crop: CropBand,
+    pub top_expanded_px: u32,
+    pub bottom_expanded_px: u32,
+}
+
+impl CollapsingEnvelopeResult {
+    /// Returns `true` if either the top or bottom boundary expanded beyond `base_crop`.
+    pub const fn expanded(&self) -> bool {
+        self.top_expanded_px > 0 || self.bottom_expanded_px > 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StaticBgMaskRef<'a> {
+    bg_luma: &'a [u8],
+    inlier_mask: &'a [u8],
+}
+
+/// Computes `(mad, evaluated_cols)` between `frame_a[ya]` and `frame_b[yb]` across `0..ds_w`.
+///
+/// When `static_bg` is `Some`, skips static-background inlier columns (`inlier_mask != 0` at
+/// either `ya` or `yb`) and inter-bubble wallpaper gaps where both frames agree with `bg_luma`
+/// within [`COLLAPSE_BG_FG_DIFF_THRESHOLD`], returning `None` if fewer than `min_cols` foreground
+/// columns remain.
+fn aligned_row_mad(
+    frame_a: &[u8],
+    ya: usize,
+    frame_b: &[u8],
+    yb: usize,
+    ds_w: usize,
+    static_bg: Option<StaticBgMaskRef<'_>>,
+    min_cols: usize,
+) -> Option<(f32, u64)> {
+    let off_a = ya * ds_w;
+    let off_b = yb * ds_w;
+    let ra = &frame_a[off_a..off_a + ds_w];
+    let rb = &frame_b[off_b..off_b + ds_w];
+
+    let mut diff_sum: u64 = 0;
+    let mut cols: u64 = 0;
+
+    match static_bg {
+        None => {
+            for (&pa, &pb) in ra.iter().zip(rb.iter()) {
+                diff_sum += u64::from(pa.abs_diff(pb));
+            }
+            cols = ds_w as u64;
+        }
+        Some(bg) => {
+            let ma = &bg.inlier_mask[off_a..off_a + ds_w];
+            let mb = &bg.inlier_mask[off_b..off_b + ds_w];
+            let bga = &bg.bg_luma[off_a..off_a + ds_w];
+            let bgb = &bg.bg_luma[off_b..off_b + ds_w];
+            for x in 0..ds_w {
+                if ma[x] != 0 || mb[x] != 0 {
+                    continue;
+                }
+                let pa = ra[x];
+                let pb = rb[x];
+                if pa.abs_diff(bga[x]) <= COLLAPSE_BG_FG_DIFF_THRESHOLD
+                    && pb.abs_diff(bgb[x]) <= COLLAPSE_BG_FG_DIFF_THRESHOLD
+                {
+                    continue;
+                }
+                diff_sum += u64::from(pa.abs_diff(pb));
+                cols += 1;
+            }
+        }
+    }
+
+    if (cols as usize) < min_cols || cols == 0 {
+        None
+    } else {
+        Some(((diff_sum as f64 / cols as f64) as f32, cols))
+    }
+}
+
+/// Walks outward from index `0` (immediately adjacent to `base_crop`), allowing gaps of
+/// `<= max_pad_gap` `false` padding rows before or between mismatched sub-blocks (e.g., bar
+/// padding -> icons -> padding -> bottom hairline), stopping as soon as a `false` gap exceeds
+/// `max_pad_gap`.
+///
+/// Returns the farthest end offset (`last_true_end`) **only** when at least one contiguous
+/// `true` block has length `>= MIN_ENVELOPE_EXPAND_ROWS (6)` rows.
+fn measure_boundary_mismatch_depth(mismatched_flags: &[bool], max_pad_gap: usize) -> u32 {
+    let mut cur_true_run = 0usize;
+    let mut max_true_run = 0usize;
+    let mut cur_false_gap = 0usize;
+    let mut last_true_end = 0usize;
+
+    for (idx, &is_mismatched) in mismatched_flags.iter().enumerate() {
+        if is_mismatched {
+            cur_false_gap = 0;
+            cur_true_run += 1;
+            max_true_run = max_true_run.max(cur_true_run);
+            last_true_end = idx + 1;
+        } else {
+            cur_true_run = 0;
+            cur_false_gap += 1;
+            if cur_false_gap > max_pad_gap {
+                break;
+            }
+        }
+    }
+
+    if max_true_run >= MIN_ENVELOPE_EXPAND_ROWS as usize {
+        last_true_end as u32
+    } else {
+        0
+    }
+}
+
+/// Normalizes a verified match `(a, b, dy)` (`|dy| > 0`) into `(p_idx, q_idx, delta)` such that
+/// `Q` scrolled down by `delta > 0` relative to `P` (so `Q[y]` aligns with `P[y + delta]`).
+#[inline]
+fn normalize_scroll_pair(a: usize, b: usize, dy: i32) -> (usize, usize, usize) {
+    debug_assert_ne!(dy, 0);
+    if dy > 0 {
+        (a, b, dy as usize)
+    } else {
+        (b, a, dy.unsigned_abs() as usize)
+    }
+}
+
+/// Lazily verifies and caches direct core-band offsets `dy(a -> b)` within a connected component
+/// so multi-frame disambiguation never suffers cumulative drift or redundant matching work.
+struct PairDyCache<'a> {
+    n: usize,
+    core_bands: &'a [DownscaledBand],
+    rel_y: &'a [i64],
+    entries: Vec<Option<Option<i32>>>,
+}
+
+impl<'a> PairDyCache<'a> {
+    fn new(core_bands: &'a [DownscaledBand], rel_y: &'a [i64]) -> Self {
+        let n = core_bands.len();
+        Self {
+            n,
+            core_bands,
+            rel_y,
+            entries: vec![None; n * n],
+        }
+    }
+
+    fn record(&mut self, a: usize, b: usize, dy: Option<i32>) {
+        self.entries[a * self.n + b] = Some(dy);
+        self.entries[b * self.n + a] = Some(dy.and_then(i32::checked_neg));
+    }
+
+    fn verified_dy(&mut self, a: usize, b: usize) -> Result<Option<i32>, StitchError> {
+        if a == b {
+            return Ok(Some(0));
+        }
+        if let Some(cached) = self.entries[a * self.n + b] {
+            return Ok(cached);
+        }
+        let est = self.rel_y[b].saturating_sub(self.rel_y[a]);
+        let core_h = self.core_bands[a].height();
+        let max_shift = core_h.saturating_sub(crate::types::MIN_OVERLAP_PX);
+        if est.unsigned_abs() > u64::from(max_shift) {
+            self.record(a, b, None);
+            return Ok(None);
+        }
+        let outcome = match_bands_local(
+            &self.core_bands[a],
+            &self.core_bands[b],
+            est as i32,
+            COLLAPSE_CROSS_PAIR_REFINE_RADIUS,
+        )?;
+        let verified = match outcome {
+            MatchOutcome::Static => Some(0),
+            MatchOutcome::Matched { dy, confidence, .. } if confidence >= CONFIDENCE_THRESHOLD => {
+                Some(dy)
+            }
+            _ => None,
+        };
+        self.record(a, b, verified);
+        Ok(verified)
+    }
+}
+
+/// Checks whether row `y` of `frame_idx` is proven to be clean scrolling content by agreeing
+/// (`mad <= row_thresh`) with at least one other directly verified frame `r` (`r != frame_idx`,
+/// `r != exclude_idx`) in the same connected component at a *different* vertical screen coordinate
+/// `y_r = y - dy(frame_idx -> r)` within `[y_min .. y_max)`.
+#[allow(clippy::too_many_arguments)]
+fn is_row_proven_clean(
+    frames: &[&[u8]],
+    frame_idx: usize,
+    y: usize,
+    exclude_idx: usize,
+    comp_range: (usize, usize),
+    y_min: usize,
+    y_max: usize,
+    ds_w: usize,
+    bg_mask_ref: Option<StaticBgMaskRef<'_>>,
+    row_min_cols: usize,
+    row_thresh: f32,
+    dy_cache: &mut PairDyCache<'_>,
+) -> Result<bool, StitchError> {
+    let (c_start, c_end) = comp_range;
+    for r in c_start..c_end {
+        if r == frame_idx || r == exclude_idx {
+            continue;
+        }
+        let Some(dy_fr) = dy_cache.verified_dy(frame_idx, r)? else {
+            continue;
+        };
+        if dy_fr.unsigned_abs() < COLLAPSE_MIN_PAIR_DY {
+            continue;
+        }
+        let y_r_i64 = (y as i64) - i64::from(dy_fr);
+        if y_r_i64 < (y_min as i64) || y_r_i64 >= (y_max as i64) {
+            continue;
+        }
+        let y_r = y_r_i64 as usize;
+        if aligned_row_mad(
+            frames[frame_idx],
+            y,
+            frames[r],
+            y_r,
+            ds_w,
+            bg_mask_ref,
+            row_min_cols,
+        )
+        .is_some_and(|(mad, _)| mad <= row_thresh)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Composable opt-in post-pass on top of [`detect_chrome_from_pairs`] that expands `base_crop`
+/// to a safe envelope covering collapsing top headers (Safari shrink/slide, iOS
+/// `prefersLargeTitles`, X/Reddit scroll-linked slide-hide) and auto-hiding bottom toolbars.
+///
+/// Operates on `4×`-horizontally-downscaled ROI luma probe frames inside the trim window,
+/// verifies all cross-pairs directly on a safe inner core band `[22%..80%)`, masks detected
+/// static photo backgrounds, disambiguates `+delta` scans via multi-frame clean-row verification,
+/// caps per-side expansion at `15%` of frame height, and guarantees the resulting active band
+/// retains at least `max(height / 2, MIN_ACTIVE_BAND_PX)` rows (and never shrinks below
+/// `base_crop` if `base_crop` is already tighter).
+pub fn expand_collapsing_chrome_envelope(
+    layout: RoiHorizontalLayout,
+    height: u32,
+    frames: &[&[u8]],
+    base_crop: CropBand,
+    static_bg: Option<&StaticBgLuma>,
+) -> Result<CollapsingEnvelopeResult, StitchError> {
+    if height < MIN_ACTIVE_BAND_PX {
+        return Err(StitchError::InvalidCropBand {
+            top: 0,
+            bottom: height,
+            frame_height: height,
+            min_active_band_px: MIN_ACTIVE_BAND_PX,
+        });
+    }
+    if base_crop.frame_height() != height {
+        return Err(StitchError::InvalidCropBand {
+            top: base_crop.top(),
+            bottom: base_crop.bottom(),
+            frame_height: height,
+            min_active_band_px: MIN_ACTIVE_BAND_PX,
+        });
+    }
+    if frames.len() < 2 {
+        return Err(StitchError::InsufficientFramesInTrimRange {
+            frame_count: frames.len() as u32,
+        });
+    }
+
+    let expected_len = layout.luma_len(height)?;
+    for frame in frames {
+        if frame.len() != expected_len {
+            return Err(StitchError::InvalidBufferLength {
+                expected: expected_len as u64,
+                actual: frame.len() as u64,
+            });
+        }
+    }
+
+    if let Some(bg) = static_bg
+        && (bg.layout() != layout || bg.height() != height)
+    {
+        return Err(StitchError::InvalidConfig(format!(
+            "static background layout/height ({}x{}) does not match probe frames ({}x{height})",
+            bg.layout().source_width(),
+            bg.height(),
+            layout.source_width(),
+        )));
+    }
+
+    // 1. Evaluate static-background detection strictly on `base_crop`.
+    let base_static_bg_detected = static_bg
+        .map(|bg| bg.analyze_crop_band(base_crop).map(|s| s.detected))
+        .transpose()?
+        .unwrap_or(false);
+    let bg_mask_ref = if base_static_bg_detected {
+        static_bg.map(|bg| StaticBgMaskRef {
+            bg_luma: bg.bg_luma(),
+            inlier_mask: bg.inlier_mask(),
+        })
+    } else {
+        None
+    };
+
+    // 2. Build safe inner core band `[max(base_top, 22%) .. min(base_bot, 80%))` using `u64` math.
+    let pct_top = ((u64::from(height) * COLLAPSE_CORE_TOP_PCT) / 100) as u32;
+    let pct_bot = ((u64::from(height) * COLLAPSE_CORE_BOT_PCT) / 100) as u32;
+    let core_top = base_crop.top().max(pct_top);
+    let core_bot = base_crop.bottom().min(pct_bot);
+    let core_crop = if core_bot >= core_top.saturating_add(MIN_ACTIVE_BAND_PX) {
+        CropBand::new(core_top, core_bot, height)?
+    } else {
+        base_crop
+    };
+
+    let core_bg_band = if base_static_bg_detected {
+        static_bg.map(|bg| bg.slice_crop_band(core_crop)).transpose()?
+    } else {
+        None
+    };
+
+    let ds_w = layout.ds_width() as usize;
+    let core_byte_start = (core_crop.top() as usize) * ds_w;
+    let core_byte_end = (core_crop.bottom() as usize) * ds_w;
+    let mut core_bands = Vec::with_capacity(frames.len());
+    for frame in frames {
+        core_bands.push(DownscaledBand::from_roi_downscaled_luma_with_bg(
+            &frame[core_byte_start..core_byte_end],
+            layout,
+            core_crop.active_height(),
+            core_bg_band.as_ref(),
+        )?);
+    }
+
+    // 3. Consecutive core matching & connected-component relative `scroll_y` tracking.
+    let n = frames.len();
+    let mut comp_id = vec![0usize; n];
+    let mut rel_y = vec![0i64; n];
+    let mut cur_comp = 0usize;
+    let mut comp_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut comp_start = 0usize;
+    let mut upward_anchors: Vec<usize> = Vec::new();
+
+    // Deduplicated pair keys `(min(a,b), max(a,b))` already inspected.
+    let mut seen_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut verified_pairs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut consecutive_dys: Vec<(usize, usize, Option<i32>)> = Vec::with_capacity(n - 1);
+
+    for i in 0..(n - 1) {
+        match match_bands(&core_bands[i], &core_bands[i + 1])? {
+            MatchOutcome::Static => {
+                comp_id[i + 1] = cur_comp;
+                rel_y[i + 1] = rel_y[i];
+                consecutive_dys.push((i, i + 1, Some(0)));
+            }
+            MatchOutcome::Matched { dy, confidence, .. } if confidence >= CONFIDENCE_THRESHOLD => {
+                comp_id[i + 1] = cur_comp;
+                rel_y[i + 1] = rel_y[i].saturating_add(i64::from(dy));
+                consecutive_dys.push((i, i + 1, Some(dy)));
+                if dy < 0 {
+                    upward_anchors.push(i + 1);
+                }
+                if dy.unsigned_abs() >= COLLAPSE_MIN_PAIR_DY {
+                    seen_pairs.push((i, i + 1));
+                    verified_pairs.push(normalize_scroll_pair(i, i + 1, dy));
+                }
+            }
+            MatchOutcome::Matched { .. } | MatchOutcome::LowConfidenceGap { .. } => {
+                consecutive_dys.push((i, i + 1, None));
+                comp_ranges.push((comp_start, i + 1));
+                cur_comp += 1;
+                comp_start = i + 1;
+                comp_id[i + 1] = cur_comp;
+                rel_y[i + 1] = 0;
+            }
+        }
+    }
+    comp_ranges.push((comp_start, n));
+
+    let mut dy_cache = PairDyCache::new(&core_bands, &rel_y);
+    for (a, b, dy_opt) in consecutive_dys {
+        dy_cache.record(a, b, dy_opt);
+    }
+
+    // 4. Directly verify up to 3 key cross-pairs per component anchor (component start + upward
+    //    reversal frames) to eliminate cumulative drift and capture expanded-vs-collapsed frames.
+    let max_pair_delta = core_crop.active_height() / 2;
+    if max_pair_delta >= COLLAPSE_MIN_PAIR_DY {
+        for &(c_start, c_end) in &comp_ranges {
+            if c_end - c_start < 2 {
+                continue;
+            }
+            let mut anchors = Vec::new();
+            anchors.push(c_start);
+            for &u in &upward_anchors {
+                if u >= c_start && u < c_end && !anchors.contains(&u) {
+                    anchors.push(u);
+                }
+            }
+
+            for p in anchors {
+                // Gather candidates `q` in the same component with `|est_dy| ∈ [8 ..= max_pair_delta]`.
+                let mut candidates: Vec<(usize, i32, u32)> = Vec::new();
+                for q in c_start..c_end {
+                    if q == p {
+                        continue;
+                    }
+                    let key = (p.min(q), p.max(q));
+                    if seen_pairs.contains(&key) {
+                        continue;
+                    }
+                    let est_dy_i64 = rel_y[q].saturating_sub(rel_y[p]);
+                    let abs_dy = est_dy_i64.unsigned_abs();
+                    if abs_dy >= u64::from(COLLAPSE_MIN_PAIR_DY)
+                        && abs_dy <= u64::from(max_pair_delta)
+                    {
+                        candidates.push((q, est_dy_i64 as i32, abs_dy as u32));
+                    }
+                }
+                if candidates.is_empty() {
+                    continue;
+                }
+
+                // Select up to 3 representative targets: nearest (small delta for Top-of-P /
+                // Bottom-of-Q), mid-stride, and farthest (full transition delta).
+                let mut picked: Vec<(usize, i32)> = Vec::with_capacity(3);
+                if let Some(&(q, est, _)) = candidates.iter().min_by_key(|c| c.2) {
+                    picked.push((q, est));
+                }
+                let mid_target = max_pair_delta / 2;
+                if let Some(&(q, est, _)) = candidates
+                    .iter()
+                    .min_by_key(|c| c.2.abs_diff(mid_target))
+                    && !picked.iter().any(|&(pq, _)| pq == q)
+                {
+                    picked.push((q, est));
+                }
+                if let Some(&(q, est, _)) = candidates.iter().max_by_key(|c| c.2)
+                    && !picked.iter().any(|&(pq, _)| pq == q)
+                {
+                    picked.push((q, est));
+                }
+
+                for (q, est_dy) in picked {
+                    let key = (p.min(q), p.max(q));
+                    if seen_pairs.contains(&key) {
+                        continue;
+                    }
+                    seen_pairs.push(key);
+
+                    let local_res = match_bands_local(
+                        &core_bands[p],
+                        &core_bands[q],
+                        est_dy,
+                        COLLAPSE_CROSS_PAIR_REFINE_RADIUS,
+                    )?;
+                    let verified = match local_res {
+                        MatchOutcome::Matched { dy, confidence, .. }
+                            if confidence >= CONFIDENCE_THRESHOLD
+                                && dy.unsigned_abs() >= COLLAPSE_MIN_PAIR_DY =>
+                        {
+                            Some(dy)
+                        }
+                        _ => match match_bands(&core_bands[p], &core_bands[q])? {
+                            MatchOutcome::Matched { dy, confidence, .. }
+                                if confidence >= CONFIDENCE_THRESHOLD
+                                    && dy.unsigned_abs() >= COLLAPSE_MIN_PAIR_DY =>
+                            {
+                                Some(dy)
+                            }
+                            _ => None,
+                        },
+                    };
+
+                    if let Some(dy) = verified {
+                        dy_cache.record(p, q, Some(dy));
+                        verified_pairs.push(normalize_scroll_pair(p, q, dy));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Padding-tolerant 4-directional boundary residual scan (decoupled from core_top/core_bot).
+    let max_expand = ((u64::from(height) * MAX_ENVELOPE_EXPAND_PCT) / 100).max(1) as u32;
+    let top_limit = base_crop
+        .top()
+        .saturating_add(max_expand)
+        .min(base_crop.bottom().saturating_sub(MIN_ACTIVE_BAND_PX));
+    let bot_limit = base_crop
+        .bottom()
+        .saturating_sub(max_expand)
+        .max(base_crop.top().saturating_add(MIN_ACTIVE_BAND_PX));
+    let max_pad_gap = ((u64::from(height) * COLLAPSE_PAD_GAP_PCT) / 100)
+        .clamp(COLLAPSE_PAD_GAP_MIN as u64, COLLAPSE_PAD_GAP_MAX as u64)
+        as usize;
+
+    let base_top = base_crop.top() as usize;
+    let base_bot = base_crop.bottom() as usize;
+    let top_lim = top_limit as usize;
+    let bot_lim = bot_limit as usize;
+    let core_top_u = core_crop.top() as usize;
+    let core_bot_u = core_crop.bottom() as usize;
+    let row_min_cols = if base_static_bg_detected {
+        COLLAPSE_MIN_FG_COLS
+    } else {
+        1
+    };
+
+    let mut max_top_expand = 0u32;
+    let mut max_bot_expand = 0u32;
+    let mut flags: Vec<bool> = Vec::with_capacity(max_expand as usize);
+
+    for (p_idx, q_idx, delta) in verified_pairs {
+        if delta == 0 || delta >= core_bot_u.saturating_sub(core_top_u) {
+            continue;
+        }
+        let frame_p = frames[p_idx];
+        let frame_q = frames[q_idx];
+        let pair_comp_range = comp_ranges[comp_id[p_idx]];
+        let pair_comp_size = pair_comp_range.1 - pair_comp_range.0;
+
+        // Compute `core_aligned_mad` over `[core_top .. core_bot - delta)` (Q[y] vs P[y + delta]).
+        let mut core_weighted_sum = 0.0f64;
+        let mut core_cols_total = 0u64;
+        for y in core_top_u..(core_bot_u - delta) {
+            if let Some((mad, cols)) =
+                aligned_row_mad(frame_q, y, frame_p, y + delta, ds_w, bg_mask_ref, 1)
+            {
+                core_weighted_sum += f64::from(mad) * (cols as f64);
+                core_cols_total += cols;
+            }
+        }
+        if core_cols_total < COLLAPSE_MIN_FG_COLS as u64 {
+            continue;
+        }
+        let core_aligned_mad = (core_weighted_sum / (core_cols_total as f64)) as f32;
+        if core_aligned_mad > COLLAPSE_MAX_CORE_MAD {
+            continue;
+        }
+        let row_thresh = COLLAPSE_MIN_ROW_MAD.max(COLLAPSE_CORE_MAD_SCALE * core_aligned_mad);
+
+        // Direction 1 — Top of Q: y ∈ [base_top .. min(top_lim, bot_lim - delta)), Q[y] vs P[y + delta].
+        let q_top_end = top_lim.min(bot_lim.saturating_sub(delta));
+        if q_top_end > base_top {
+            flags.clear();
+            for y in base_top..q_top_end {
+                let mismatched = aligned_row_mad(
+                    frame_q,
+                    y,
+                    frame_p,
+                    y + delta,
+                    ds_w,
+                    bg_mask_ref,
+                    row_min_cols,
+                )
+                .is_some_and(|(mad, _)| mad > row_thresh);
+                flags.push(mismatched);
+            }
+            let d1 = measure_boundary_mismatch_depth(&flags, max_pad_gap);
+            max_top_expand = max_top_expand.max(d1);
+        }
+
+        // Direction 2 — Top of P (gated on `pair_comp_size >= 3` and `delta < top_lim - base_top`):
+        // y_p ∈ [base_top + delta .. top_lim), P[y_p] vs Q[y_p - delta], rejecting any row `y_p`
+        // where `P[y_p]` is proven clean scrolling content by another component-aligned frame `R`.
+        if pair_comp_size >= 3 && delta < top_lim.saturating_sub(base_top) {
+            flags.clear();
+            for y_p in (base_top + delta)..top_lim {
+                let raw_mismatch = aligned_row_mad(
+                    frame_p,
+                    y_p,
+                    frame_q,
+                    y_p - delta,
+                    ds_w,
+                    bg_mask_ref,
+                    row_min_cols,
+                )
+                .is_some_and(|(mad, _)| mad > row_thresh);
+                let mismatched = if raw_mismatch {
+                    !is_row_proven_clean(
+                        frames,
+                        p_idx,
+                        y_p,
+                        q_idx,
+                        pair_comp_range,
+                        base_top,
+                        bot_lim,
+                        ds_w,
+                        bg_mask_ref,
+                        row_min_cols,
+                        row_thresh,
+                        &mut dy_cache,
+                    )?
+                } else {
+                    false
+                };
+                flags.push(mismatched);
+            }
+            let d2 = measure_boundary_mismatch_depth(&flags, max_pad_gap);
+            if d2 > 0 {
+                let total = (delta as u32)
+                    .saturating_add(d2)
+                    .min(top_limit - base_crop.top());
+                max_top_expand = max_top_expand.max(total);
+            }
+        }
+
+        // Direction 3 — Bottom of P: y downward from base_bot - 1 down to max(bot_lim, top_lim + delta),
+        // P[y] vs Q[y - delta].
+        let p_bot_min = bot_lim.max(top_lim.saturating_add(delta));
+        if base_bot > p_bot_min {
+            flags.clear();
+            for y in (p_bot_min..base_bot).rev() {
+                let mismatched = aligned_row_mad(
+                    frame_p,
+                    y,
+                    frame_q,
+                    y - delta,
+                    ds_w,
+                    bg_mask_ref,
+                    row_min_cols,
+                )
+                .is_some_and(|(mad, _)| mad > row_thresh);
+                flags.push(mismatched);
+            }
+            let d3 = measure_boundary_mismatch_depth(&flags, max_pad_gap);
+            max_bot_expand = max_bot_expand.max(d3);
+        }
+
+        // Direction 4 — Bottom of Q (gated on `pair_comp_size >= 3` and `delta < base_bot - bot_lim`):
+        // y_q downward from base_bot - 1 - delta down to bot_lim, Q[y_q] vs P[y_q + delta],
+        // rejecting any row `y_q` where `Q[y_q]` is proven clean scrolling content by another frame `R`.
+        if pair_comp_size >= 3 && delta < base_bot.saturating_sub(bot_lim) {
+            let q_bot_end = base_bot - delta;
+            flags.clear();
+            for y_q in (bot_lim..q_bot_end).rev() {
+                let raw_mismatch = aligned_row_mad(
+                    frame_q,
+                    y_q,
+                    frame_p,
+                    y_q + delta,
+                    ds_w,
+                    bg_mask_ref,
+                    row_min_cols,
+                )
+                .is_some_and(|(mad, _)| mad > row_thresh);
+                let mismatched = if raw_mismatch {
+                    !is_row_proven_clean(
+                        frames,
+                        q_idx,
+                        y_q,
+                        p_idx,
+                        pair_comp_range,
+                        top_lim,
+                        base_bot,
+                        ds_w,
+                        bg_mask_ref,
+                        row_min_cols,
+                        row_thresh,
+                        &mut dy_cache,
+                    )?
+                } else {
+                    false
+                };
+                flags.push(mismatched);
+            }
+            let d4 = measure_boundary_mismatch_depth(&flags, max_pad_gap);
+            if d4 > 0 {
+                let total = (delta as u32)
+                    .saturating_add(d4)
+                    .min(base_crop.bottom() - bot_limit);
+                max_bot_expand = max_bot_expand.max(total);
+            }
+        }
+    }
+
+    // 6. Proportionally clamp `(max_top_expand, max_bot_expand)` so active band stays
+    //    `>= max(height / 2, MIN_ACTIVE_BAND_PX)` and monotonically inside `base_crop`.
+    let min_active = (height / 2).max(MIN_ACTIVE_BAND_PX);
+    let max_total_expand = base_crop.active_height().saturating_sub(min_active);
+    let (top_expanded_px, bottom_expanded_px) =
+        if max_top_expand.saturating_add(max_bot_expand) > max_total_expand {
+            let sum = u64::from(max_top_expand) + u64::from(max_bot_expand);
+            if sum == 0 || max_total_expand == 0 {
+                (0, 0)
+            } else {
+                let t = ((u64::from(max_top_expand) * u64::from(max_total_expand)) / sum) as u32;
+                let b = max_total_expand.saturating_sub(t).min(max_bot_expand);
+                (t.min(max_top_expand), b)
+            }
+        } else {
+            (max_top_expand, max_bot_expand)
+        };
+
+    let new_top = base_crop.top() + top_expanded_px;
+    let new_bot = base_crop.bottom() - bottom_expanded_px;
+    let crop = CropBand::new(new_top, new_bot, height)?;
+
+    Ok(CollapsingEnvelopeResult {
+        base_crop,
+        crop,
+        top_expanded_px,
+        bottom_expanded_px,
+    })
 }
 
 #[cfg(test)]
@@ -4110,5 +4843,761 @@ mod tests {
         assert_eq!(dimmed_res.end_reason, TrimReason::GlobalDimming);
         assert!(dimmed_res.trim_end_us < 3_800_000);
         assert!(dimmed_res.clean_end_idx - dimmed_res.clean_start_idx >= 2);
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2 Commit 2: Opt-in collapsing chrome envelope unit tests
+    // -------------------------------------------------------------------------
+
+    /// Builds a deterministic non-repeating 4x-downscaled ROI luma page (`ds_w × page_h`) with
+    /// varied card & text texture so core matching locks cleanly at exact `dy`.
+    fn make_ds_luma_page(ds_w: usize, page_h: usize, mut rng: u64) -> Vec<u8> {
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut page = vec![242u8; ds_w * page_h];
+        let tile_h = 8usize;
+        let tile_w = 4usize;
+        for ty in 0..page_h.div_ceil(tile_h) {
+            let y0 = ty * tile_h;
+            let y1 = (y0 + tile_h).min(page_h);
+            for tx in 0..ds_w.div_ceil(tile_w) {
+                let x0 = tx * tile_w;
+                let x1 = (x0 + tile_w).min(ds_w);
+                let v = 30 + ((next() % 185) as u8);
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        page[yy * ds_w + xx] = v;
+                    }
+                }
+            }
+        }
+        page
+    }
+
+    /// Renders a `402×874` downscaled ROI luma frame from `page` at `scroll_y`.
+    fn slice_ds_frame(page: &[u8], ds_w: usize, scroll_y: usize, height: usize) -> Vec<u8> {
+        page[scroll_y * ds_w..(scroll_y + height) * ds_w].to_vec()
+    }
+
+    /// Overlays a semi-opaque/frosted bar row range with optional plain padding and high-contrast
+    /// icons/pill/hairline onto a downscaled ROI luma frame.
+    fn overlay_bar_band(
+        frame: &mut [u8],
+        ds_w: usize,
+        y0: usize,
+        y1: usize,
+        base_luma: u8,
+        alpha: f32,
+        with_glyphs: bool,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        for y in y0..y1 {
+            for x in 0..ds_w {
+                let mut bar_v = base_luma;
+                if with_glyphs {
+                    let is_hairline = y + 1 == y1 || y == y0;
+                    let is_pill = (y > y0 + 2 && y + 2 < y1) && (x >= 10 && x + 10 < ds_w);
+                    let is_glyph = is_pill && (y % 5 < 2) && (x % 4 < 2);
+                    if is_hairline {
+                        bar_v = 120;
+                    } else if is_glyph {
+                        bar_v = 32;
+                    } else if is_pill {
+                        bar_v = 215;
+                    }
+                }
+                let idx = y * ds_w + x;
+                let blended = (f32::from(frame[idx]) * inv + f32::from(bar_v) * a).round();
+                frame[idx] = blended.clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn collapsing_envelope_detects_all_three_realistic_ios_patterns_at_402x874() {
+        let width = 402u32;
+        let height = 874u32;
+        let h = height as usize;
+        let layout = RoiHorizontalLayout::for_width(width).unwrap();
+        let ds_w = layout.ds_width() as usize;
+
+        // ---------------------------------------------------------------------
+        // Pattern 1: Safari shrink/slide + mid-scroll upward re-expand
+        //   Fixed collapsed top: 0..56; expanded top: 0..104 (with 10 px plain padding 56..66 + URL bar 66..104)
+        //   Auto-hiding bottom toolbar: 790..874 (with 10 px plain padding 864..874 + icons 790..864)
+        // ---------------------------------------------------------------------
+        {
+            let page = make_ds_luma_page(ds_w, 2200, 0x5AFA_8101);
+            // (scroll_y, bar_progress): dense leading samples during initial collapse + mid-scroll upward re-expand!
+            let timeline: [(usize, f32); 12] = [
+                (0, 1.0),
+                (14, 0.7),
+                (32, 0.3),
+                (64, 0.0),
+                (116, 0.0),
+                (176, 0.0),
+                (236, 0.0),
+                (296, 0.0),
+                (264, 1.0), // mid-scroll upward nudge (dy = -32) -> bars re-expand to 1.0!
+                (314, 0.4),
+                (370, 0.0),
+                (430, 0.0),
+            ];
+            let mut frames = Vec::with_capacity(timeline.len());
+            for &(sy, prog) in &timeline {
+                let mut f = slice_ds_frame(&page, ds_w, sy, h);
+                // Always-present compact top bar 0..56.
+                overlay_bar_band(&mut f, ds_w, 0, 56, 240, 1.0, true);
+                // Collapsing extra top bar: 10 px plain frosted padding + 38 px URL pill/divider.
+                let extra_top = (48.0 * prog).round() as usize;
+                if extra_top > 0 {
+                    let pad_end = (56 + extra_top).min(66);
+                    overlay_bar_band(&mut f, ds_w, 56, pad_end, 242, 0.92, false);
+                    if 56 + extra_top > 66 {
+                        overlay_bar_band(&mut f, ds_w, 66, 56 + extra_top, 236, 0.95, true);
+                    }
+                }
+                // Auto-hiding bottom toolbar: 84 px total with 10 px plain padding at very bottom.
+                let bot_h = (84.0 * prog).round() as usize;
+                if bot_h > 0 {
+                    let bot_y0 = h - bot_h;
+                    let pad_y0 = h - bot_h.min(10);
+                    if bot_y0 < pad_y0 {
+                        overlay_bar_band(&mut f, ds_w, bot_y0, pad_y0, 236, 0.95, true);
+                    }
+                    overlay_bar_band(&mut f, ds_w, pad_y0, h, 242, 0.92, false);
+                }
+                frames.push(f);
+            }
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base_crop = CropBand::new(56, height, height).unwrap();
+            let env =
+                expand_collapsing_chrome_envelope(layout, height, &refs, base_crop, None).unwrap();
+            assert!(env.expanded(), "Safari collapsing bars must expand envelope");
+            assert_eq!(env.base_crop, base_crop);
+            assert!(
+                (100..=106).contains(&env.crop.top()),
+                "Safari top envelope should cover ~104 px, got {}",
+                env.crop.top()
+            );
+            assert!(
+                (788..=794).contains(&env.crop.bottom()),
+                "Safari bottom envelope should cover ~790 px, got {}",
+                env.crop.bottom()
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Pattern 2: iOS prefersLargeTitles (fixed compact bar 0..58 + fading/morphing
+        //   large title band 58..106 over early dense frames, steady scroll afterwards)
+        // ---------------------------------------------------------------------
+        {
+            let page = make_ds_luma_page(ds_w, 2000, 0x1A86_7171);
+            // Front-loaded early frames capture the cross-fade/morph over delta ∈ [12..24].
+            let timeline: [(usize, f32); 10] = [
+                (0, 1.0),
+                (12, 0.65),
+                (26, 0.25),
+                (44, 0.0),
+                (86, 0.0),
+                (140, 0.0),
+                (200, 0.0),
+                (260, 0.0),
+                (320, 0.0),
+                (380, 0.0),
+            ];
+            let mut frames = Vec::with_capacity(timeline.len());
+            for &(sy, title_alpha) in &timeline {
+                let mut f = slice_ds_frame(&page, ds_w, sy, h);
+                overlay_bar_band(&mut f, ds_w, 0, 58, 246, 1.0, true);
+                if title_alpha > 0.0 {
+                    // Bold left-aligned large title band 58..106 fading/morphing into compact title.
+                    overlay_bar_band(&mut f, ds_w, 58, 106, 248, title_alpha, true);
+                }
+                frames.push(f);
+            }
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base_crop = CropBand::new(58, height, height).unwrap();
+            let env =
+                expand_collapsing_chrome_envelope(layout, height, &refs, base_crop, None).unwrap();
+            assert!(env.expanded(), "prefersLargeTitles must expand top envelope");
+            assert!(
+                (102..=108).contains(&env.crop.top()),
+                "prefersLargeTitles top envelope should cover ~106 px, got {}",
+                env.crop.top()
+            );
+            assert_eq!(env.crop.bottom(), height);
+            assert_eq!(env.bottom_expanded_px, 0);
+        }
+
+        // ---------------------------------------------------------------------
+        // Pattern 3: X / Reddit scroll-linked slide-hide
+        //   Fixed status bar 0..44 + secondary nav/tabs strip 44..96 sliding out 1:1 on
+        //   downward scroll and sliding back down on mid-scroll upward nudge!
+        // ---------------------------------------------------------------------
+        {
+            let page = make_ds_luma_page(ds_w, 2200, 0x511D_E41D);
+            let mut nav_strip = vec![248u8; ds_w * 52];
+            overlay_bar_band(&mut nav_strip, ds_w, 0, 52, 246, 1.0, true);
+
+            // Track secondary nav offset in [0..52] (0 = fully hidden, 52 = fully visible at 44..96).
+            let timeline: [(usize, usize); 11] = [
+                (0, 52),
+                (26, 26),  // sliding out 1:1 with downward scroll
+                (52, 0),   // fully hidden
+                (110, 0),
+                (170, 0),
+                (230, 0),
+                (290, 0),
+                (238, 52), // mid-scroll upward nudge (-52 px) -> nav strip slides back down to 44..96!
+                (268, 22),
+                (310, 0),
+                (370, 0),
+            ];
+            let mut frames = Vec::with_capacity(timeline.len());
+            for &(sy, visible_h) in &timeline {
+                let mut f = slice_ds_frame(&page, ds_w, sy, h);
+                overlay_bar_band(&mut f, ds_w, 0, 44, 248, 1.0, true);
+                if visible_h > 0 {
+                    let src_y0 = 52 - visible_h;
+                    for dy in 0..visible_h {
+                        let dst_off = (44 + dy) * ds_w;
+                        let src_off = (src_y0 + dy) * ds_w;
+                        f[dst_off..dst_off + ds_w]
+                            .copy_from_slice(&nav_strip[src_off..src_off + ds_w]);
+                    }
+                }
+                frames.push(f);
+            }
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base_crop = CropBand::new(44, height, height).unwrap();
+            let env =
+                expand_collapsing_chrome_envelope(layout, height, &refs, base_crop, None).unwrap();
+            assert!(env.expanded(), "X/Reddit slide-hide nav must expand top envelope");
+            assert!(
+                (92..=98).contains(&env.crop.top()),
+                "X/Reddit slide-hide top envelope should cover ~96 px, got {}",
+                env.crop.top()
+            );
+            assert_eq!(env.crop.bottom(), height);
+            assert_eq!(env.bottom_expanded_px, 0);
+        }
+    }
+
+    #[test]
+    fn collapsing_envelope_exact_boundaries_caps_clamps_and_static_bg_flag() {
+        let width = 400u32;
+        let height = 400u32; // max_expand = 15% = 60 px, min_active = 200 px
+        let h = height as usize;
+        let layout = RoiHorizontalLayout::for_width(width).unwrap();
+        let ds_w = layout.ds_width() as usize;
+
+        // 1. Direct helper boundary: depth = 5 no-op vs depth = 6 expands; pad gap tolerance vs detach.
+        assert_eq!(measure_boundary_mismatch_depth(&[true; 5], 12), 0);
+        assert_eq!(measure_boundary_mismatch_depth(&[true; 6], 12), 6);
+        let mut with_pad = vec![false; 10];
+        with_pad.extend_from_slice(&[true; 6]);
+        with_pad.extend_from_slice(&[false; 4]);
+        with_pad.extend_from_slice(&[true; 2]); // hairline separator after short pad
+        with_pad.extend_from_slice(&[false; 20]);
+        assert_eq!(measure_boundary_mismatch_depth(&with_pad, 10), 22);
+        // Detached block after gap > max_pad_gap (11 > 10) -> rejected!
+        let mut detached = vec![false; 11];
+        detached.extend_from_slice(&[true; 20]);
+        assert_eq!(measure_boundary_mismatch_depth(&detached, 10), 0);
+
+        // 2. End-to-end depth = 5 no-op vs depth = 6 expands on top of Q.
+        let page = make_ds_luma_page(ds_w, 1000, 0xB00D_0005);
+        for (bar_h, expect_expanded) in [(5usize, false), (6usize, true)] {
+            let f0 = slice_ds_frame(&page, ds_w, 0, h);
+            let mut f1 = slice_ds_frame(&page, ds_w, 30, h);
+            // Invert pixels in [20 .. 20 + bar_h) on f1 so every row has massive MAD > row_thresh.
+            for y in 20..(20 + bar_h) {
+                for x in 0..ds_w {
+                    f1[y * ds_w + x] = 255 - f1[y * ds_w + x];
+                }
+            }
+            let base_crop = CropBand::new(20, height, height).unwrap();
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                height,
+                &[f0.as_slice(), f1.as_slice()],
+                base_crop,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                env.expanded(),
+                expect_expanded,
+                "bar_h={bar_h} expected expanded={expect_expanded}, got {env:?}"
+            );
+            if expect_expanded {
+                assert_eq!(env.top_expanded_px, 6);
+                assert_eq!(env.crop.top(), 26);
+            } else {
+                assert_eq!(env.crop, base_crop);
+            }
+        }
+
+        // 3. 15% per-side cap (height = 400 -> max_expand = 60 px even if 110 px differ).
+        {
+            let f0 = slice_ds_frame(&page, ds_w, 0, h);
+            let mut f1 = slice_ds_frame(&page, ds_w, 20, h);
+            // 90 px of inverted bar on f1 below base_crop.top() = 10 -> must cap at +60 px (top = 70).
+            for y in 10..100 {
+                for x in 0..ds_w {
+                    f1[y * ds_w + x] = 255 - f1[y * ds_w + x];
+                }
+            }
+            let base_crop = CropBand::new(10, height, height).unwrap();
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                height,
+                &[f0.as_slice(), f1.as_slice()],
+                base_crop,
+                None,
+            )
+            .unwrap();
+            assert_eq!(env.top_expanded_px, 60);
+            assert_eq!(env.crop.top(), 70);
+            assert_eq!(env.bottom_expanded_px, 0);
+        }
+
+        // 4. >= 50% active-band clamp:
+        //    (a) height = 800, base_crop = [150..650) (active = 500, min_active = 400 ->
+        //        max_total_expand = 100), with 70 px bottom bar on f0 (`580..650`), clean f1,
+        //        and 70 px top bar on f2 (`150..220`) -> raw 70 + 70 = 140 > 100 -> proportionally
+        //        clamped to 50 + 50 = 100 (active = 400 == height / 2)!
+        {
+            let ch = 800u32;
+            let ch_u = ch as usize;
+            let clamp_page = make_ds_luma_page(ds_w, 1200, 0xC1A4_0040);
+            let mut f0 = slice_ds_frame(&clamp_page, ds_w, 0, ch_u);
+            let f1 = slice_ds_frame(&clamp_page, ds_w, 30, ch_u);
+            let mut f2 = slice_ds_frame(&clamp_page, ds_w, 60, ch_u);
+            overlay_bar_band(&mut f0, ds_w, 580, 650, 240, 1.0, true);
+            overlay_bar_band(&mut f2, ds_w, 150, 220, 240, 1.0, true);
+            let base_crop = CropBand::new(150, 650, ch).unwrap();
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                ch,
+                &[f0.as_slice(), f1.as_slice(), f2.as_slice()],
+                base_crop,
+                None,
+            )
+            .unwrap();
+            assert!(env.expanded());
+            assert_eq!(env.crop.active_height(), 400);
+            assert_eq!(env.top_expanded_px + env.bottom_expanded_px, 100);
+            assert!(env.crop.top() >= base_crop.top());
+            assert!(env.crop.bottom() <= base_crop.bottom());
+        }
+
+        //    (b) base_crop already <= 50% active height ([110..290), active = 180 < 200):
+        //        monotonic no-shrink guarantee -> env.crop == base_crop, expanded == false!
+        {
+            let f0 = slice_ds_frame(&page, ds_w, 0, h);
+            let mut f1 = slice_ds_frame(&page, ds_w, 20, h);
+            for y in 110..150 {
+                for x in 0..ds_w {
+                    f1[y * ds_w + x] = 255 - f1[y * ds_w + x];
+                }
+            }
+            let tight_crop = CropBand::new(110, 290, height).unwrap();
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                height,
+                &[f0.as_slice(), f1.as_slice()],
+                tight_crop,
+                None,
+            )
+            .unwrap();
+            assert!(!env.expanded());
+            assert_eq!(env.crop, tight_crop);
+        }
+
+        // 5. StaticBgLuma with detected == false vs detected == true:
+        //    When detected == false (e.g., solid webpage / moving_pairs = 0), unmasked scan runs
+        //    and detects a collapsing bar normally; when detected == true with all-inlier mask on
+        //    a static photo boundary, static-bg masking suppresses false expansion.
+        {
+            let f0 = slice_ds_frame(&page, ds_w, 0, h);
+            let mut f1 = slice_ds_frame(&page, ds_w, 24, h);
+            for y in 20..50 {
+                for x in 0..ds_w {
+                    f1[y * ds_w + x] = 255 - f1[y * ds_w + x];
+                }
+            }
+            let base_crop = CropBand::new(20, height, height).unwrap();
+
+            // Undetected StaticBgLuma (uniform bg_luma -> spatial std == 0 -> detected == false)
+            // even with inlier_mask all 1s must NOT mask out the collapsing bar!
+            let bg_undetected = StaticBgLuma::from_raw(
+                layout,
+                height,
+                vec![240u8; ds_w * h],
+                vec![1u8; ds_w * h],
+                4,
+            )
+            .unwrap();
+            assert!(!bg_undetected.analyze_crop_band(base_crop).unwrap().detected);
+            let env_undetected = expand_collapsing_chrome_envelope(
+                layout,
+                height,
+                &[f0.as_slice(), f1.as_slice()],
+                base_crop,
+                Some(&bg_undetected),
+            )
+            .unwrap();
+            assert!(env_undetected.expanded());
+            assert_eq!(env_undetected.crop.top(), 50);
+
+            // Detected StaticBgLuma whose top boundary [20..50) is 100% static-bg inlier
+            // masks out those wallpaper rows -> zero expansion on top!
+            let mut bg_luma = vec![0u8; ds_w * h];
+            let mut inlier_mask = vec![0u8; ds_w * h];
+            for y in 0..h {
+                for x in 0..ds_w {
+                    bg_luma[y * ds_w + x] = (30 + (y * 190) / h) as u8;
+                    // Mark boundary [0..60) and right margin as static-bg inliers (>25% coverage, high std).
+                    if y < 60 || x < ds_w / 3 {
+                        inlier_mask[y * ds_w + x] = 1;
+                    }
+                }
+            }
+            let bg_detected =
+                StaticBgLuma::from_raw(layout, height, bg_luma, inlier_mask, 4).unwrap();
+            assert!(bg_detected.analyze_crop_band(base_crop).unwrap().detected);
+            let env_detected = expand_collapsing_chrome_envelope(
+                layout,
+                height,
+                &[f0.as_slice(), f1.as_slice()],
+                base_crop,
+                Some(&bg_detected),
+            )
+            .unwrap();
+            assert!(!env_detected.expanded());
+            assert_eq!(env_detected.crop, base_crop);
+        }
+    }
+
+    #[test]
+    fn collapsing_envelope_negative_guardrails_keep_base_crop_unchanged() {
+        let width = 402u32;
+        let height = 874u32;
+        let h = height as usize;
+        let layout = RoiHorizontalLayout::for_width(width).unwrap();
+        let ds_w = layout.ds_width() as usize;
+        let page = make_ds_luma_page(ds_w, 2200, 0x9E6A_710E);
+        let offsets = [0usize, 30, 65, 110, 160, 215, 270, 330];
+
+        // 1. Fixed opaque top (88 px) & bottom (64 px) chrome -> 0 expansion.
+        {
+            let frames: Vec<Vec<u8>> = offsets
+                .iter()
+                .map(|&sy| {
+                    let mut f = slice_ds_frame(&page, ds_w, sy, h);
+                    overlay_bar_band(&mut f, ds_w, 0, 88, 240, 1.0, true);
+                    overlay_bar_band(&mut f, ds_w, h - 64, h, 240, 1.0, true);
+                    f
+                })
+                .collect();
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base = CropBand::new(88, height - 64, height).unwrap();
+            let env = expand_collapsing_chrome_envelope(layout, height, &refs, base, None).unwrap();
+            assert!(!env.expanded());
+            assert_eq!(env.crop, base);
+        }
+
+        // 2. Fixed frosted top (96 px) & bottom (72 px) chrome -> 0 expansion.
+        {
+            let frames: Vec<Vec<u8>> = offsets
+                .iter()
+                .map(|&sy| {
+                    let mut f = slice_ds_frame(&page, ds_w, sy, h);
+                    overlay_bar_band(&mut f, ds_w, 0, 96, 236, 0.85, true);
+                    overlay_bar_band(&mut f, ds_w, h - 72, h, 236, 0.85, true);
+                    f
+                })
+                .collect();
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base = CropBand::new(96, height - 72, height).unwrap();
+            let env = expand_collapsing_chrome_envelope(layout, height, &refs, base, None).unwrap();
+            assert!(!env.expanded());
+            assert_eq!(env.crop, base);
+        }
+
+        // 3. 0 px fullscreen scrolling -> 0 expansion.
+        {
+            let frames: Vec<Vec<u8>> = offsets
+                .iter()
+                .map(|&sy| slice_ds_frame(&page, ds_w, sy, h))
+                .collect();
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base = CropBand::full_frame(height).unwrap();
+            let env = expand_collapsing_chrome_envelope(layout, height, &refs, base, None).unwrap();
+            assert!(!env.expanded());
+            assert_eq!(env.crop, base);
+        }
+
+        // 4. Home-Indicator-only bottom bar (24 px) -> 0 expansion.
+        {
+            let frames: Vec<Vec<u8>> = offsets
+                .iter()
+                .map(|&sy| {
+                    let mut f = slice_ds_frame(&page, ds_w, sy, h);
+                    overlay_bar_band(&mut f, ds_w, h - 24, h, 246, 1.0, false);
+                    // Centered dark Home Indicator pill inside [h - 12 .. h - 7).
+                    for y in (h - 12)..(h - 7) {
+                        for x in (ds_w / 3)..((ds_w * 2) / 3) {
+                            f[y * ds_w + x] = 28;
+                        }
+                    }
+                    f
+                })
+                .collect();
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base = CropBand::new(0, height - 24, height).unwrap();
+            let env = expand_collapsing_chrome_envelope(layout, height, &refs, base, None).unwrap();
+            assert!(!env.expanded());
+            assert_eq!(env.crop, base);
+        }
+
+        // 5. Textured static photo wallpaper with scrolling chat bubbles -> 0 expansion!
+        {
+            let mut wallpaper = vec![0u8; ds_w * h];
+            for y in 0..h {
+                for x in 0..ds_w {
+                    wallpaper[y * ds_w + x] = (25 + ((y * 195) / h) + ((x * 5) % 25)) as u8;
+                }
+            }
+            let bubble_offsets = [0usize, 36, 72, 108, 144, 180, 216, 252, 288, 324];
+            let frames: Vec<Vec<u8>> = bubble_offsets
+                .iter()
+                .map(|&sy| {
+                    let mut f = wallpaper.clone();
+                    overlay_bar_band(&mut f, ds_w, 0, 72, 242, 1.0, true);
+                    let pitch = 92usize;
+                    let bh = 36usize;
+                    for y in 72..h {
+                        let doc_y = sy + y;
+                        let bid = doc_y / pitch;
+                        let ly = doc_y % pitch;
+                        if ly < bh {
+                            let bx0 = 14 + ((bid * 13) % 18);
+                            let bx1 = (bx0 + 44).min(ds_w - 14);
+                            for x in bx0..bx1 {
+                                f[y * ds_w + x] = page[doc_y * ds_w + x];
+                            }
+                        }
+                    }
+                    f
+                })
+                .collect();
+            let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            let base = CropBand::new(72, height, height).unwrap();
+            let static_bg =
+                StaticBgLuma::from_probe_frames(layout, height, &refs, refs.len() - 1).unwrap();
+            assert!(
+                static_bg.analyze_crop_band(base).unwrap().detected,
+                "textured static photo wallpaper must be detected"
+            );
+            let env = expand_collapsing_chrome_envelope(layout, height, &refs, base, Some(&static_bg))
+                .unwrap();
+            assert!(
+                !env.expanded(),
+                "static photo wallpaper must never falsely expand crop, got {env:?}"
+            );
+            assert_eq!(env.crop, base);
+        }
+    }
+
+    #[test]
+    fn collapsing_envelope_fail_fast_validation() {
+        let layout = RoiHorizontalLayout::for_width(402).unwrap();
+        let h = 200u32;
+        let len = layout.luma_len(h).unwrap();
+        let f0 = vec![128u8; len];
+        let f1 = vec![128u8; len];
+        let crop = CropBand::full_frame(h).unwrap();
+
+        // 1. height < MIN_ACTIVE_BAND_PX
+        let tiny_crop = CropBand::full_frame(h).unwrap();
+        assert!(matches!(
+            expand_collapsing_chrome_envelope(layout, MIN_ACTIVE_BAND_PX - 1, &[&f0, &f1], tiny_crop, None),
+            Err(StitchError::InvalidCropBand { .. })
+        ));
+
+        // 2. base_crop.frame_height() != height
+        let wrong_crop = CropBand::full_frame(h + 20).unwrap();
+        assert!(matches!(
+            expand_collapsing_chrome_envelope(layout, h, &[&f0, &f1], wrong_crop, None),
+            Err(StitchError::InvalidCropBand { .. })
+        ));
+
+        // 3. Fewer than 2 frames
+        assert!(matches!(
+            expand_collapsing_chrome_envelope(layout, h, &[&f0], crop, None),
+            Err(StitchError::InsufficientFramesInTrimRange { frame_count: 1 })
+        ));
+        assert!(matches!(
+            expand_collapsing_chrome_envelope(layout, h, &[], crop, None),
+            Err(StitchError::InsufficientFramesInTrimRange { frame_count: 0 })
+        ));
+
+        // 4. Mismatched frame buffer length
+        assert!(matches!(
+            expand_collapsing_chrome_envelope(layout, h, &[&f0, &f1[..len - 1]], crop, None),
+            Err(StitchError::InvalidBufferLength { .. })
+        ));
+
+        // 5. Mismatched static_bg layout or height
+        let bad_bg_height = StaticBgLuma::from_raw(
+            layout,
+            h + 10,
+            vec![128u8; layout.luma_len(h + 10).unwrap()],
+            vec![1u8; layout.luma_len(h + 10).unwrap()],
+            3,
+        )
+        .unwrap();
+        assert!(matches!(
+            expand_collapsing_chrome_envelope(layout, h, &[&f0, &f1], crop, Some(&bad_bg_height)),
+            Err(StitchError::InvalidConfig(_))
+        ));
+
+        let bad_layout = RoiHorizontalLayout::for_width(300).unwrap();
+        let bad_bg_layout = StaticBgLuma::from_raw(
+            bad_layout,
+            h,
+            vec![128u8; bad_layout.luma_len(h).unwrap()],
+            vec![1u8; bad_layout.luma_len(h).unwrap()],
+            3,
+        )
+        .unwrap();
+        assert!(matches!(
+            expand_collapsing_chrome_envelope(layout, h, &[&f0, &f1], crop, Some(&bad_bg_layout)),
+            Err(StitchError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn collapsing_envelope_option_a_disambiguation_and_core_fallback() {
+        let layout = RoiHorizontalLayout::for_width(400).unwrap();
+        let ds_w = layout.ds_width() as usize;
+        let page = make_ds_luma_page(ds_w, 1000, 0x0A10_0001);
+
+        // 1. 3-frame component where a 24 px top bar appears ONLY on Q (f2) with delta = 20:
+        //    f0 proves f1 clean -> Direction 2 suppressed -> exact top_expanded_px == 24 (0-px overshoot).
+        {
+            let h = 400u32;
+            let hu = h as usize;
+            let f0 = slice_ds_frame(&page, ds_w, 0, hu);
+            let f1 = slice_ds_frame(&page, ds_w, 20, hu);
+            let mut f2 = slice_ds_frame(&page, ds_w, 40, hu);
+            for y in 20..44 {
+                for x in 0..ds_w {
+                    f2[y * ds_w + x] = 255 - f2[y * ds_w + x];
+                }
+            }
+            let base = CropBand::new(20, h, h).unwrap();
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                h,
+                &[f0.as_slice(), f1.as_slice(), f2.as_slice()],
+                base,
+                None,
+            )
+            .unwrap();
+            assert_eq!(env.top_expanded_px, 24);
+            assert_eq!(env.bottom_expanded_px, 0);
+            assert_eq!(env.crop.top(), 44);
+        }
+
+        // 2. 3-frame component where a 24 px bottom bar appears ONLY on P (f0) with delta = 20:
+        //    f2 proves f1 clean -> Direction 4 suppressed -> exact bottom_expanded_px == 24 (0-px overshoot).
+        {
+            let h = 400u32;
+            let hu = h as usize;
+            let mut f0 = slice_ds_frame(&page, ds_w, 0, hu);
+            let f1 = slice_ds_frame(&page, ds_w, 20, hu);
+            let f2 = slice_ds_frame(&page, ds_w, 40, hu);
+            for y in 356..380 {
+                for x in 0..ds_w {
+                    f0[y * ds_w + x] = 255 - f0[y * ds_w + x];
+                }
+            }
+            let base = CropBand::new(0, 380, h).unwrap();
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                h,
+                &[f0.as_slice(), f1.as_slice(), f2.as_slice()],
+                base,
+                None,
+            )
+            .unwrap();
+            assert_eq!(env.top_expanded_px, 0);
+            assert_eq!(env.bottom_expanded_px, 24);
+            assert_eq!(env.crop.bottom(), 356);
+        }
+
+        // 3. 3-frame component where a 24 px bottom bar appears ONLY on the final frame Q (f2)
+        //    with delta = 12: Direction 4 fires cleanly -> exact bottom_expanded_px == 24!
+        {
+            let h = 400u32;
+            let hu = h as usize;
+            let f0 = slice_ds_frame(&page, ds_w, 0, hu);
+            let f1 = slice_ds_frame(&page, ds_w, 12, hu);
+            let mut f2 = slice_ds_frame(&page, ds_w, 24, hu);
+            for y in 356..380 {
+                for x in 0..ds_w {
+                    f2[y * ds_w + x] = 255 - f2[y * ds_w + x];
+                }
+            }
+            let base = CropBand::new(0, 380, h).unwrap();
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                h,
+                &[f0.as_slice(), f1.as_slice(), f2.as_slice()],
+                base,
+                None,
+            )
+            .unwrap();
+            assert_eq!(env.top_expanded_px, 0);
+            assert_eq!(env.bottom_expanded_px, 24);
+            assert_eq!(env.crop.bottom(), 356);
+        }
+
+        // 4. Small height where `[max(top, 22%) .. min(bot, 80%))` < MIN_ACTIVE_BAND_PX:
+        //    height = 120, base_crop = [10..86) -> pct_top = 26, pct_bot = 96 -> 86 - 26 = 60 < 64
+        //    -> cleanly falls back to `core_crop = base_crop` without error and detects an 8 px bar!
+        {
+            let h = 120u32;
+            let hu = h as usize;
+            let f0 = slice_ds_frame(&page, ds_w, 0, hu);
+            let mut f1 = slice_ds_frame(&page, ds_w, 16, hu);
+            for y in 10..18 {
+                for x in 0..ds_w {
+                    f1[y * ds_w + x] = 255 - f1[y * ds_w + x];
+                }
+            }
+            let base = CropBand::new(10, 86, h).unwrap();
+            assert!(86 - ((u64::from(h) * 22) / 100) < u64::from(MIN_ACTIVE_BAND_PX));
+            let env = expand_collapsing_chrome_envelope(
+                layout,
+                h,
+                &[f0.as_slice(), f1.as_slice()],
+                base,
+                None,
+            )
+            .unwrap();
+            assert_eq!(env.top_expanded_px, 8);
+            assert_eq!(env.bottom_expanded_px, 0);
+            assert_eq!(env.crop.top(), 18);
+        }
     }
 }

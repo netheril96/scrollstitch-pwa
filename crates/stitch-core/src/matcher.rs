@@ -397,6 +397,31 @@ impl DownscaledBand {
         Self::from_interleaved(rgba, width, height, BYTES_PER_RGBA_PIXEL as usize, static_bg)
     }
 
+    /// Builds a [`DownscaledBand`] directly from a pre-downscaled `layout.ds_width() × height`
+    /// ROI luma slice (aligned 1-to-1 with `downsample_interleaved_row_to_roi_luma`), reusing
+    /// the exact same 8-bucket coarse profile and foreground-mask builder as [`Self::from_rgb24_with_bg`].
+    pub(crate) fn from_roi_downscaled_luma_with_bg(
+        luma: &[u8],
+        layout: RoiHorizontalLayout,
+        height: u32,
+        static_bg: Option<&StaticBgBand>,
+    ) -> Result<Self, StitchError> {
+        if height == 0 {
+            return Err(StitchError::InvalidDimension {
+                width: layout.source_width(),
+                height: 0,
+            });
+        }
+        let expected = layout.luma_len(height)?;
+        if luma.len() != expected {
+            return Err(StitchError::InvalidBufferLength {
+                expected: expected as u64,
+                actual: luma.len() as u64,
+            });
+        }
+        Self::from_luma_vec_with_bg(luma.to_vec(), layout, height, static_bg)
+    }
+
     fn from_interleaved(
         bytes: &[u8],
         width: u32,
@@ -418,31 +443,45 @@ impl DownscaledBand {
         }
 
         let layout = RoiHorizontalLayout::for_width(width)?;
+        let src_w = width as usize;
+        let h = height as usize;
+        let ds_w = layout.ds_width() as usize;
+
+        let mut luma = vec![0u8; layout.luma_len(height)?];
+        let row_stride = src_w * channels;
+        for y in 0..h {
+            let src_row = &bytes[y * row_stride..(y + 1) * row_stride];
+            let dst_row = &mut luma[y * ds_w..(y + 1) * ds_w];
+            downsample_interleaved_row_to_roi_luma(src_row, channels, layout, dst_row);
+        }
+
+        Self::from_luma_vec_with_bg(luma, layout, height, static_bg)
+    }
+
+    fn from_luma_vec_with_bg(
+        luma: Vec<u8>,
+        layout: RoiHorizontalLayout,
+        height: u32,
+        static_bg: Option<&StaticBgBand>,
+    ) -> Result<Self, StitchError> {
         if let Some(bg) = static_bg
             && (bg.layout() != layout || bg.height() != height)
         {
             return Err(StitchError::ResolutionChangedMidStream {
                 expected_width: bg.layout().source_width(),
                 expected_height: bg.height(),
-                actual_width: width,
+                actual_width: layout.source_width(),
                 actual_height: height,
             });
         }
 
-        let src_w = width as usize;
         let h = height as usize;
         let ds_w = layout.ds_width() as usize;
+        debug_assert_eq!(luma.len(), ds_w * h);
 
-        let mut luma = vec![0u8; layout.luma_len(height)?];
         let mut row_profile = vec![[0u8; PROFILE_BUCKETS]; h];
-
-        let row_stride = src_w * channels;
-        for y in 0..h {
-            let src_row = &bytes[y * row_stride..(y + 1) * row_stride];
-            let dst_row = &mut luma[y * ds_w..(y + 1) * ds_w];
-            downsample_interleaved_row_to_roi_luma(src_row, channels, layout, dst_row);
-
-            let prof = &mut row_profile[y];
+        for (y, prof) in row_profile.iter_mut().enumerate() {
+            let dst_row = &luma[y * ds_w..(y + 1) * ds_w];
             for (b_idx, slot) in prof.iter_mut().enumerate() {
                 let bx0 = (b_idx * ds_w) / PROFILE_BUCKETS;
                 let bx1 = (((b_idx + 1) * ds_w) / PROFILE_BUCKETS)
@@ -459,19 +498,15 @@ impl DownscaledBand {
 
         let (fg_mask, fg_pixel_count, fg_row_profile) = match static_bg {
             Some(bg) if bg.is_detected() => {
-                let (mask, count, fg_prof) = build_foreground_mask_and_profile(
-                    &luma,
-                    bg.bg_luma(),
-                    ds_w,
-                    h,
-                );
+                let (mask, count, fg_prof) =
+                    build_foreground_mask_and_profile(&luma, bg.bg_luma(), ds_w, h);
                 (Some(mask), count, Some(fg_prof))
             }
             _ => (None, 0, None),
         };
 
         Ok(Self {
-            source_width: width,
+            source_width: layout.source_width(),
             width: ds_w as u32,
             height,
             luma,
@@ -1900,5 +1935,77 @@ mod tests {
             }
             other => panic!("expected Matched on periodic page, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn from_roi_downscaled_luma_with_bg_matches_from_rgb24_with_bg_bit_for_bit() {
+        use crate::background::StaticBgLuma;
+        use crate::chrome::rgb_to_roi_downscaled_luma;
+        use crate::types::{CropBand, FrameDims};
+
+        let width = 402u32;
+        let band_h = 200u32;
+        let dims = FrameDims::new(width, band_h).unwrap();
+        let page = make_varied_rgb_page(width as usize, 500, 0x77AA_3311);
+        let band_rgb = slice_band_rgb(&page, width as usize, 40, band_h as usize);
+        let (layout, ds_luma) = rgb_to_roi_downscaled_luma(&band_rgb, dims).unwrap();
+
+        // 1. Parity with static_bg = None.
+        let via_rgb = DownscaledBand::from_rgb24_with_bg(&band_rgb, width, band_h, None).unwrap();
+        let via_luma =
+            DownscaledBand::from_roi_downscaled_luma_with_bg(&ds_luma, layout, band_h, None)
+                .unwrap();
+        assert_eq!(via_luma, via_rgb);
+
+        // 2. Parity with static_bg = Some(detected StaticBgBand).
+        let ds_w = layout.ds_width() as usize;
+        let bg_luma: Vec<u8> = (0..(ds_w * band_h as usize))
+            .map(|i| (((i / ds_w) * 3 + (i % ds_w) * 7) % 200 + 25) as u8)
+            .collect();
+        let inlier_mask = vec![1u8; bg_luma.len()];
+        let static_bg =
+            StaticBgLuma::from_raw(layout, band_h, bg_luma, inlier_mask, 4).unwrap();
+        let bg_band = static_bg
+            .slice_crop_band(CropBand::full_frame(band_h).unwrap())
+            .unwrap();
+        assert!(bg_band.is_detected());
+
+        let via_rgb_bg =
+            DownscaledBand::from_rgb24_with_bg(&band_rgb, width, band_h, Some(&bg_band)).unwrap();
+        let via_luma_bg = DownscaledBand::from_roi_downscaled_luma_with_bg(
+            &ds_luma,
+            layout,
+            band_h,
+            Some(&bg_band),
+        )
+        .unwrap();
+        assert_eq!(via_luma_bg, via_rgb_bg);
+        assert!(via_luma_bg.has_fg_mask());
+
+        // 3. Fail-fast validation: zero height, bad buffer length, mismatched static_bg.
+        assert!(matches!(
+            DownscaledBand::from_roi_downscaled_luma_with_bg(&[], layout, 0, None),
+            Err(StitchError::InvalidDimension { height: 0, .. })
+        ));
+        assert!(matches!(
+            DownscaledBand::from_roi_downscaled_luma_with_bg(
+                &ds_luma[..ds_luma.len() - 1],
+                layout,
+                band_h,
+                None
+            ),
+            Err(StitchError::InvalidBufferLength { .. })
+        ));
+        let wrong_layout = RoiHorizontalLayout::for_width(320).unwrap();
+        let wrong_luma = vec![0u8; wrong_layout.luma_len(band_h).unwrap()];
+        assert!(matches!(
+            DownscaledBand::from_roi_downscaled_luma_with_bg(
+                &wrong_luma,
+                wrong_layout,
+                band_h,
+                Some(&bg_band)
+            ),
+            Err(StitchError::ResolutionChangedMidStream { .. })
+        ));
     }
 }

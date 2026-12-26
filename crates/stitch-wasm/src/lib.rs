@@ -9,8 +9,8 @@ use stitch_core::background::{
 };
 use stitch_core::chrome::{
     ChromePairMetrics, PAIR_MOTION_THRESHOLD, ProbeLumaFrame, compute_chrome_pair_metrics,
-    detect_auto_trim, detect_chrome_from_pairs, rgba_to_full_roi_luma_into,
-    rgba_to_roi_downscaled_luma, roi_central_band_mad,
+    detect_auto_trim, detect_chrome_from_pairs, expand_collapsing_chrome_envelope,
+    rgba_to_full_roi_luma_into, rgba_to_roi_downscaled_luma, roi_central_band_mad,
 };
 use stitch_core::encoder::{EncodeProgress, EncodeSummary, PngStreamEncoder, encode_jpeg};
 use stitch_core::matcher::{PatchStats, patch_stats, patch_stats_scalar};
@@ -352,6 +352,9 @@ struct ProbeV2ResultDto {
 struct ManualTrimProbeDto {
     crop_top: u32,
     crop_bottom: u32,
+    base_crop_top: u32,
+    base_crop_bottom: u32,
+    envelope_expanded: bool,
     frame_height: u32,
     moving_pairs: u32,
     total_pairs: u32,
@@ -821,8 +824,15 @@ impl WasmChromeProbe {
 
     /// Runs full-width chrome detection and full-height static-background modeling across ALL
     /// pushed probe frames without invoking `detect_auto_trim`, for manual trim-range re-probing.
+    ///
+    /// When `collapsing_bars` is `Some(true)`, runs the opt-in collapsing-chrome safe-envelope
+    /// post-pass on top of `detect_chrome_from_pairs` and re-evaluates static background on the
+    /// resulting envelope. Defaults to `false` when omitted (`None`) for backward compatibility.
     #[wasm_bindgen(js_name = detectForManualTrim)]
-    pub fn detect_for_manual_trim(&mut self) -> Result<JsValue, JsValue> {
+    pub fn detect_for_manual_trim(
+        &mut self,
+        collapsing_bars: Option<bool>,
+    ) -> Result<JsValue, JsValue> {
         self.last_static_bg = None;
         let h = self.dims.height();
         if h < MIN_ACTIVE_BAND_PX {
@@ -851,15 +861,33 @@ impl WasmChromeProbe {
             det.moving_pairs,
         )
         .map_err(stitch_err_to_js)?;
+
+        let (final_crop, envelope_expanded) = if collapsing_bars.unwrap_or(false) {
+            let env = expand_collapsing_chrome_envelope(
+                self.layout,
+                self.dims.height(),
+                &all_refs,
+                det.crop,
+                Some(&static_bg),
+            )
+            .map_err(stitch_err_to_js)?;
+            (env.crop, env.expanded())
+        } else {
+            (det.crop, false)
+        };
+
         let bg_summary = static_bg
-            .analyze_crop_band(det.crop)
+            .analyze_crop_band(final_crop)
             .map_err(stitch_err_to_js)?;
         self.last_static_bg = Some(static_bg);
 
         let dto = ManualTrimProbeDto {
-            crop_top: det.crop.top(),
-            crop_bottom: det.crop.bottom(),
-            frame_height: det.crop.frame_height(),
+            crop_top: final_crop.top(),
+            crop_bottom: final_crop.bottom(),
+            base_crop_top: det.crop.top(),
+            base_crop_bottom: det.crop.bottom(),
+            envelope_expanded,
+            frame_height: final_crop.frame_height(),
             moving_pairs: det.moving_pairs as u32,
             total_pairs: det.total_pairs as u32,
             chrome_top_stop_reason: det.top_stop_reason.map(convert_stop_reason),
