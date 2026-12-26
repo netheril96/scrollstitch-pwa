@@ -62,6 +62,7 @@ const COLLAPSE_PAD_GAP_MAX: usize = 24;
 const MIN_ENVELOPE_EXPAND_ROWS: u32 = 6;
 const COLLAPSE_MIN_FG_COLS: usize = 4;
 const COLLAPSE_BG_FG_DIFF_THRESHOLD: u8 = 10;
+const COLLAPSE_FROSTED_PINNED_SCALE: f32 = 1.5;
 
 /// Borrowed `4×`-horizontally-downscaled ROI luma probe frame paired with its presentation timestamp.
 #[derive(Debug, Clone, Copy)]
@@ -1571,6 +1572,30 @@ impl<'a> PairDyCache<'a> {
     }
 }
 
+/// Returns `true` when the unshifted row `y` stayed pinned/similar between `frame_p` and
+/// `frame_q` relative to `shifted_mad`, indicating that row `y` belongs to the opposite frame's
+/// own partially-collapsed bar (already counted once by Direction 1 / Direction 3) and must not
+/// be double-counted with `+delta` by Direction 2 / Direction 4.
+#[allow(clippy::too_many_arguments)]
+fn is_unshifted_row_pinned(
+    frame_p: &[u8],
+    frame_q: &[u8],
+    y: usize,
+    ds_w: usize,
+    bg_mask_ref: Option<StaticBgMaskRef<'_>>,
+    row_min_cols: usize,
+    row_thresh: f32,
+    shifted_mad: f32,
+) -> bool {
+    aligned_row_mad(frame_p, y, frame_q, y, ds_w, bg_mask_ref, row_min_cols).is_some_and(
+        |(umad, _)| {
+            umad <= row_thresh
+                || (umad <= FROSTED_MAX_PIXEL_MAD
+                    && umad * COLLAPSE_FROSTED_PINNED_SCALE < shifted_mad)
+        },
+    )
+}
+
 /// Checks whether row `y` of `frame_idx` is proven to be clean scrolling content by agreeing
 /// (`mad <= row_thresh`) with at least one other directly verified frame `r` (`r != frame_idx`,
 /// `r != exclude_idx`) in the same connected component at a *different* vertical screen coordinate
@@ -1958,35 +1983,54 @@ pub fn expand_collapsing_chrome_envelope(
 
         // Direction 2 — Top of P (gated on `pair_comp_size >= 3` and `delta < top_lim - base_top`):
         // y_p ∈ [base_top + delta .. top_lim), P[y_p] vs Q[y_p - delta], rejecting any row `y_p`
-        // where `P[y_p]` is proven clean scrolling content by another component-aligned frame `R`.
+        // where `Q[y_q]` stayed pinned/similar to `P[y_q]` (meaning `y_q` is `Q`'s own partially-
+        // collapsed bar, already counted by Direction 1) OR `P[y_p]` is proven clean scrolling
+        // content by another component-aligned frame `R`.
         if pair_comp_size >= 3 && delta < top_lim.saturating_sub(base_top) {
             flags.clear();
             for y_p in (base_top + delta)..top_lim {
-                let raw_mismatch = aligned_row_mad(
+                let y_q = y_p - delta;
+                let shifted_mad = aligned_row_mad(
                     frame_p,
                     y_p,
                     frame_q,
-                    y_p - delta,
+                    y_q,
                     ds_w,
                     bg_mask_ref,
                     row_min_cols,
                 )
-                .is_some_and(|(mad, _)| mad > row_thresh);
-                let mismatched = if raw_mismatch {
-                    !is_row_proven_clean(
-                        frames,
-                        p_idx,
-                        y_p,
-                        q_idx,
-                        pair_comp_range,
-                        base_top,
-                        bot_lim,
+                .map(|(mad, _)| mad);
+                let mismatched = if let Some(smad) = shifted_mad
+                    && smad > row_thresh
+                {
+                    let q_bar_pinned = is_unshifted_row_pinned(
+                        frame_p,
+                        frame_q,
+                        y_q,
                         ds_w,
                         bg_mask_ref,
                         row_min_cols,
                         row_thresh,
-                        &mut dy_cache,
-                    )?
+                        smad,
+                    );
+                    if q_bar_pinned {
+                        false
+                    } else {
+                        !is_row_proven_clean(
+                            frames,
+                            p_idx,
+                            y_p,
+                            q_idx,
+                            pair_comp_range,
+                            base_top,
+                            bot_lim,
+                            ds_w,
+                            bg_mask_ref,
+                            row_min_cols,
+                            row_thresh,
+                            &mut dy_cache,
+                        )?
+                    }
                 } else {
                     false
                 };
@@ -2025,36 +2069,55 @@ pub fn expand_collapsing_chrome_envelope(
 
         // Direction 4 — Bottom of Q (gated on `pair_comp_size >= 3` and `delta < base_bot - bot_lim`):
         // y_q downward from base_bot - 1 - delta down to bot_lim, Q[y_q] vs P[y_q + delta],
-        // rejecting any row `y_q` where `Q[y_q]` is proven clean scrolling content by another frame `R`.
+        // rejecting any row `y_q` where `P[y_p]` stayed pinned/similar to `Q[y_p]` (meaning `y_p`
+        // is `P`'s own bottom bar, already counted by Direction 3) OR `Q[y_q]` is proven clean
+        // scrolling content by another frame `R`.
         if pair_comp_size >= 3 && delta < base_bot.saturating_sub(bot_lim) {
             let q_bot_end = base_bot - delta;
             flags.clear();
             for y_q in (bot_lim..q_bot_end).rev() {
-                let raw_mismatch = aligned_row_mad(
+                let y_p = y_q + delta;
+                let shifted_mad = aligned_row_mad(
                     frame_q,
                     y_q,
                     frame_p,
-                    y_q + delta,
+                    y_p,
                     ds_w,
                     bg_mask_ref,
                     row_min_cols,
                 )
-                .is_some_and(|(mad, _)| mad > row_thresh);
-                let mismatched = if raw_mismatch {
-                    !is_row_proven_clean(
-                        frames,
-                        q_idx,
-                        y_q,
-                        p_idx,
-                        pair_comp_range,
-                        top_lim,
-                        base_bot,
+                .map(|(mad, _)| mad);
+                let mismatched = if let Some(smad) = shifted_mad
+                    && smad > row_thresh
+                {
+                    let p_bar_pinned = is_unshifted_row_pinned(
+                        frame_p,
+                        frame_q,
+                        y_p,
                         ds_w,
                         bg_mask_ref,
                         row_min_cols,
                         row_thresh,
-                        &mut dy_cache,
-                    )?
+                        smad,
+                    );
+                    if p_bar_pinned {
+                        false
+                    } else {
+                        !is_row_proven_clean(
+                            frames,
+                            q_idx,
+                            y_q,
+                            p_idx,
+                            pair_comp_range,
+                            top_lim,
+                            base_bot,
+                            ds_w,
+                            bg_mask_ref,
+                            row_min_cols,
+                            row_thresh,
+                            &mut dy_cache,
+                        )?
+                    }
                 } else {
                     false
                 };
@@ -5803,5 +5866,96 @@ mod tests {
                 "staggered per-frame spikes exceeding combined 80th-percentile MAD must clear stable_rows"
             );
         }
+    }
+
+    #[test]
+    fn collapsing_envelope_safari_sparse_early_collapse_does_not_double_count_q_bar() {
+        // Regression test for `collapsing-safari` E2E:
+        // On `(P = Frame 0 @ y=0 topH=104, Q = Frame 1 @ y=38 topH=85, delta = 38)`, `P[104..123)`
+        // is clean page content while `Q[66..85)` is `Q`'s own partially-collapsed top bar (and
+        // no 3rd frame has `P[104..123)` in bounds because Frame 2 jumps to `y=80`). The unshifted
+        // bar-pinned guard in Direction 2 must reject `Q[66..85)` so `top_expanded_px` stays exact
+        // `48` (`56 + 48 = 104`), with zero `+19 px` overshoot to `123`!
+        let width = 402u32;
+        let height = 874u32;
+        let h = height as usize;
+        let layout = RoiHorizontalLayout::for_width(width).unwrap();
+        let ds_w = layout.ds_width() as usize;
+        let page = make_ds_luma_page(ds_w, 2200, 0x5AFA_0123);
+
+        // (scroll_y, top_h, bot_h): sparse early collapse + mid-scroll upward re-expand to 104 / 84.
+        let timeline: [(usize, usize, usize); 10] = [
+            (0, 104, 84),   // Frame 0: fully expanded
+            (38, 85, 50),   // Frame 1: partially collapsed (delta = 38 -> Q[66..85] vs P[104..123]!)
+            (80, 64, 16),   // Frame 2: almost collapsed
+            (130, 56, 0),   // Frame 3: collapsed
+            (172, 56, 0),   // Frame 4: collapsed
+            (220, 56, 0),   // Frame 5: collapsed
+            (270, 56, 0),   // Frame 6: collapsed
+            (238, 104, 84), // Frame 7: mid-scroll upward nudge re-expands to 104 / 84
+            (290, 56, 0),   // Frame 8: collapsed again
+            (350, 56, 0),   // Frame 9: collapsed
+        ];
+
+        let mut frames = Vec::with_capacity(timeline.len());
+        for &(sy, top_h, bot_h) in &timeline {
+            let mut f = slice_ds_frame(&page, ds_w, sy, h);
+            // Fixed compact top bar 0..56 + smooth collapsing extra top bar 56..top_h.
+            overlay_bar_band(&mut f, ds_w, 0, 56, 240, 1.0, true);
+            if top_h > 56 {
+                overlay_bar_band(&mut f, ds_w, 56, top_h, 236, 0.95, true);
+            }
+            if bot_h > 0 {
+                overlay_bar_band(&mut f, ds_w, h - bot_h, h, 236, 0.95, true);
+            }
+            frames.push(f);
+        }
+
+        let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        let base_crop = CropBand::new(56, height, height).unwrap();
+        let env =
+            expand_collapsing_chrome_envelope(layout, height, &refs, base_crop, None).unwrap();
+
+        assert!(env.expanded());
+        assert_eq!(
+            env.top_expanded_px, 48,
+            "sparse early Safari collapse must give exact top_expanded_px=48 (cropTop=104), got {} (cropTop={})",
+            env.top_expanded_px,
+            env.crop.top()
+        );
+        assert_eq!(env.crop.top(), 104);
+        assert_eq!(env.bottom_expanded_px, 84);
+        assert_eq!(env.crop.bottom(), height - 84);
+
+        // Symmetric Direction 4 regression: sparse partial bottom-bar collapse at the end of a
+        // sequence (`P` has `botH = 84`, final frame `Q` at `delta = 38` has `botH = 50` with no
+        // later frame witnessing `Q[786..824)`). `is_unshifted_row_pinned` prevents Direction 4
+        // from double-counting `P`'s bottom bar onto `Q`, keeping exact `bottom_expanded_px == 84`!
+        let bot_tail_timeline: [(usize, usize); 5] = [
+            (0, 0),
+            (60, 0),
+            (120, 0),
+            (160, 84), // P: expanded bottom toolbar
+            (198, 50), // Q (final frame, delta = 38): partially collapsed bottom toolbar
+        ];
+        let mut bot_frames = Vec::with_capacity(bot_tail_timeline.len());
+        for &(sy, bot_h) in &bot_tail_timeline {
+            let mut f = slice_ds_frame(&page, ds_w, sy, h);
+            if bot_h > 0 {
+                overlay_bar_band(&mut f, ds_w, h - bot_h, h, 236, 0.95, true);
+            }
+            bot_frames.push(f);
+        }
+        let bot_refs: Vec<&[u8]> = bot_frames.iter().map(Vec::as_slice).collect();
+        let full_base = CropBand::full_frame(height).unwrap();
+        let bot_env =
+            expand_collapsing_chrome_envelope(layout, height, &bot_refs, full_base, None).unwrap();
+        assert_eq!(bot_env.top_expanded_px, 0);
+        assert_eq!(
+            bot_env.bottom_expanded_px, 84,
+            "sparse end-of-sequence bottom collapse must give exact bottom_expanded_px=84, got {}",
+            bot_env.bottom_expanded_px
+        );
+        assert_eq!(bot_env.crop.bottom(), height - 84);
     }
 }
