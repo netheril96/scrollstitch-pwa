@@ -46,6 +46,44 @@ const PAUSE_COMMIT_STATIC_FRAMES: u32 = 2;
 /// Number of adjacent interior rows on each side of a seam sampled for `seam_jump_ratio`.
 const SEAM_NEIGHBOR_PAIRS: u32 = 8;
 
+/// Minimum ROI outer margin (`>= 6` px, i.e. `width >= 120`) required to enable right-edge
+/// scrollbar scrubbing strictly inside the 5% outer margin excluded from matching.
+const SCROLLBAR_MIN_MARGIN_PX: usize = 6;
+
+/// Minimum and maximum right-edge strip widths (`2.5%` of frame width, clamped to `[6..=36]` px
+/// and further bounded by `roi_layout.margin()`).
+const SCROLLBAR_STRIP_MIN_PX: usize = 6;
+const SCROLLBAR_STRIP_MAX_PX: usize = 36;
+
+/// Width (in pixels) of the immediate left context band `[strip_x0 - 4 .. strip_x0)` checked for
+/// inter-frame alignment before classifying right-edge differences as scrollbar candidates.
+const SCROLLBAR_REF_LEFT_CONTEXT_PX: usize = 4;
+
+/// Maximum per-channel mean RGB difference across `[ref_x0 .. strip_x0)` for a row to qualify as
+/// aligned context.
+const SCROLLBAR_REF_MAX_DIFF: f32 = 14.0;
+
+/// Minimum per-channel max RGB difference (`max(|ΔR|, |ΔG|, |ΔB|)`) inside `[strip_x0 .. width)`
+/// to count a pixel as differing between `prev` and `curr`.
+const SCROLLBAR_DIFF_THRESHOLD: u8 = 16;
+
+/// Minimum per-channel max RGB difference for horizontal 1-px and vertical 1–2 row tip
+/// anti-aliasing halo cleanup around validated scrollbar runs.
+const SCROLLBAR_HALO_DIFF_THRESHOLD: u8 = 6;
+
+/// Per-differing-pixel L1 RGB margin below which a candidate row is classified as `Ambiguous`
+/// (breaking polarity-consistent vertical runs across partial self-overlap).
+const SCROLLBAR_ROW_AMBIGUITY_MARGIN: u64 = 6;
+
+/// Minimum vertical height (in consecutive rows) of a polarity-consistent scrollbar capsule run.
+const MIN_SCROLLBAR_RUN_ROWS: usize = 8;
+
+/// Run-wide per-differing-pixel L1 RGB margin required before scrubbing a validated capsule run.
+const SCROLLBAR_DECISION_MARGIN: u64 = 12;
+
+/// Maximum number of vertical anti-alias tip rows scrubbed immediately above and below a run.
+const SCROLLBAR_TIP_HALO_ROWS: usize = 2;
+
 /// Tuning and resource-ceiling parameters for [`ScrollStitcher`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StitcherConfig {
@@ -1296,6 +1334,23 @@ impl<S: ByteStore, B: ByteStore> ScrollStitcher<S, B> {
             })?;
         self.validate_projected_total_height(projected_total)?;
 
+        // Scrub transient right-edge vertical scrollbar capsules strictly in-place over the
+        // overlapping region `[0..overlap)` (cleaning both `prev[delta..band_h)` and `curr`'s
+        // deferred tail) AFTER atomic output-limit validation and BEFORE spilling/feathering.
+        // Skipped when a static photo background is detected OR when `Mirror`/`Solid` compositing
+        // is active (preventing mutation of compositor input buffers even if `static_bg` is `None`).
+        if !static_bg_detected && matches!(self.background, StitchBackground::Crossfade) {
+            let st = self.state.as_mut().expect("state initialized");
+            scrub_scrollbar_overlap(
+                &mut st.prev_committed_rgb,
+                &mut self.active_rgb_scratch,
+                self.dims.width() as usize,
+                self.roi_layout.margin() as usize,
+                delta as usize,
+                overlap as usize,
+            );
+        }
+
         // 1. Spill non-feathered prefix of prev [prev_written_row .. prev_emit_end).
         let top_h = self.crop.top_chrome_height();
         let seam_start_output_y = self.strip_store.height() + prev_only_rows;
@@ -2137,6 +2192,400 @@ fn copy_interleaved_to_rgb24(src: &[u8], channels: usize, dst: &mut [u8]) {
             px_out[1] = px_in[1];
             px_out[2] = px_in[2];
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanerSide {
+    Prev,
+    Curr,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarRowCandidate {
+    diff_min_x: usize,
+    diff_max_x: usize,
+    diff_count: usize,
+    row_dist_prev: u64,
+    row_dist_curr: u64,
+    cleaner: Option<CleanerSide>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ScrollbarRowEval {
+    /// Context band `[ref_x0 .. strip_x0)` disagreed or wide left-anchored UI differences rejected.
+    Excluded,
+    /// Context band agreed and `diff_count == 0` in `[strip_x0 .. width)` (eligible for tip AA halo).
+    AlignedNoDiff,
+    /// Context band agreed with localized right-edge differences in `[strip_x0 .. width)`.
+    Candidate(ScrollbarRowCandidate),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarStripGeom {
+    width: usize,
+    row_bytes: usize,
+    strip_x0: usize,
+    delta: usize,
+    overlap: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveScrollbarRun {
+    start_y: usize,
+    end_y: usize,
+    cleaner: CleanerSide,
+    prev_min_x: usize,
+    prev_max_x: usize,
+    run_min_x: usize,
+    run_max_x: usize,
+    dist_prev: u64,
+    dist_curr: u64,
+    total_diff_pixels: u64,
+}
+
+#[inline]
+fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+}
+
+#[inline]
+fn l1_rgb_diff(px: &[u8], reference: [u8; 3]) -> u64 {
+    u64::from(px[0].abs_diff(reference[0]))
+        + u64::from(px[1].abs_diff(reference[1]))
+        + u64::from(px[2].abs_diff(reference[2]))
+}
+
+/// Computes the per-row clean reference color from immediate agreeing (`max_channel_diff < 16`)
+/// flanking columns on either side of `[diff_min_x ..= diff_max_x]` inside `[strip_x0 .. width)`,
+/// falling back to `[ref_x0 .. strip_x0)` only when no agreeing strip flanking columns exist.
+fn compute_flanking_ref_rgb(
+    prev_row: &[u8],
+    curr_row: &[u8],
+    ref_x0: usize,
+    strip_x0: usize,
+    width: usize,
+    diff_min_x: usize,
+    diff_max_x: usize,
+) -> [u8; 3] {
+    let mut sum = [0u64; 3];
+    let mut samples = 0u64;
+
+    // Up to 2 immediate agreeing columns left of `diff_min_x` within `[strip_x0 .. diff_min_x)`.
+    let mut left_found = 0usize;
+    for x in (strip_x0..diff_min_x).rev() {
+        let off = x * 3;
+        let p = &prev_row[off..off + 3];
+        let c = &curr_row[off..off + 3];
+        if max_channel_diff(p, c) < SCROLLBAR_DIFF_THRESHOLD {
+            sum[0] += u64::from(p[0]) + u64::from(c[0]);
+            sum[1] += u64::from(p[1]) + u64::from(c[1]);
+            sum[2] += u64::from(p[2]) + u64::from(c[2]);
+            samples += 2;
+            left_found += 1;
+            if left_found == 2 {
+                break;
+            }
+        }
+    }
+
+    // Up to 2 immediate agreeing columns right of `diff_max_x` within `(diff_max_x .. width)`.
+    let mut right_found = 0usize;
+    for x in (diff_max_x + 1)..width {
+        let off = x * 3;
+        let p = &prev_row[off..off + 3];
+        let c = &curr_row[off..off + 3];
+        if max_channel_diff(p, c) < SCROLLBAR_DIFF_THRESHOLD {
+            sum[0] += u64::from(p[0]) + u64::from(c[0]);
+            sum[1] += u64::from(p[1]) + u64::from(c[1]);
+            sum[2] += u64::from(p[2]) + u64::from(c[2]);
+            samples += 2;
+            right_found += 1;
+            if right_found == 2 {
+                break;
+            }
+        }
+    }
+
+    // Fallback to `[ref_x0 .. strip_x0)` only when no agreeing strip flanking columns exist.
+    if samples == 0 {
+        for x in ref_x0..strip_x0 {
+            let off = x * 3;
+            let p = &prev_row[off..off + 3];
+            let c = &curr_row[off..off + 3];
+            sum[0] += u64::from(p[0]) + u64::from(c[0]);
+            sum[1] += u64::from(p[1]) + u64::from(c[1]);
+            sum[2] += u64::from(p[2]) + u64::from(c[2]);
+            samples += 2;
+        }
+    }
+
+    if samples == 0 {
+        return [0, 0, 0];
+    }
+    let half = samples / 2;
+    [
+        ((sum[0] + half) / samples) as u8,
+        ((sum[1] + half) / samples) as u8,
+        ((sum[2] + half) / samples) as u8,
+    ]
+}
+
+#[inline]
+fn scrub_row_span(
+    p_row: &mut [u8],
+    c_row: &mut [u8],
+    x0: usize,
+    x1: usize,
+    copy_prev_to_curr: bool,
+) {
+    for x in x0..=x1 {
+        let off = x * 3;
+        if max_channel_diff(&p_row[off..off + 3], &c_row[off..off + 3])
+            >= SCROLLBAR_HALO_DIFF_THRESHOLD
+        {
+            if copy_prev_to_curr {
+                c_row[off..off + 3].copy_from_slice(&p_row[off..off + 3]);
+            } else {
+                p_row[off..off + 3].copy_from_slice(&c_row[off..off + 3]);
+            }
+        }
+    }
+}
+
+fn flush_scrollbar_run(
+    run: ActiveScrollbarRun,
+    evals: &[ScrollbarRowEval],
+    prev_rgb: &mut [u8],
+    curr_rgb: &mut [u8],
+    geom: ScrollbarStripGeom,
+) {
+    let run_len = run.end_y - run.start_y;
+    if run_len < MIN_SCROLLBAR_RUN_ROWS {
+        return;
+    }
+    let decision_margin = run
+        .total_diff_pixels
+        .saturating_mul(SCROLLBAR_DECISION_MARGIN);
+    if run.dist_prev.abs_diff(run.dist_curr) <= decision_margin {
+        return;
+    }
+    let copy_prev_to_curr = match run.cleaner {
+        CleanerSide::Prev => true,
+        CleanerSide::Curr => false,
+    };
+
+    // 1. Scrub run rows: every differing pixel plus horizontal 1-px AA halo in `[strip_x0 .. width)`.
+    for (curr_y, eval) in evals.iter().enumerate().take(run.end_y).skip(run.start_y) {
+        let ScrollbarRowEval::Candidate(cand) = *eval else {
+            continue;
+        };
+        let prev_y = geom.delta + curr_y;
+        let p_row = &mut prev_rgb[prev_y * geom.row_bytes..(prev_y + 1) * geom.row_bytes];
+        let c_row = &mut curr_rgb[curr_y * geom.row_bytes..(curr_y + 1) * geom.row_bytes];
+        let x0 = cand.diff_min_x.saturating_sub(1).max(geom.strip_x0);
+        let x1 = (cand.diff_max_x + 1).min(geom.width - 1);
+        scrub_row_span(p_row, c_row, x0, x1, copy_prev_to_curr);
+    }
+
+    // 2. Scrub 1..=2 vertical tip AA halo rows immediately above and below the run
+    //    (strictly within `[0 .. overlap)` and `[strip_x0 .. width)`, only on AlignedNoDiff rows).
+    let tip_x0 = run.run_min_x.saturating_sub(1).max(geom.strip_x0);
+    let tip_x1 = (run.run_max_x + 1).min(geom.width - 1);
+
+    for step in 1..=SCROLLBAR_TIP_HALO_ROWS {
+        let Some(tip_y) = run.start_y.checked_sub(step) else {
+            break;
+        };
+        if !matches!(evals[tip_y], ScrollbarRowEval::AlignedNoDiff) {
+            break;
+        }
+        let prev_y = geom.delta + tip_y;
+        let p_row = &mut prev_rgb[prev_y * geom.row_bytes..(prev_y + 1) * geom.row_bytes];
+        let c_row = &mut curr_rgb[tip_y * geom.row_bytes..(tip_y + 1) * geom.row_bytes];
+        scrub_row_span(p_row, c_row, tip_x0, tip_x1, copy_prev_to_curr);
+    }
+
+    for step in 0..SCROLLBAR_TIP_HALO_ROWS {
+        let tip_y = run.end_y + step;
+        if tip_y >= geom.overlap || !matches!(evals[tip_y], ScrollbarRowEval::AlignedNoDiff) {
+            break;
+        }
+        let prev_y = geom.delta + tip_y;
+        let p_row = &mut prev_rgb[prev_y * geom.row_bytes..(prev_y + 1) * geom.row_bytes];
+        let c_row = &mut curr_rgb[tip_y * geom.row_bytes..(tip_y + 1) * geom.row_bytes];
+        scrub_row_span(p_row, c_row, tip_x0, tip_x1, copy_prev_to_curr);
+    }
+}
+
+/// Scrubs transient right-edge vertical scrollbar capsules in-place across the overlapping region
+/// `prev[delta .. delta + overlap)` and `curr[0 .. overlap)` strictly within the rightmost `2.5%`
+/// strip (`strip_w <= roi_margin`).
+///
+/// Leaves `0` pixels modified when `roi_margin < 6` (`width < 120`), when `prev` and `curr` agree
+/// inside the strip (full-bleed photos, scrolling right-edge UI accents), or when differences fail
+/// context-agreement, localization, vertical run-length, or clean-side margin checks.
+fn scrub_scrollbar_overlap(
+    prev_rgb: &mut [u8],
+    curr_rgb: &mut [u8],
+    width: usize,
+    roi_margin: usize,
+    delta: usize,
+    overlap: usize,
+) {
+    if roi_margin < SCROLLBAR_MIN_MARGIN_PX || overlap < MIN_SCROLLBAR_RUN_ROWS {
+        return;
+    }
+    let strip_w = (width / 40)
+        .clamp(SCROLLBAR_STRIP_MIN_PX, SCROLLBAR_STRIP_MAX_PX)
+        .min(roi_margin);
+    let strip_x0 = width - strip_w;
+    let ref_x0 = strip_x0.saturating_sub(SCROLLBAR_REF_LEFT_CONTEXT_PX);
+    let row_bytes = width * (BYTES_PER_RGB_PIXEL as usize);
+    debug_assert!(prev_rgb.len() >= (delta + overlap) * row_bytes);
+    debug_assert!(curr_rgb.len() >= overlap * row_bytes);
+
+    let ref_b0 = ref_x0 * 3;
+    let ref_b1 = strip_x0 * 3;
+
+    // Phase 1: Per-row candidate detection, immediate agreeing flanking reference, and polarity.
+    let mut evals = Vec::with_capacity(overlap);
+    for curr_y in 0..overlap {
+        let prev_y = delta + curr_y;
+        let p_row = &prev_rgb[prev_y * row_bytes..(prev_y + 1) * row_bytes];
+        let c_row = &curr_rgb[curr_y * row_bytes..(curr_y + 1) * row_bytes];
+
+        let ref_mean_diff = row_rgb_mad(&p_row[ref_b0..ref_b1], &c_row[ref_b0..ref_b1]);
+        if ref_mean_diff > SCROLLBAR_REF_MAX_DIFF {
+            evals.push(ScrollbarRowEval::Excluded);
+            continue;
+        }
+
+        let mut diff_min_x = usize::MAX;
+        let mut diff_max_x = 0usize;
+        let mut diff_count = 0usize;
+        for x in strip_x0..width {
+            let off = x * 3;
+            if max_channel_diff(&p_row[off..off + 3], &c_row[off..off + 3])
+                >= SCROLLBAR_DIFF_THRESHOLD
+            {
+                if diff_min_x == usize::MAX {
+                    diff_min_x = x;
+                }
+                diff_max_x = x;
+                diff_count += 1;
+            }
+        }
+
+        if diff_count == 0 {
+            evals.push(ScrollbarRowEval::AlignedNoDiff);
+            continue;
+        }
+
+        // Reject rows where differing pixels start at `strip_x0` and span > 75% of `strip_w`.
+        if diff_min_x == strip_x0 && (diff_max_x - strip_x0 + 1) * 4 > strip_w * 3 {
+            evals.push(ScrollbarRowEval::Excluded);
+            continue;
+        }
+
+        let ref_rgb = compute_flanking_ref_rgb(
+            p_row, c_row, ref_x0, strip_x0, width, diff_min_x, diff_max_x,
+        );
+
+        let mut row_dist_prev = 0u64;
+        let mut row_dist_curr = 0u64;
+        for x in diff_min_x..=diff_max_x {
+            let off = x * 3;
+            let p_px = &p_row[off..off + 3];
+            let c_px = &c_row[off..off + 3];
+            if max_channel_diff(p_px, c_px) >= SCROLLBAR_DIFF_THRESHOLD {
+                row_dist_prev += l1_rgb_diff(p_px, ref_rgb);
+                row_dist_curr += l1_rgb_diff(c_px, ref_rgb);
+            }
+        }
+
+        let row_margin = (diff_count as u64).saturating_mul(SCROLLBAR_ROW_AMBIGUITY_MARGIN);
+        let cleaner = if row_dist_prev.abs_diff(row_dist_curr) <= row_margin {
+            None
+        } else if row_dist_prev < row_dist_curr {
+            Some(CleanerSide::Prev)
+        } else {
+            Some(CleanerSide::Curr)
+        };
+
+        evals.push(ScrollbarRowEval::Candidate(ScrollbarRowCandidate {
+            diff_min_x,
+            diff_max_x,
+            diff_count,
+            row_dist_prev,
+            row_dist_curr,
+            cleaner,
+        }));
+    }
+
+    // Phase 2: Group consecutive polarity-consistent runs and scrub validated capsules in-place.
+    let geom = ScrollbarStripGeom {
+        width,
+        row_bytes,
+        strip_x0,
+        delta,
+        overlap,
+    };
+    let mut active_run: Option<ActiveScrollbarRun> = None;
+
+    for (curr_y, &eval) in evals.iter().enumerate() {
+        let ScrollbarRowEval::Candidate(cand) = eval else {
+            if let Some(run) = active_run.take() {
+                flush_scrollbar_run(run, &evals, prev_rgb, curr_rgb, geom);
+            }
+            continue;
+        };
+        let Some(cleaner) = cand.cleaner else {
+            if let Some(run) = active_run.take() {
+                flush_scrollbar_run(run, &evals, prev_rgb, curr_rgb, geom);
+            }
+            continue;
+        };
+
+        let can_extend = active_run.as_ref().is_some_and(|run| {
+            run.cleaner == cleaner
+                && run.prev_min_x <= cand.diff_max_x + 1
+                && cand.diff_min_x <= run.prev_max_x + 1
+        });
+
+        if can_extend {
+            let run = active_run.as_mut().expect("checked above");
+            run.end_y = curr_y + 1;
+            run.prev_min_x = cand.diff_min_x;
+            run.prev_max_x = cand.diff_max_x;
+            run.run_min_x = run.run_min_x.min(cand.diff_min_x);
+            run.run_max_x = run.run_max_x.max(cand.diff_max_x);
+            run.dist_prev += cand.row_dist_prev;
+            run.dist_curr += cand.row_dist_curr;
+            run.total_diff_pixels += cand.diff_count as u64;
+        } else {
+            if let Some(run) = active_run.take() {
+                flush_scrollbar_run(run, &evals, prev_rgb, curr_rgb, geom);
+            }
+            active_run = Some(ActiveScrollbarRun {
+                start_y: curr_y,
+                end_y: curr_y + 1,
+                cleaner,
+                prev_min_x: cand.diff_min_x,
+                prev_max_x: cand.diff_max_x,
+                run_min_x: cand.diff_min_x,
+                run_max_x: cand.diff_max_x,
+                dist_prev: cand.row_dist_prev,
+                dist_curr: cand.row_dist_curr,
+                total_diff_pixels: cand.diff_count as u64,
+            });
+        }
+    }
+
+    if let Some(run) = active_run.take() {
+        flush_scrollbar_run(run, &evals, prev_rgb, curr_rgb, geom);
     }
 }
 
@@ -4746,5 +5195,1381 @@ mod tests {
         assert_eq!(res.stitched_height, (band_h + 38) as u32);
         let (_, _, pixels) = read_all_strip_pixels(store);
         assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + 38));
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2 Commit 1: Overlap-based right-edge vertical scrollbar erasure tests
+    // -------------------------------------------------------------------------
+
+    /// Alpha-blends a single RGB pixel onto `dst` with rounded integer blending.
+    fn alpha_blend_px(dst: &mut [u8], src: [u8; 3], alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        for c in 0..3 {
+            let v = (f32::from(dst[c]) * inv + f32::from(src[c]) * a).round();
+            dst[c] = v.clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    /// Paints a realistic vertical iOS scrollbar capsule (with 1-px horizontal AA edges and 2-row
+    /// rounded AA tips) onto an RGB24 frame band `[0..band_h)`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_scrollbar_capsule(
+        band_rgb: &mut [u8],
+        width: usize,
+        band_h: usize,
+        x_start: usize,
+        bar_w: usize,
+        y_start: usize,
+        bar_h: usize,
+        color: [u8; 3],
+        alpha: f32,
+        with_aa: bool,
+    ) {
+        if alpha <= 0.0 || bar_h == 0 || bar_w == 0 {
+            return;
+        }
+        let stride = width * 3;
+        let y_end = (y_start + bar_h).min(band_h);
+        for y in y_start..y_end {
+            let dist_from_top = y - y_start;
+            let dist_from_bot = y_end - 1 - y;
+            let row_alpha = if with_aa && (dist_from_top == 0 || dist_from_bot == 0) {
+                alpha * 0.25
+            } else if with_aa && (dist_from_top == 1 || dist_from_bot == 1) {
+                alpha * 0.55
+            } else {
+                alpha
+            };
+            for x in x_start..(x_start + bar_w).min(width) {
+                let off = y * stride + x * 3;
+                alpha_blend_px(&mut band_rgb[off..off + 3], color, row_alpha);
+            }
+            if with_aa && dist_from_top >= 2 && dist_from_bot >= 2 {
+                if x_start > 0 {
+                    let off = y * stride + (x_start - 1) * 3;
+                    alpha_blend_px(&mut band_rgb[off..off + 3], color, alpha * 0.14);
+                }
+                if x_start + bar_w < width {
+                    let off = y * stride + (x_start + bar_w) * 3;
+                    alpha_blend_px(&mut band_rgb[off..off + 3], color, alpha * 0.14);
+                }
+            }
+        }
+    }
+
+    /// Builds a realistic light- or dark-mode feed page (`402×page_h`) with unique textured cards
+    /// and horizontal card borders extending into the right-edge margin behind the scrollbar.
+    fn make_realistic_feed_page(
+        width: usize,
+        page_h: usize,
+        dark_mode: bool,
+        seed: u64,
+    ) -> Vec<u8> {
+        let mut rng = seed;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let bg = if dark_mode { [10u8, 10, 12] } else { [248u8, 248, 250] };
+        let card_bg = if dark_mode { [26u8, 26, 30] } else { [255u8, 255, 255] };
+        let border = if dark_mode { [56u8, 56, 64] } else { [204u8, 206, 212] };
+        let stride = width * 3;
+        let mut page = vec![0u8; page_h * stride];
+
+        for y in 0..page_h {
+            for x in 0..width {
+                let off = y * stride + x * 3;
+                page[off..off + 3].copy_from_slice(&bg);
+            }
+        }
+
+        // Paint distinct cards + full-width hairline separators that pass behind the right scrollbar.
+        let card_pitch = 96usize;
+        let card_left = 14usize;
+        let card_right = width.saturating_sub(14);
+        for card_id in 0..page_h.div_ceil(card_pitch) {
+            let cy0 = card_id * card_pitch + 8;
+            let cy1 = (cy0 + card_pitch - 16).min(page_h);
+            // Full-width hairline divider at card top crossing the entire width including right margin.
+            if cy0 > 2 && cy0 - 2 < page_h {
+                let hy = cy0 - 2;
+                for x in 0..width {
+                    let off = hy * stride + x * 3;
+                    page[off..off + 3].copy_from_slice(&border);
+                }
+            }
+            // Card interior & unique 8x8 tiles so NCC matching locks cleanly at exact dy.
+            for y in cy0..cy1 {
+                for x in card_left..card_right {
+                    let off = y * stride + x * 3;
+                    let is_border = y == cy0 || y + 1 == cy1 || x == card_left || x + 1 == card_right;
+                    page[off..off + 3].copy_from_slice(if is_border { &border } else { &card_bg });
+                }
+            }
+            for ty in ((cy0 + 6)..cy1.saturating_sub(6)).step_by(8) {
+                for tx in ((card_left + 8)..card_right.saturating_sub(8)).step_by(8) {
+                    let v = next();
+                    let tone = if dark_mode {
+                        [
+                            60 + ((v & 0x7f) as u8),
+                            60 + (((v >> 8) & 0x7f) as u8),
+                            60 + (((v >> 16) & 0x7f) as u8),
+                        ]
+                    } else {
+                        [
+                            40 + ((v & 0x9f) as u8),
+                            40 + (((v >> 8) & 0x9f) as u8),
+                            40 + (((v >> 16) & 0x9f) as u8),
+                        ]
+                    };
+                    for yy in ty..(ty + 6).min(cy1.saturating_sub(4)) {
+                        for xx in tx..(tx + 6).min(card_right.saturating_sub(4)) {
+                            let off = yy * stride + xx * 3;
+                            page[off..off + 3].copy_from_slice(&tone);
+                        }
+                    }
+                }
+            }
+        }
+        page
+    }
+
+    /// Computes `(mad_rgb, max_vertical_diff_run_ge_16)` over `[y0..y1) × [x0..x1)`.
+    fn measure_rect_diff_stats(
+        actual: &[u8],
+        expected: &[u8],
+        width: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+    ) -> (f64, usize) {
+        let stride = width * 3;
+        let mut sad = 0u64;
+        let mut count = 0u64;
+        let mut cur_run = 0usize;
+        let mut max_run = 0usize;
+        for y in y0..y1 {
+            let mut row_has_diff = false;
+            for x in x0..x1 {
+                let off = y * stride + x * 3;
+                let a = &actual[off..off + 3];
+                let b = &expected[off..off + 3];
+                sad += u64::from(a[0].abs_diff(b[0]))
+                    + u64::from(a[1].abs_diff(b[1]))
+                    + u64::from(a[2].abs_diff(b[2]));
+                count += 3;
+                if max_channel_diff(a, b) >= SCROLLBAR_DIFF_THRESHOLD {
+                    row_has_diff = true;
+                }
+            }
+            if row_has_diff {
+                cur_run += 1;
+                max_run = max_run.max(cur_run);
+            } else {
+                cur_run = 0;
+            }
+        }
+        let mad = if count == 0 {
+            0.0
+        } else {
+            sad as f64 / count as f64
+        };
+        (mad, max_run)
+    }
+
+    #[test]
+    fn scrollbar_erasure_light_mode_continuous_scroll_matches_ground_truth() {
+        let width = 402usize;
+        let band_h = 500usize;
+        let max_scroll = 900usize;
+        let page = make_realistic_feed_page(width, band_h + max_scroll + 64, false, 0x5C80_0001);
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let strip_x0 = width - 10; // width / 40 = 10 <= margin 20
+
+        let mut stitcher =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+
+        let render_frame = |sy: usize| -> Vec<u8> {
+            let mut band = slice_page_rgb(&page, width, sy, band_h);
+            // Opposite-moving thumb in page coordinates (moves downward in viewport as sy increases).
+            let thumb_h = 72usize;
+            let track = band_h - thumb_h - 16;
+            let thumb_y = 8 + (sy * track) / max_scroll;
+            paint_scrollbar_capsule(
+                &mut band,
+                width,
+                band_h,
+                width - 5,
+                3,
+                thumb_y,
+                thumb_h,
+                [0, 0, 0],
+                0.38,
+                true,
+            );
+            band
+        };
+
+        stitcher.push_initial_frame_rgb24(&render_frame(0), 0).unwrap();
+        let mut sy = 0usize;
+        let mut idx = 1u64;
+        while sy < max_scroll {
+            sy = (sy + 30).min(max_scroll);
+            stitcher
+                .push_active_band_rgb24(&render_frame(sy), idx * 33_333)
+                .unwrap();
+            idx += 1;
+        }
+
+        let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_eq!(res.stats.gap_count, 0);
+        assert_eq!(res.stitched_height, (band_h + max_scroll) as u32);
+
+        let (_, _, pixels) = read_all_strip_pixels(store);
+        let ground_truth = slice_page_rgb(&page, width, 0, band_h + max_scroll);
+
+        // Interior rows (covered by overlapping commits) in the rightmost 2.5% strip:
+        let interior_y0 = band_h / 2;
+        let interior_y1 = band_h + max_scroll - band_h / 2;
+        let (strip_mad, max_capsule_run) = measure_rect_diff_stats(
+            &pixels,
+            &ground_truth,
+            width,
+            strip_x0,
+            width,
+            interior_y0,
+            interior_y1,
+        );
+        assert!(
+            strip_mad < 1.0,
+            "expected light-mode right-edge strip MAD < 1.0, got {strip_mad:.4}"
+        );
+        assert_eq!(
+            max_capsule_run, 0,
+            "expected zero remaining scrollbar capsule rows in interior, got run of {max_capsule_run}"
+        );
+        // Pixels left of strip_x0 must be untouched (exact match with ground truth).
+        let (left_mad, _) = measure_rect_diff_stats(
+            &pixels,
+            &ground_truth,
+            width,
+            0,
+            strip_x0,
+            0,
+            band_h + max_scroll,
+        );
+        assert_eq!(left_mad, 0.0);
+    }
+
+    #[test]
+    fn scrollbar_erasure_oled_dark_mode_continuous_scroll_is_polarity_agnostic() {
+        let width = 402usize;
+        let band_h = 500usize;
+        let max_scroll = 900usize;
+        let page = make_realistic_feed_page(width, band_h + max_scroll + 64, true, 0xDA8C_0002);
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let strip_x0 = width - 10;
+
+        let mut stitcher =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+
+        let render_frame = |sy: usize| -> Vec<u8> {
+            let mut band = slice_page_rgb(&page, width, sy, band_h);
+            let thumb_h = 72usize;
+            let track = band_h - thumb_h - 16;
+            let thumb_y = 8 + (sy * track) / max_scroll;
+            paint_scrollbar_capsule(
+                &mut band,
+                width,
+                band_h,
+                width - 5,
+                3,
+                thumb_y,
+                thumb_h,
+                [255, 255, 255],
+                0.45,
+                true,
+            );
+            band
+        };
+
+        stitcher.push_initial_frame_rgb24(&render_frame(0), 0).unwrap();
+        let mut sy = 0usize;
+        let mut idx = 1u64;
+        while sy < max_scroll {
+            sy = (sy + 30).min(max_scroll);
+            stitcher
+                .push_active_band_rgb24(&render_frame(sy), idx * 33_333)
+                .unwrap();
+            idx += 1;
+        }
+
+        let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_eq!(res.stats.gap_count, 0);
+        assert_eq!(res.stitched_height, (band_h + max_scroll) as u32);
+
+        let (_, _, pixels) = read_all_strip_pixels(store);
+        let ground_truth = slice_page_rgb(&page, width, 0, band_h + max_scroll);
+        let interior_y0 = band_h / 2;
+        let interior_y1 = band_h + max_scroll - band_h / 2;
+        let (strip_mad, max_capsule_run) = measure_rect_diff_stats(
+            &pixels,
+            &ground_truth,
+            width,
+            strip_x0,
+            width,
+            interior_y0,
+            interior_y1,
+        );
+        assert!(
+            strip_mad < 1.0,
+            "expected OLED dark-mode right-edge strip MAD < 1.0, got {strip_mad:.4}"
+        );
+        assert_eq!(
+            max_capsule_run, 0,
+            "expected zero remaining dark-mode scrollbar capsules, got run of {max_capsule_run}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_erasure_scroll_and_pause_auto_hide_fade() {
+        let width = 402usize;
+        let band_h = 460usize;
+        let max_scroll = 720usize;
+        let page = make_realistic_feed_page(width, band_h + max_scroll + 64, false, 0xFA0E_0003);
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let strip_x0 = width - 10;
+
+        let mut stitcher =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+
+        // 4 swipes of 180 px each, with auto-hide pause fade (0.40 -> 0.24 -> 0.10 -> 0.0) between
+        // swipes and re-appearance at 0.40 on each swipe.
+        let mut frames: Vec<(usize, f32)> = Vec::new();
+        frames.push((0, 0.40));
+        let mut sy = 0usize;
+        for swipe in 0..4 {
+            for _ in 0..6 {
+                sy += 30;
+                frames.push((sy, 0.40));
+            }
+            // Pause with gradual opacity fade to hidden (triggers pause commit on clean/faded pairs).
+            for &alpha in &[0.24f32, 0.10, 0.0, 0.0] {
+                frames.push((sy, alpha));
+            }
+            if swipe < 3 {
+                // Brief re-appear right before next swipe starts.
+                frames.push((sy, 0.36));
+            }
+        }
+
+        let render = |scroll_y: usize, alpha: f32| -> Vec<u8> {
+            let mut band = slice_page_rgb(&page, width, scroll_y, band_h);
+            let thumb_h = 68usize;
+            let track = band_h - thumb_h - 16;
+            let thumb_y = 8 + (scroll_y * track) / max_scroll;
+            paint_scrollbar_capsule(
+                &mut band,
+                width,
+                band_h,
+                width - 5,
+                3,
+                thumb_y,
+                thumb_h,
+                [0, 0, 0],
+                alpha,
+                true,
+            );
+            band
+        };
+
+        stitcher
+            .push_initial_frame_rgb24(&render(frames[0].0, frames[0].1), 0)
+            .unwrap();
+        for (i, &(scroll_y, alpha)) in frames.iter().enumerate().skip(1) {
+            stitcher
+                .push_active_band_rgb24(&render(scroll_y, alpha), (i as u64) * 33_333)
+                .unwrap();
+        }
+
+        let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_eq!(res.stats.gap_count, 0);
+        assert_eq!(res.stitched_height, (band_h + max_scroll) as u32);
+
+        let (_, _, pixels) = read_all_strip_pixels(store);
+        let ground_truth = slice_page_rgb(&page, width, 0, band_h + max_scroll);
+        let interior_y0 = band_h / 2;
+        let interior_y1 = band_h + max_scroll - band_h / 2;
+        let (strip_mad, max_capsule_run) = measure_rect_diff_stats(
+            &pixels,
+            &ground_truth,
+            width,
+            strip_x0,
+            width,
+            interior_y0,
+            interior_y1,
+        );
+        assert!(
+            strip_mad < 1.0,
+            "expected scroll-and-pause auto-hide strip MAD < 1.0, got {strip_mad:.4}"
+        );
+        assert_eq!(max_capsule_run, 0);
+    }
+
+    #[test]
+    fn scrollbar_erasure_partial_self_overlap_and_opacity_fade_splits_polarity() {
+        let width = 402usize;
+        let roi_margin = RoiHorizontalLayout::for_width(width as u32)
+            .unwrap()
+            .margin() as usize;
+        let band_h = 600usize;
+        let delta = 150usize;
+        let overlap = band_h - delta; // 450
+        let stride = width * 3;
+        let bg = [245u8, 245, 245];
+
+        let make_clean = || {
+            let mut buf = vec![0u8; band_h * stride];
+            for px in buf.as_chunks_mut::<3>().0 {
+                *px = bg;
+            }
+            buf
+        };
+
+        // Case A: prev at alpha = 0.38 on curr_y [0..145), curr fading at alpha = 0.15 on [100..425).
+        {
+            let mut prev = make_clean();
+            let mut curr = make_clean();
+            paint_scrollbar_capsule(
+                &mut prev,
+                width,
+                band_h,
+                width - 5,
+                3,
+                delta,
+                145,
+                [0, 0, 0],
+                0.38,
+                false,
+            );
+            paint_scrollbar_capsule(
+                &mut curr,
+                width,
+                band_h,
+                width - 5,
+                3,
+                100,
+                325,
+                [0, 0, 0],
+                0.15,
+                false,
+            );
+
+            scrub_scrollbar_overlap(&mut prev, &mut curr, width, roi_margin, delta, overlap);
+
+            // Clean half [0..100): curr was clean, prev had 0.38 -> BOTH must now be exact clean bg!
+            for curr_y in 0..100 {
+                let prev_y = delta + curr_y;
+                for x in (width - 5)..(width - 2) {
+                    let p = &prev[prev_y * stride + x * 3..prev_y * stride + x * 3 + 3];
+                    let c = &curr[curr_y * stride + x * 3..curr_y * stride + x * 3 + 3];
+                    assert_eq!(p, &bg, "prev not cleaned on [0..100) at curr_y={curr_y}, x={x}");
+                    assert_eq!(c, &bg, "curr corrupted on [0..100) at curr_y={curr_y}, x={x}");
+                }
+            }
+
+            // Clean half [145..425): prev was clean, curr had 0.15 -> BOTH must now be exact clean bg!
+            // (Also verifies zero tip-halo bleed across the polarity boundary at y=145, 146!)
+            for curr_y in 145..425 {
+                let prev_y = delta + curr_y;
+                for x in (width - 5)..(width - 2) {
+                    let p = &prev[prev_y * stride + x * 3..prev_y * stride + x * 3 + 3];
+                    let c = &curr[curr_y * stride + x * 3..curr_y * stride + x * 3 + 3];
+                    assert_eq!(p, &bg, "prev corrupted on [145..425) at curr_y={curr_y}, x={x}");
+                    assert_eq!(c, &bg, "curr not cleaned on [145..425) at curr_y={curr_y}, x={x}");
+                }
+            }
+
+            // Overlap zone [100..145): prev (0.38 -> 152) was improved to curr's fainter (0.15 -> 208).
+            let mut expected_faint = bg;
+            alpha_blend_px(&mut expected_faint, [0, 0, 0], 0.15);
+            for curr_y in 100..145 {
+                let prev_y = delta + curr_y;
+                for x in (width - 5)..(width - 2) {
+                    let p = &prev[prev_y * stride + x * 3..prev_y * stride + x * 3 + 3];
+                    let c = &curr[curr_y * stride + x * 3..curr_y * stride + x * 3 + 3];
+                    assert_eq!(p, &expected_faint);
+                    assert_eq!(c, &expected_faint);
+                }
+            }
+        }
+
+        // Case B: Ambiguous overlap rows break runs cleanly (nearly equal opposing diffs on [100..145)).
+        {
+            let mut prev = make_clean();
+            let mut curr = make_clean();
+            paint_scrollbar_capsule(
+                &mut prev,
+                width,
+                band_h,
+                width - 5,
+                3,
+                delta,
+                145,
+                [0, 0, 0],
+                0.38,
+                false,
+            );
+            paint_scrollbar_capsule(
+                &mut curr,
+                width,
+                band_h,
+                width - 5,
+                3,
+                100,
+                325,
+                [0, 0, 0],
+                0.37,
+                false,
+            );
+            // Make [100..145) symmetrically differ by +/- 10 around bg=245 (235 vs 255 -> diff = 20 >= 16,
+            // dist_prev = 30 == dist_curr = 30 -> exact Ambiguous!).
+            for curr_y in 100..145 {
+                let prev_y = delta + curr_y;
+                for x in (width - 5)..(width - 2) {
+                    let p = &mut prev[prev_y * stride + x * 3..prev_y * stride + x * 3 + 3];
+                    let c = &mut curr[curr_y * stride + x * 3..curr_y * stride + x * 3 + 3];
+                    p.copy_from_slice(&[235, 235, 235]);
+                    c.copy_from_slice(&[255, 255, 255]);
+                }
+            }
+
+            scrub_scrollbar_overlap(&mut prev, &mut curr, width, roi_margin, delta, overlap);
+
+            // Both clean halves [0..100) and [145..425) are scrubbed to clean bg; ambiguous zone untouched.
+            for curr_y in 0..100 {
+                let prev_y = delta + curr_y;
+                for x in (width - 5)..(width - 2) {
+                    assert_eq!(&prev[prev_y * stride + x * 3..prev_y * stride + x * 3 + 3], &bg);
+                    assert_eq!(&curr[curr_y * stride + x * 3..curr_y * stride + x * 3 + 3], &bg);
+                }
+            }
+            for curr_y in 100..145 {
+                let prev_y = delta + curr_y;
+                for x in (width - 5)..(width - 2) {
+                    assert_eq!(
+                        &prev[prev_y * stride + x * 3..prev_y * stride + x * 3 + 3],
+                        &[235, 235, 235]
+                    );
+                    assert_eq!(
+                        &curr[curr_y * stride + x * 3..curr_y * stride + x * 3 + 3],
+                        &[255, 255, 255]
+                    );
+                }
+            }
+            for curr_y in 145..425 {
+                let prev_y = delta + curr_y;
+                for x in (width - 5)..(width - 2) {
+                    assert_eq!(&prev[prev_y * stride + x * 3..prev_y * stride + x * 3 + 3], &bg);
+                    assert_eq!(&curr[curr_y * stride + x * 3..curr_y * stride + x * 3 + 3], &bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrollbar_erasure_card_boundary_at_strip_x0_never_inverts_clean_frame() {
+        let width = 402usize;
+        let roi_margin = RoiHorizontalLayout::for_width(width as u32)
+            .unwrap()
+            .margin() as usize;
+        let strip_w = (width / 40).clamp(6, 36).min(roi_margin);
+        let strip_x0 = width - strip_w; // 392
+        let band_h = 200usize;
+        let delta = 60usize;
+        let overlap = band_h - delta;
+        let stride = width * 3;
+
+        // Test both polarities:
+        // 1. Dark card (luma ~30) ending right at strip_x0 beside white margin (245) + light-mode scrollbar.
+        // 2. Bright card (250) ending right at strip_x0 beside OLED dark margin (10) + dark-mode scrollbar.
+        struct CardBoundaryCase {
+            card_rgb: [u8; 3],
+            margin_rgb: [u8; 3],
+            bar_rgb: [u8; 3],
+            bar_alpha: f32,
+        }
+        let scenarios = [
+            CardBoundaryCase {
+                card_rgb: [30, 30, 32],
+                margin_rgb: [245, 245, 245],
+                bar_rgb: [0, 0, 0],
+                bar_alpha: 0.38,
+            },
+            CardBoundaryCase {
+                card_rgb: [250, 250, 250],
+                margin_rgb: [10, 10, 10],
+                bar_rgb: [255, 255, 255],
+                bar_alpha: 0.45,
+            },
+        ];
+
+        for CardBoundaryCase {
+            card_rgb,
+            margin_rgb,
+            bar_rgb,
+            bar_alpha,
+        } in scenarios
+        {
+            // Test both typical inset (`width - 5`) and tight-to-`strip_x0` (`strip_x0 + 1`),
+            // and both `prev` carrying the scrollbar and `curr` carrying the scrollbar.
+            for bar_x in [width - 5, strip_x0 + 1] {
+                for bar_in_curr in [false, true] {
+                    let make_band = || {
+                        let mut buf = vec![0u8; band_h * stride];
+                        for y in 0..band_h {
+                            for x in 0..width {
+                                let off = y * stride + x * 3;
+                                let c = if x < strip_x0 { card_rgb } else { margin_rgb };
+                                buf[off..off + 3].copy_from_slice(&c);
+                            }
+                        }
+                        buf
+                    };
+
+                    let mut prev = make_band();
+                    let mut curr = make_band();
+                    let expected_clean = make_band();
+
+                    if bar_in_curr {
+                        paint_scrollbar_capsule(
+                            &mut curr, width, band_h, bar_x, 3, 20, 48, bar_rgb, bar_alpha, true,
+                        );
+                    } else {
+                        paint_scrollbar_capsule(
+                            &mut prev,
+                            width,
+                            band_h,
+                            bar_x,
+                            3,
+                            delta + 20,
+                            48,
+                            bar_rgb,
+                            bar_alpha,
+                            true,
+                        );
+                    }
+
+                    scrub_scrollbar_overlap(&mut prev, &mut curr, width, roi_margin, delta, overlap);
+
+                    // Both prev[delta..band_h) and curr[0..overlap) must match clean margin/card exactly!
+                    for curr_y in 0..overlap {
+                        let prev_y = delta + curr_y;
+                        assert_eq!(
+                            &prev[prev_y * stride..(prev_y + 1) * stride],
+                            &expected_clean[prev_y * stride..(prev_y + 1) * stride],
+                            "prev inverted or left residue (card={card_rgb:?}, bar_x={bar_x}, bar_in_curr={bar_in_curr}, curr_y={curr_y})"
+                        );
+                        assert_eq!(
+                            &curr[curr_y * stride..(curr_y + 1) * stride],
+                            &expected_clean[curr_y * stride..(curr_y + 1) * stride],
+                            "curr inverted or left residue (card={card_rgb:?}, bar_x={bar_x}, bar_in_curr={bar_in_curr}, curr_y={curr_y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrollbar_erasure_full_bleed_photo_modifies_zero_pixels() {
+        let width = 402usize;
+        let band_h = 300usize;
+        let max_scroll = 600usize;
+        let page = make_unique_rgb_page(width, band_h + max_scroll + 32, 0xF011_B1EE);
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+
+        let mut stitcher =
+            ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default()).unwrap();
+        stitcher
+            .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+            .unwrap();
+        for (i, sy) in (30..=max_scroll).step_by(30).enumerate() {
+            stitcher
+                .push_active_band_rgb24(
+                    &slice_page_rgb(&page, width, sy, band_h),
+                    ((i + 1) as u64) * 33_333,
+                )
+                .unwrap();
+        }
+        let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+        assert_eq!(res.stats.gap_count, 0);
+        let (_, _, pixels) = read_all_strip_pixels(store);
+        assert_eq!(pixels, slice_page_rgb(&page, width, 0, band_h + max_scroll));
+    }
+
+    #[test]
+    fn scrollbar_erasure_preserves_scrolling_right_edge_ui_accent_stripe() {
+        let width = 402usize;
+        let band_h = 400usize;
+        let max_scroll = 600usize;
+        let mut page = make_realistic_feed_page(width, band_h + max_scroll + 64, false, 0xACCE_0007);
+        let stride = width * 3;
+        let bar_x = width - 5;
+
+        // Paint scrolling 3-px colored right-edge UI accent stripes at the exact scrollbar x!
+        let accents: [(usize, usize, [u8; 3]); 3] = [
+            (180, 260, [230, 52, 78]),
+            (460, 540, [28, 138, 240]),
+            (720, 800, [36, 180, 92]),
+        ];
+        for &(y0, y1, rgb) in &accents {
+            for y in y0..y1 {
+                for x in bar_x..(bar_x + 3) {
+                    let off = y * stride + x * 3;
+                    page[off..off + 3].copy_from_slice(&rgb);
+                }
+            }
+        }
+
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+        let ground_truth = slice_page_rgb(&page, width, 0, band_h + max_scroll);
+
+        // 1. Without any scrollbar: exact byte-for-byte equality with ground truth (0 pixels erased).
+        {
+            let mut stitcher =
+                ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default())
+                    .unwrap();
+            stitcher
+                .push_initial_frame_rgb24(&slice_page_rgb(&page, width, 0, band_h), 0)
+                .unwrap();
+            for (i, sy) in (30..=max_scroll).step_by(30).enumerate() {
+                stitcher
+                    .push_active_band_rgb24(
+                        &slice_page_rgb(&page, width, sy, band_h),
+                        ((i + 1) as u64) * 33_333,
+                    )
+                    .unwrap();
+            }
+            let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+            assert_eq!(res.stats.gap_count, 0);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            assert_eq!(pixels, ground_truth);
+        }
+
+        // 2. With a real translucent scrollbar ALSO moving on the same page: every scrolling
+        //    accent stripe stays exact byte-for-byte intact while the scrollbar is erased!
+        {
+            let mut stitcher =
+                ScrollStitcher::new(MemStore::new(), dims, crop, StitcherConfig::default())
+                    .unwrap();
+            let render = |sy: usize| -> Vec<u8> {
+                let mut band = slice_page_rgb(&page, width, sy, band_h);
+                let thumb_h = 56usize;
+                let track = band_h - thumb_h - 16;
+                let thumb_y = 8 + (sy * track) / max_scroll;
+                paint_scrollbar_capsule(
+                    &mut band, width, band_h, bar_x, 3, thumb_y, thumb_h, [0, 0, 0], 0.38, true,
+                );
+                band
+            };
+            stitcher.push_initial_frame_rgb24(&render(0), 0).unwrap();
+            for (i, sy) in (30..=max_scroll).step_by(30).enumerate() {
+                stitcher
+                    .push_active_band_rgb24(&render(sy), ((i + 1) as u64) * 33_333)
+                    .unwrap();
+            }
+            let (store, res) = stitcher.finalize_rgb24(None).unwrap();
+            assert_eq!(res.stats.gap_count, 0);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            for &(y0, y1, _) in &accents {
+                for y in y0..y1 {
+                    let off0 = y * stride + bar_x * 3;
+                    let off1 = off0 + 3 * 3;
+                    assert_eq!(
+                        &pixels[off0..off1],
+                        &ground_truth[off0..off1],
+                        "scrolling right-edge accent stripe damaged at y={y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrollbar_erasure_narrow_width_and_run_length_boundaries() {
+        let band_h = 200usize;
+        let delta = 60usize;
+        let overlap = band_h - delta;
+
+        // 1. width = 79 (margin = 3 < 6) and width = 119 (margin = 5 < 6) -> strictly skipped (0 bytes touched).
+        for width in [79usize, 119] {
+            let layout = RoiHorizontalLayout::for_width(width as u32).unwrap();
+            assert!(layout.margin() < 6);
+            let stride = width * 3;
+            let mut prev = vec![245u8; band_h * stride];
+            let mut curr = vec![245u8; band_h * stride];
+            paint_scrollbar_capsule(
+                &mut curr,
+                width,
+                band_h,
+                width - 4,
+                3,
+                20,
+                40,
+                [0, 0, 0],
+                0.40,
+                false,
+            );
+            let prev_before = prev.clone();
+            let curr_before = curr.clone();
+            scrub_scrollbar_overlap(
+                &mut prev,
+                &mut curr,
+                width,
+                layout.margin() as usize,
+                delta,
+                overlap,
+            );
+            assert_eq!(prev, prev_before, "width={width} must skip scrubbing prev");
+            assert_eq!(curr, curr_before, "width={width} must skip scrubbing curr");
+        }
+
+        // 2. width = 120 (margin = 6 == strip_w, strip_x0 = 114): active, zero writes left of strip_x0.
+        {
+            let width = 120usize;
+            let layout = RoiHorizontalLayout::for_width(width as u32).unwrap();
+            assert_eq!(layout.margin(), 6);
+            let strip_x0 = width - 6; // 114
+            let stride = width * 3;
+            let mut prev = vec![245u8; band_h * stride];
+            let mut curr = vec![245u8; band_h * stride];
+
+            // Paint scrollbar inside [114..120) at x = 116..=118 (rows 20..60).
+            paint_scrollbar_capsule(
+                &mut curr, width, band_h, 116, 3, 20, 40, [0, 0, 0], 0.38, true,
+            );
+            // Plant a subtle differing pixel at x = 113 (1 px left of strip_x0) keeping
+            // [ref_x0..strip_x0) mean_rgb_diff = 18 / 12 = 1.5 <= 14.0!
+            for curr_y in 20..60 {
+                let off = curr_y * stride + (strip_x0 - 1) * 3;
+                curr[off] = 227;
+            }
+            let curr_left_before: Vec<u8> = (0..band_h)
+                .flat_map(|y| curr[y * stride..y * stride + strip_x0 * 3].iter().copied())
+                .collect();
+            let prev_left_before: Vec<u8> = (0..band_h)
+                .flat_map(|y| prev[y * stride..y * stride + strip_x0 * 3].iter().copied())
+                .collect();
+
+            scrub_scrollbar_overlap(
+                &mut prev,
+                &mut curr,
+                width,
+                layout.margin() as usize,
+                delta,
+                overlap,
+            );
+
+            // Scrollbar inside [strip_x0..width) is completely erased.
+            for curr_y in 18..62 {
+                for x in strip_x0..width {
+                    let off = curr_y * stride + x * 3;
+                    assert_eq!(&curr[off..off + 3], &[245, 245, 245]);
+                }
+            }
+            // Zero bytes left of strip_x0 were modified in either prev or curr!
+            let curr_left_after: Vec<u8> = (0..band_h)
+                .flat_map(|y| curr[y * stride..y * stride + strip_x0 * 3].iter().copied())
+                .collect();
+            let prev_left_after: Vec<u8> = (0..band_h)
+                .flat_map(|y| prev[y * stride..y * stride + strip_x0 * 3].iter().copied())
+                .collect();
+            assert_eq!(curr_left_after, curr_left_before);
+            assert_eq!(prev_left_after, prev_left_before);
+        }
+
+        // 3. Exact run-length boundary (7 rows -> untouched vs 8 rows -> erased) and wide >75% guard.
+        {
+            let width = 402usize;
+            let roi_margin = RoiHorizontalLayout::for_width(width as u32)
+                .unwrap()
+                .margin() as usize;
+            let strip_w = 10usize;
+            let strip_x0 = width - strip_w;
+            let stride = width * 3;
+
+            // 7 rows (< MIN_SCROLLBAR_RUN_ROWS = 8) -> untouched.
+            let mut prev7 = vec![245u8; band_h * stride];
+            let mut curr7 = vec![245u8; band_h * stride];
+            paint_scrollbar_capsule(
+                &mut curr7, width, band_h, width - 5, 3, 30, 7, [0, 0, 0], 0.38, false,
+            );
+            let curr7_before = curr7.clone();
+            scrub_scrollbar_overlap(&mut prev7, &mut curr7, width, roi_margin, delta, overlap);
+            assert_eq!(curr7, curr7_before, "7-row run must not be erased");
+
+            // 8 rows (== MIN_SCROLLBAR_RUN_ROWS) -> erased cleanly.
+            let mut prev8 = vec![245u8; band_h * stride];
+            let mut curr8 = vec![245u8; band_h * stride];
+            paint_scrollbar_capsule(
+                &mut curr8, width, band_h, width - 5, 3, 30, 8, [0, 0, 0], 0.38, false,
+            );
+            scrub_scrollbar_overlap(&mut prev8, &mut curr8, width, roi_margin, delta, overlap);
+            assert_eq!(curr8, prev8, "8-row run must be cleanly erased");
+
+            // Wide left-anchored UI starting at strip_x0 spanning 8/10 (> 75%) -> untouched.
+            let mut prev_wide = vec![245u8; band_h * stride];
+            let mut curr_wide = vec![245u8; band_h * stride];
+            paint_scrollbar_capsule(
+                &mut curr_wide, width, band_h, strip_x0, 8, 30, 40, [0, 0, 0], 0.38, false,
+            );
+            let curr_wide_before = curr_wide.clone();
+            scrub_scrollbar_overlap(
+                &mut prev_wide,
+                &mut curr_wide,
+                width,
+                roi_margin,
+                delta,
+                overlap,
+            );
+            assert_eq!(
+                curr_wide, curr_wide_before,
+                "wide left-anchored >75% strip diff must not be erased"
+            );
+        }
+    }
+
+    #[test]
+    fn scrollbar_erasure_skipped_for_static_photo_wallpaper_in_crossfade_mirror_and_solid() {
+        let width = 160usize; // margin = 8 >= 6, strip_w = 6, strip_x0 = 154
+        let band_h = 200usize;
+        let strip_x0 = width - 6;
+        let stride = width * 3;
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+
+        // Rich textured static wallpaper with high spatial variance across the ROI AND a localized
+        // high-contrast vertical feature inside `[strip_x0..width)` (so `wallpaper[delta + y]` vs
+        // `wallpaper[y]` WOULD trigger scrubbing if `!static_bg_detected` were missing!).
+        let mut wallpaper = vec![0u8; band_h * stride];
+        for y in 0..band_h {
+            for x in 0..width {
+                let off = y * stride + x * 3;
+                let r = (30 + (y * 190) / band_h) as u8;
+                let g = (40 + ((x * 3 + y) % 120)) as u8;
+                let b = (210 - (y * 140) / band_h) as u8;
+                wallpaper[off] = r;
+                wallpaper[off + 1] = g;
+                wallpaper[off + 2] = b;
+            }
+        }
+        // Make `[strip_x0 - 4 .. width)` smooth cream EXCEPT a localized dark 3-px vertical photo
+        // highlight at y=40..85 inside `[width - 4 .. width - 1)` so `prev[delta + y]` vs `curr[y]`
+        // looks like a scrollbar capsule if wallpaper is mistakenly scrubbed!
+        for y in 0..band_h {
+            for x in (strip_x0 - 4)..width {
+                let off = y * stride + x * 3;
+                wallpaper[off] = 220;
+                wallpaper[off + 1] = 215;
+                wallpaper[off + 2] = 210;
+            }
+        }
+        for y in 40..85 {
+            for x in (width - 4)..(width - 1) {
+                let off = y * stride + x * 3;
+                wallpaper[off] = 90;
+                wallpaper[off + 1] = 85;
+                wallpaper[off + 2] = 80;
+            }
+        }
+
+        // Scrolling chat bubbles strictly inside x in [24..116) with realistic spacing so >50% of
+        // the ROI shows the textured static wallpaper while keeping crisp foreground motion.
+        let total_scroll = 270usize;
+        let cards_page = make_unique_rgb_page(width, band_h + total_scroll + 64, 0x57A7_1C09);
+        let render_band = |sy: usize| -> Vec<u8> {
+            let mut frame = wallpaper.clone();
+            let card_pitch = 88usize;
+            let card_h = 34usize;
+            for y in 0..band_h {
+                let page_y = sy + y;
+                let card_id = page_y / card_pitch;
+                let local_y = page_y % card_pitch;
+                if local_y >= card_h {
+                    continue;
+                }
+                let x0 = 24 + ((card_id * 17) % 24);
+                let x1 = (x0 + 64).min(strip_x0 - 16);
+                for x in x0..x1 {
+                    let dst = y * stride + x * 3;
+                    let src = page_y * stride + x * 3;
+                    frame[dst..dst + 3].copy_from_slice(&cards_page[src..src + 3]);
+                }
+            }
+            frame
+        };
+
+        // Build StaticBgLuma over 10 distinct scroll positions and confirm detection.
+        let layout = RoiHorizontalLayout::for_width(width as u32).unwrap();
+        let probe_offsets = [0usize, 30, 60, 90, 120, 150, 180, 210, 240, 270];
+        let mut luma_frames = Vec::with_capacity(probe_offsets.len());
+        for &sy in &probe_offsets {
+            let b = render_band(sy);
+            let (_, luma) = rgb_to_roi_downscaled_luma(&b, dims).unwrap();
+            luma_frames.push(luma);
+        }
+        let luma_refs: Vec<&[u8]> = luma_frames.iter().map(Vec::as_slice).collect();
+        let bg_luma = StaticBgLuma::from_probe_frames(
+            layout,
+            band_h as u32,
+            &luma_refs,
+            probe_offsets.len() - 1,
+        )
+        .unwrap();
+        let bg_band = bg_luma.slice_crop_band(crop).unwrap();
+        assert!(bg_band.is_detected(), "textured static wallpaper must be detected");
+
+        let mut bg_store_init = RgbStripStore::create(
+            MemStore::new(),
+            NonZeroU32::new(width as u32).unwrap(),
+            StripLimits::default(),
+        )
+        .unwrap();
+        bg_store_init.append_rows(&wallpaper).unwrap();
+        bg_store_init.finalize().unwrap();
+        let bg_backing = bg_store_init.into_inner();
+
+        let scroll_offsets = [0usize, 90, 180, 270];
+
+        // 1. Crossfade mode: verify the right-edge wallpaper highlight at y=40..85 in Frame 0
+        //    is preserved intact (never scrubbed out as a false scrollbar!).
+        {
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band.clone()),
+                StitchBackground::<MemStore>::Crossfade,
+            )
+            .unwrap();
+            s.push_initial_frame_rgb24(&render_band(0), 0).unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_band(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_eq!(res.stats.gap_count, 0);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+
+            // In Crossfade without scrubbing, Frame 0's unfeathered top rows [40..85) and the
+            // final frame's unfeathered tail rows keep the exact dark highlight `[90, 85, 80]`,
+            // AND specifically in the first commit's prev_only / final tail overlap (`y = 40..85`
+            // of the second committed frame around output_y = 90 + 40 = 130..175 or first frame),
+            // let's check rows `[40..60)` in Frame 0 AND `[total_scroll + 40 .. total_scroll + 85)`
+            // in the final frame (which WAS inside the last commit's overlap `curr[40..85)`!).
+            let final_highlight_y0 = total_scroll + 40;
+            let final_highlight_y1 = total_scroll + 85;
+            let mut intact_rows = 0usize;
+            for y in final_highlight_y0..final_highlight_y1 {
+                let off = y * stride + (width - 3) * 3;
+                if pixels[off..off + 3] == [90, 85, 80] {
+                    intact_rows += 1;
+                }
+            }
+            assert!(
+                intact_rows >= 20,
+                "Crossfade static-bg right-edge wallpaper highlight was erroneously scrubbed (intact_rows={intact_rows})"
+            );
+        }
+
+        // 2. Mirror mode: EVERY pixel in [strip_x0..width) across the entire output must equal
+        //    wallpaper[mirror_row_index(content_y, band_h)] with ZERO false foreground artifacts!
+        {
+            let bg_store = RgbStripStore::open_finalized(bg_backing.clone()).unwrap();
+            let comp = BackgroundCompositor::new(width as u32, band_h as u32).unwrap();
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band.clone()),
+                StitchBackground::Mirror {
+                    bg_store,
+                    compositor: comp,
+                },
+            )
+            .unwrap();
+            s.push_initial_frame_rgb24(&render_band(0), 0).unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_band(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_eq!(res.stats.gap_count, 0);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            for content_y in 0..(band_h + total_scroll) {
+                let mirrored_y =
+                    crate::background::mirror_row_index(content_y as u64, band_h as u32) as usize;
+                assert_eq!(
+                    &pixels[content_y * stride + strip_x0 * 3..(content_y + 1) * stride],
+                    &wallpaper[mirrored_y * stride + strip_x0 * 3..(mirrored_y + 1) * stride],
+                    "Mirror mode right-edge wallpaper corrupted at content_y={content_y}"
+                );
+            }
+        }
+
+        // 3. Solid mode: EVERY pixel in [strip_x0..width) across the entire output must equal
+        //    solid_rgb with ZERO false foreground artifacts!
+        {
+            let solid_rgb = [232u8, 228, 224];
+            let bg_store = RgbStripStore::open_finalized(bg_backing).unwrap();
+            let comp = BackgroundCompositor::new(width as u32, band_h as u32).unwrap();
+            let mut s = ScrollStitcher::new_with_background(
+                MemStore::new(),
+                dims,
+                crop,
+                StitcherConfig::default(),
+                Some(bg_band),
+                StitchBackground::Solid {
+                    bg_store,
+                    compositor: comp,
+                    solid_rgb,
+                },
+            )
+            .unwrap();
+            s.push_initial_frame_rgb24(&render_band(0), 0).unwrap();
+            for (i, &sy) in scroll_offsets.iter().enumerate().skip(1) {
+                s.push_active_band_rgb24(&render_band(sy), (i as u64) * 33_000)
+                    .unwrap();
+            }
+            let (store, res) = s.finalize_rgb24(None).unwrap();
+            assert_eq!(res.stats.gap_count, 0);
+            let (_, _, pixels) = read_all_strip_pixels(store);
+            for content_y in 0..(band_h + total_scroll) {
+                for x in strip_x0..width {
+                    let off = content_y * stride + x * 3;
+                    assert_eq!(
+                        &pixels[off..off + 3],
+                        &solid_rgb,
+                        "Solid mode right-edge wallpaper produced false foreground at content_y={content_y}, x={x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrollbar_erasure_atomic_failure_safety_on_output_limit_exceeded() {
+        let width = 402usize;
+        let band_h = 200usize;
+        let page = make_realistic_feed_page(width, 400, false, 0xA70B_0010);
+        let dims = FrameDims::new(width as u32, band_h as u32).unwrap();
+        let crop = CropBand::full_frame(band_h as u32).unwrap();
+
+        // Allow Frame 0 (200 rows) to succeed, while Frame 1 (delta = 100 -> projected 300 > 260)
+        // triggers an overlapping Case 2 commit that fails with OutputLimitExceeded.
+        let config = StitcherConfig {
+            limits: StripLimits {
+                max_height_px: 260,
+                max_bytes: u64::MAX,
+            },
+            ..StitcherConfig::default()
+        };
+        let mut stitcher = ScrollStitcher::new(MemStore::new(), dims, crop, config).unwrap();
+
+        // Frame 0 carries a prominent right-edge scrollbar capsule in rows [120..180) (inside
+        // Frame 1's overlap `prev[100..200)`), which WOULD be scrubbed if scrubbing ran before
+        // `validate_projected_total_height`.
+        let mut f0 = slice_page_rgb(&page, width, 0, band_h);
+        paint_scrollbar_capsule(
+            &mut f0, width, band_h, width - 5, 3, 120, 60, [0, 0, 0], 0.38, true,
+        );
+        stitcher.push_initial_frame_rgb24(&f0, 0).unwrap();
+
+        let prev_before = stitcher.state.as_ref().unwrap().prev_committed_rgb.clone();
+
+        // Frame 1 at sy = 100 (target_stride = 90 -> immediate Case 2 commit, projected = 300 > 260)
+        // has the scrollbar moved to rows [140..190), leaving rows [20..80) clean.
+        let mut f1 = slice_page_rgb(&page, width, 100, band_h);
+        paint_scrollbar_capsule(
+            &mut f1, width, band_h, width - 5, 3, 140, 50, [0, 0, 0], 0.38, true,
+        );
+        let err = stitcher
+            .push_active_band_rgb24(&f1, 33_333)
+            .expect_err("projected height 300 > 260 must fail with OutputLimitExceeded");
+        assert!(matches!(
+            err,
+            StitchError::OutputLimitExceeded {
+                height: 300,
+                max_height: 260,
+                ..
+            }
+        ));
+
+        // Atomic failure safety: `prev_committed_rgb` MUST be completely untouched!
+        assert_eq!(
+            stitcher.state.as_ref().unwrap().prev_committed_rgb,
+            prev_before,
+            "OutputLimitExceeded must leave prev_committed_rgb completely untouched"
+        );
+    }
+
+    #[test]
+    fn scrollbar_erasure_vertical_tip_aa_halo_boundaries() {
+        let width = 402usize;
+        let roi_margin = RoiHorizontalLayout::for_width(width as u32)
+            .unwrap()
+            .margin() as usize;
+        let strip_w = (width / 40).clamp(6, 36).min(roi_margin);
+        let strip_x0 = width - strip_w; // 392
+        let ref_x0 = strip_x0 - 4; // 388
+        let band_h = 160usize;
+        let delta = 40usize;
+        let overlap = band_h - delta; // 120
+        let stride = width * 3;
+        let bg = [245u8, 245, 245];
+
+        let set_px = |buf: &mut [u8], y: usize, x: usize, rgb: [u8; 3]| {
+            let off = y * stride + x * 3;
+            buf[off..off + 3].copy_from_slice(&rgb);
+        };
+        let get_px = |buf: &[u8], y: usize, x: usize| -> [u8; 3] {
+            let off = y * stride + x * 3;
+            [buf[off], buf[off + 1], buf[off + 2]]
+        };
+
+        // (a) & (b): 1–2 AlignedNoDiff rows (6 <= diff < 16) above/below are cleaned, while the
+        // 3rd adjacent row (step = 3) is left untouched.
+        {
+            let mut prev = vec![245u8; band_h * stride];
+            let mut curr = vec![245u8; band_h * stride];
+            let bar_x = width - 5; // 397..=399
+            // Validated run at curr_y ∈ [30..50) (20 rows >= 8) in curr.
+            paint_scrollbar_capsule(
+                &mut curr, width, band_h, bar_x, 3, 30, 20, [0, 0, 0], 0.38, false,
+            );
+            // Plant AlignedNoDiff AA halo rows (diff = 12, 8, 10 — all in [6..16)) at steps 1, 2, 3
+            // above (y = 29, 28, 27) and below (y = 50, 51, 52), including 1-px horizontal expansion.
+            for (y, diff) in [(29, 12u8), (28, 8), (27, 10), (50, 12), (51, 8), (52, 10)] {
+                let v = 245 - diff;
+                for x in (bar_x - 1)..=(bar_x + 3) {
+                    set_px(&mut curr, y, x, [v, v, v]);
+                }
+            }
+
+            scrub_scrollbar_overlap(&mut prev, &mut curr, width, roi_margin, delta, overlap);
+
+            // Steps 1 & 2 above (29, 28) and below (50, 51) MUST be cleaned to exact bg.
+            for y in [28usize, 29, 50, 51] {
+                for x in (bar_x - 1)..=(bar_x + 3) {
+                    assert_eq!(get_px(&curr, y, x), bg, "tip halo step 1..=2 not cleaned at y={y}, x={x}");
+                }
+            }
+            // Step 3 above (27) and below (52) MUST remain untouched ([235, 235, 235]).
+            for y in [27usize, 52] {
+                for x in (bar_x - 1)..=(bar_x + 3) {
+                    assert_eq!(
+                        get_px(&curr, y, x),
+                        [235, 235, 235],
+                        "tip halo step 3 must not be touched at y={y}, x={x}"
+                    );
+                }
+            }
+        }
+
+        // (c): An Excluded row (`ref_mean_diff > 14.0`) immediately adjacent to the run stops tip
+        // halo expansion (neither step 1 Excluded nor step 2 AlignedNoDiff behind it is touched).
+        {
+            let mut prev = vec![245u8; band_h * stride];
+            let mut curr = vec![245u8; band_h * stride];
+            let bar_x = width - 5;
+            paint_scrollbar_capsule(
+                &mut curr, width, band_h, bar_x, 3, 30, 20, [0, 0, 0], 0.38, false,
+            );
+            // Make y = 29 (step 1 above) and y = 50 (step 1 below) Excluded via ref_mean_diff = 40 > 14.
+            for y in [29usize, 50] {
+                for x in ref_x0..strip_x0 {
+                    set_px(&mut curr, y, x, [205, 205, 205]);
+                }
+            }
+            // Plant diff = 10 halo pixels on both step 1 (Excluded: 29, 50) and step 2 (AlignedNoDiff: 28, 51).
+            for y in [28usize, 29, 50, 51] {
+                for x in bar_x..(bar_x + 3) {
+                    set_px(&mut curr, y, x, [235, 235, 235]);
+                }
+            }
+
+            scrub_scrollbar_overlap(&mut prev, &mut curr, width, roi_margin, delta, overlap);
+
+            for y in [28usize, 29, 50, 51] {
+                for x in bar_x..(bar_x + 3) {
+                    assert_eq!(
+                        get_px(&curr, y, x),
+                        [235, 235, 235],
+                        "Excluded row must block tip halo expansion at y={y}, x={x}"
+                    );
+                }
+            }
+        }
+
+        // (d): `run.start_y == 0` / `run.end_y == overlap` and `run.run_min_x == strip_x0` clamp
+        // cleanly without out-of-bounds panic or bleed left of `strip_x0`.
+        {
+            let mut prev = vec![245u8; band_h * stride];
+            let mut curr = vec![245u8; band_h * stride];
+
+            // Run 1 starting right at curr_y = 0 (rows [0..16)) at x = strip_x0..strip_x0+3
+            // (3/10 = 30% <= 75%, so accepted!) — exercises `start_y == 0` underflow clamp and
+            // `tip_x0 = run_min_x.saturating_sub(1).max(strip_x0) == strip_x0`.
+            paint_scrollbar_capsule(
+                &mut curr, width, band_h, strip_x0, 3, 0, 16, [0, 0, 0], 0.38, false,
+            );
+            // Plant diff = 10 on tip row y = 16 at x = strip_x0 - 1 (left of strip_x0, ref_mean_diff = 10/4 = 2.5 <= 14)
+            // AND at x = strip_x0 (inside strip).
+            set_px(&mut curr, 16, strip_x0 - 1, [235, 235, 235]);
+            set_px(&mut curr, 16, strip_x0, [235, 235, 235]);
+
+            // Run 2 ending right at `run.end_y == overlap` (rows [overlap-16 .. overlap)) at x = strip_x0..strip_x0+3.
+            paint_scrollbar_capsule(
+                &mut curr,
+                width,
+                band_h,
+                strip_x0,
+                3,
+                overlap - 16,
+                16,
+                [0, 0, 0],
+                0.38,
+                false,
+            );
+            // Plant diff = 10 on tip row y = overlap - 17 at x = strip_x0 - 1 (must stay untouched)
+            // and x = strip_x0 (must be cleaned).
+            set_px(&mut curr, overlap - 17, strip_x0 - 1, [235, 235, 235]);
+            set_px(&mut curr, overlap - 17, strip_x0, [235, 235, 235]);
+
+            scrub_scrollbar_overlap(&mut prev, &mut curr, width, roi_margin, delta, overlap);
+
+            // Both boundary runs and their in-strip tip pixels are cleaned without panic.
+            assert_eq!(get_px(&curr, 0, strip_x0), bg);
+            assert_eq!(get_px(&curr, 16, strip_x0), bg);
+            assert_eq!(get_px(&curr, overlap - 1, strip_x0), bg);
+            assert_eq!(get_px(&curr, overlap - 17, strip_x0), bg);
+
+            // Zero bleed left of `strip_x0` on either tip row!
+            assert_eq!(get_px(&curr, 16, strip_x0 - 1), [235, 235, 235]);
+            assert_eq!(get_px(&curr, overlap - 17, strip_x0 - 1), [235, 235, 235]);
+        }
     }
 }
