@@ -501,16 +501,52 @@ impl StableBorderBand {
                 let frame_row = &frames[fi].luma[frame_row_start..frame_row_start + row_width];
                 row_mads.push(slice_mad(frame_row, ref_row));
             }
-            if median_f32(&mut row_mads) <= AUTOTRIM_BORDER_STABLE_MAD {
+            if percentile_80_f32(&mut row_mads) <= AUTOTRIM_BORDER_STABLE_MAD {
                 candidate_rows.push(r);
             }
         }
 
-        let stable_rows = if candidate_rows.len() >= min_stable_rows {
-            candidate_rows
-        } else {
-            Vec::new()
-        };
+        // Retain only rows belonging to contiguous runs of `>= min_stable_rows`, preventing
+        // scattered whitespace lines between scrolling cards from impersonating a static chrome bar.
+        let mut stable_rows = Vec::with_capacity(candidate_rows.len());
+        let mut run_start = 0usize;
+        while run_start < candidate_rows.len() {
+            let mut run_end = run_start + 1;
+            while run_end < candidate_rows.len()
+                && candidate_rows[run_end] == candidate_rows[run_end - 1] + 1
+            {
+                run_end += 1;
+            }
+            if run_end - run_start >= min_stable_rows {
+                stable_rows.extend_from_slice(&candidate_rows[run_start..run_end]);
+            }
+            run_start = run_end;
+        }
+
+        // Verify the combined stable-row mask stays within `AUTOTRIM_BORDER_STABLE_MAD` across
+        // >= 80% of middle-session frames so `has_stable()` implies `session_eff_mad <= 6.0`.
+        if !stable_rows.is_empty() {
+            let mut eff_mads = Vec::with_capacity(mid_indices.len());
+            let total_cols = (stable_rows.len() * row_width) as u64;
+            for &fi in mid_indices {
+                let frame_luma = frames[fi].luma;
+                let mut sum_diff: u64 = 0;
+                for &r in &stable_rows {
+                    let ref_off = r * row_width;
+                    let frame_off = (band_start_row + r) * row_width;
+                    for (&pa, &pb) in frame_luma[frame_off..frame_off + row_width]
+                        .iter()
+                        .zip(ref_bytes[ref_off..ref_off + row_width].iter())
+                    {
+                        sum_diff += u64::from(pa.abs_diff(pb));
+                    }
+                }
+                eff_mads.push((sum_diff as f64 / total_cols as f64) as f32);
+            }
+            if percentile_80_f32(&mut eff_mads) > AUTOTRIM_BORDER_STABLE_MAD {
+                stable_rows.clear();
+            }
+        }
 
         let mut stable_ref_mean_luma = 0.0f32;
         let mut bright_glyph_offsets = Vec::new();
@@ -735,13 +771,13 @@ pub fn detect_auto_trim(
         .iter()
         .map(|&i| top_band.effective_mad_against_ref(frames[i].luma))
         .collect();
-    let session_eff_top_mad = median_f32(&mut mid_eff_top_mads);
+    let session_eff_top_mad = percentile_80_f32(&mut mid_eff_top_mads);
 
     let mut mid_eff_bottom_mads: Vec<f32> = mid_indices
         .iter()
         .map(|&i| bottom_band.effective_mad_against_ref(frames[i].luma))
         .collect();
-    let session_eff_bottom_mad = median_f32(&mut mid_eff_bottom_mads);
+    let session_eff_bottom_mad = percentile_80_f32(&mut mid_eff_bottom_mads);
 
     let session_top_pill_mad = if !top_band.has_stable() {
         let mut mid_pill_mads: Vec<f32> = mid_indices
@@ -763,6 +799,10 @@ pub fn detect_auto_trim(
         AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_eff_top_mad);
     let bottom_both_threshold =
         AUTOTRIM_BOTH_BORDERS_MIN_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_eff_bottom_mad);
+    let top_single_threshold =
+        AUTOTRIM_SINGLE_BORDER_SPIKE_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_eff_top_mad);
+    let bottom_single_threshold =
+        AUTOTRIM_SINGLE_BORDER_SPIKE_MAD.max(AUTOTRIM_BOTH_BORDERS_SCALE * session_eff_bottom_mad);
 
     // 3. Classify each frame against the canonical session.
     let max_trim_us = ((u128::from(span_us) * AUTOTRIM_MAX_TRIM_PCT) / 100) as u64;
@@ -821,8 +861,8 @@ pub fn detect_auto_trim(
         } else {
             false
         };
-        let single_border = (top_band.has_stable() && eff_top_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD)
-            || (bottom_band.has_stable() && eff_bottom_mad > AUTOTRIM_SINGLE_BORDER_SPIKE_MAD)
+        let single_border = (top_band.has_stable() && eff_top_mad > top_single_threshold)
+            || (bottom_band.has_stable() && eff_bottom_mad > bottom_single_threshold)
             || frosted_top_pill_spike;
 
         frame_reasons[k] = if is_dimmed {
@@ -5598,6 +5638,170 @@ mod tests {
             assert_eq!(env.top_expanded_px, 8);
             assert_eq!(env.bottom_expanded_px, 0);
             assert_eq!(env.crop.top(), 18);
+        }
+    }
+
+    #[test]
+    fn auto_trim_zero_bottom_chrome_light_cards_do_not_falsely_trim() {
+        // Regression test for Wave 2 Safari / slide-hide recordings with 0 px bottom chrome:
+        // On a light-mode card feed at 402×874, scattered white card-padding rows appear on >50%
+        // (e.g. 60%) of middle probe frames inside the 15% bottom band (131 rows). Previously
+        // `median_f32` + non-contiguous row counting falsely marked `bottom_band.has_stable() = true`,
+        // causing `single_border` to falsely trim start/end frames whenever dark card content
+        // scrolled across those rows.
+        let width = 402u32;
+        let height = 874u32;
+        let h = height as usize;
+        let layout = RoiHorizontalLayout::for_width(width).unwrap();
+        let ds_w = layout.ds_width() as usize;
+
+        // Build a 402×874 light-mode card feed with 56 px opaque top chrome and 0 px bottom chrome.
+        // Cards are 64 px tall with 96 px white gaps between them (pitch = 160 px -> 60% white
+        // background across scrolling rows, so >50% of middle frames see white on many bottom rows,
+        // while dark card rows [luma ~35] pass through the bottom band on ~40% of frames!).
+        let page_h = 2600usize;
+        let mut page = vec![248u8; ds_w * page_h];
+        let card_pitch = 160usize;
+        let card_h = 64usize;
+        for y in 0..page_h {
+            let local_y = y % card_pitch;
+            if local_y < card_h {
+                for x in 4..(ds_w - 4) {
+                    page[y * ds_w + x] = if (local_y % 8) < 4 { 36 } else { 72 };
+                }
+            }
+        }
+
+        // 20 uniform probe frames across 5.0 seconds (`0..=5_000_000 us`), scrolling 48 px per step.
+        let frame_count = 20usize;
+        let duration_us = 5_000_000u64;
+        let mut frame_bufs = Vec::with_capacity(frame_count);
+        let mut timestamps_us = Vec::with_capacity(frame_count);
+        for i in 0..frame_count {
+            let sy = i * 48;
+            let mut f = slice_ds_frame(&page, ds_w, sy, h);
+            // Fixed opaque 56 px top header; 0 px bottom chrome!
+            overlay_bar_band(&mut f, ds_w, 0, 56, 240, 1.0, true);
+            frame_bufs.push(f);
+            timestamps_us.push(((i as u64) * duration_us) / (frame_count as u64));
+        }
+
+        let probe_frames: Vec<ProbeLumaFrame<'_>> = frame_bufs
+            .iter()
+            .zip(timestamps_us.iter())
+            .map(|(buf, &ts)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+
+        let mid_indices: Vec<usize> = (5..=14).collect();
+        let top_h = ((u64::from(height) * AUTOTRIM_TOP_BORDER_PCT) / 100) as usize;
+        let bottom_h = ((u64::from(height) * AUTOTRIM_BOTTOM_BORDER_PCT) / 100) as usize;
+
+        let top_band = StableBorderBand::analyze(&probe_frames, &mid_indices, 0, top_h, ds_w, h);
+        let bottom_band =
+            StableBorderBand::analyze(&probe_frames, &mid_indices, h - bottom_h, bottom_h, ds_w, h);
+
+        assert!(
+            top_band.has_stable(),
+            "opaque 56 px top chrome must still be detected as stable"
+        );
+        assert!(
+            !bottom_band.has_stable(),
+            "0 px bottom chrome over light-mode scrolling cards must NOT falsely mark bottom_band stable"
+        );
+
+        let trim = detect_auto_trim(layout, height, &probe_frames, 0, duration_us).unwrap();
+        assert_eq!(trim.start_reason, TrimReason::None);
+        assert_eq!(trim.end_reason, TrimReason::None);
+        assert_eq!(trim.trim_start_us, 0);
+        assert_eq!(trim.trim_end_us, duration_us);
+        assert_eq!(trim.clean_start_idx, 0);
+        assert_eq!(trim.clean_end_idx, frame_count);
+
+        // Positive sanity: adding a real 10 px (>= min_stable_rows = 8) static bottom bar IS
+        // detected as stable!
+        let mut with_bot_bufs = frame_bufs;
+        for f in &mut with_bot_bufs {
+            overlay_bar_band(f, ds_w, h - 10, h, 236, 1.0, false);
+        }
+        let with_bot_frames: Vec<ProbeLumaFrame<'_>> = with_bot_bufs
+            .iter()
+            .zip(timestamps_us.iter())
+            .map(|(buf, &ts)| ProbeLumaFrame {
+                timestamp_us: ts,
+                luma: buf.as_slice(),
+            })
+            .collect();
+        let real_bot_band = StableBorderBand::analyze(
+            &with_bot_frames,
+            &mid_indices,
+            h - bottom_h,
+            bottom_h,
+            ds_w,
+            h,
+        );
+        assert!(real_bot_band.has_stable());
+
+        // Direct StableBorderBand::analyze boundary sub-assertions (h = 800 -> min_stable_rows = 8):
+        let bh_h = 800usize;
+        let band_h = 40usize;
+        let rw = 16usize;
+        let mid10: Vec<usize> = (0..10).collect();
+
+        // 1. Scattered non-contiguous 100%-stable rows totaling >= min_stable_rows
+        //    (two separated runs of `min_stable_rows - 1 = 7` rows = 14 total) -> !has_stable().
+        {
+            let mut bufs: Vec<Vec<u8>> = (0..10)
+                .map(|i| vec![((i * 53) % 240) as u8; bh_h * rw])
+                .collect();
+            for buf in &mut bufs {
+                for r in (0..7).chain(10..17) {
+                    buf[r * rw..(r + 1) * rw].fill(220);
+                }
+            }
+            let pframes: Vec<ProbeLumaFrame<'_>> = bufs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| ProbeLumaFrame {
+                    timestamp_us: (i as u64) * 100_000,
+                    luma: b.as_slice(),
+                })
+                .collect();
+            let band = StableBorderBand::analyze(&pframes, &mid10, 0, band_h, rw, bh_h);
+            assert!(
+                !band.has_stable(),
+                "non-contiguous 7+7 stable rows (< min_stable_rows=8 per run) must not be stable"
+            );
+        }
+
+        // 2. Contiguous `min_stable_rows` (8) run where each individual row is stable on 90%
+        //    (>= 80%) of middle frames, but staggered single-row spikes push the combined mask
+        //    over AUTOTRIM_BORDER_STABLE_MAD on 8/10 (> 20%) frames -> stable_rows.clear()!
+        {
+            let mut bufs: Vec<Vec<u8>> = (0..10)
+                .map(|i| vec![((i * 53) % 240) as u8; bh_h * rw])
+                .collect();
+            for (fi, buf) in bufs.iter_mut().enumerate() {
+                for r in 0..8 {
+                    let v = if fi == r { 0u8 } else { 200u8 };
+                    buf[r * rw..(r + 1) * rw].fill(v);
+                }
+            }
+            let pframes: Vec<ProbeLumaFrame<'_>> = bufs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| ProbeLumaFrame {
+                    timestamp_us: (i as u64) * 100_000,
+                    luma: b.as_slice(),
+                })
+                .collect();
+            let band = StableBorderBand::analyze(&pframes, &mid10, 0, band_h, rw, bh_h);
+            assert!(
+                !band.has_stable(),
+                "staggered per-frame spikes exceeding combined 80th-percentile MAD must clear stable_rows"
+            );
         }
     }
 }
