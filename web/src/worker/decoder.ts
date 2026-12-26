@@ -386,6 +386,49 @@ export class MediabunnyDecoderSession implements MediaDecoder {
     }
   }
 
+  async sampleBottomChromeAt(
+    timestampSec: number,
+    cropBottom: number,
+  ): Promise<Uint8Array | null> {
+    this.assertNotDisposed('stitch');
+    if (!Number.isFinite(timestampSec)) {
+      throw new PipelineError(
+        'INVALID_TRIM_RANGE',
+        'stitch',
+        `Invalid bottom-chrome timestamp ${timestampSec}s`,
+      );
+    }
+    if (!Number.isInteger(cropBottom) || cropBottom < 0 || cropBottom >= this.height) {
+      throw new PipelineError(
+        'INVALID_CROP_BAND',
+        'stitch',
+        `Invalid cropBottom ${cropBottom} for frame height ${this.height}`,
+      );
+    }
+
+    try {
+      const sample = await this.sink.getSample(timestampSec);
+      if (sample === null) {
+        return null;
+      }
+
+      try {
+        this.assertSampleDimensions(sample, 'stitch');
+        sample.draw(this.ctx, 0, 0, this.width, this.height);
+        const bottomImg = this.ctx.getImageData(0, cropBottom, this.width, this.height - cropBottom);
+        return new Uint8Array(
+          bottomImg.data.buffer,
+          bottomImg.data.byteOffset,
+          bottomImg.data.byteLength,
+        );
+      } finally {
+        sample.close();
+      }
+    } catch (err) {
+      throw wrapDecodeError(err, 'stitch');
+    }
+  }
+
   async streamFrames(
     trimStartSec: number,
     trimEndSec: number,
@@ -420,6 +463,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
         const sample = next.value;
         let rgba: Uint8Array;
         let frameHeight: number;
+        let timestampSec: number;
         let timestampUs: number;
         let isInitial: boolean;
 
@@ -454,6 +498,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
           }
           getImageDataMs += Math.max(0, this.nowMs() - tRead0);
 
+          timestampSec = sample.timestamp;
           timestampUs = toSafeMicrosecondTimestamp(sample.timestamp);
         } finally {
           sample.close();
@@ -461,6 +506,7 @@ export class MediabunnyDecoderSession implements MediaDecoder {
 
         const chunk: DecodedFrameChunk = {
           frameIndex: frameCount,
+          timestampSec,
           timestampUs,
           isInitial,
           rgba,

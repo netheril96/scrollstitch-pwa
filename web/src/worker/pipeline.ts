@@ -63,6 +63,7 @@ export interface CropBandSelection {
 
 export interface DecodedFrameChunk {
   readonly frameIndex: number;
+  readonly timestampSec: number;
   readonly timestampUs: number;
   readonly isInitial: boolean;
   /** Full frame RGBA for frame 0; active-band RGBA for subsequent frames. */
@@ -106,6 +107,8 @@ export interface MediaDecoder {
   ): Promise<number>;
 
   sampleAt(timestampSec: number, maxPreviewWidth?: number): Promise<PreviewFrame>;
+
+  sampleBottomChromeAt(timestampSec: number, cropBottom: number): Promise<Uint8Array | null>;
 
   streamFrames(
     trimStartSec: number,
@@ -188,6 +191,8 @@ export interface WasmStitchSessionLike {
   pushInitialFrameRgba(rgba: Uint8Array, timestampUs: number): void;
   pushActiveBandRgba(rgba: Uint8Array, timestampUs: number): string;
   currentOutputHeight(): number;
+  peakFrameIndex(): number;
+  endedAtPeak(): boolean;
   finalizeRgba(bottomChromeRgba: Uint8Array | null): WasmStitchFinalizeResult;
   free(): void;
 }
@@ -1037,6 +1042,8 @@ export class StitchPipeline {
 
         try {
           let processedFrames = 0;
+          let lastPeakFrameIndex = -1;
+          let peakTimestampSec: number | null = null;
           const streamRes = await decoder.streamFrames(
             startSec,
             endSec,
@@ -1052,7 +1059,13 @@ export class StitchPipeline {
               } else {
                 session.pushActiveBandRgba(frame.rgba, frame.timestampUs);
               }
+              const peakIdx = session.peakFrameIndex();
               totalWasmMs += Math.max(0, this.nowMs() - tWasm0);
+
+              if (peakIdx !== lastPeakFrameIndex) {
+                lastPeakFrameIndex = peakIdx;
+                peakTimestampSec = frame.timestampSec;
+              }
 
               processedFrames += 1;
               const elapsedMs = this.nowMs() - stitchStartMs;
@@ -1086,8 +1099,26 @@ export class StitchPipeline {
             );
           }
 
+          let bottomChromeRgba = streamRes.bottomChromeRgba;
+          if (
+            params.cropBottom < decoder.height &&
+            !session.endedAtPeak() &&
+            peakTimestampSec !== null
+          ) {
+            const peakBottom = await decoder.sampleBottomChromeAt(
+              peakTimestampSec,
+              params.cropBottom,
+            );
+            if (isCancelled()) {
+              throw new PipelineError('CANCELLED', 'stitch', 'Stitch cancelled');
+            }
+            if (peakBottom !== null) {
+              bottomChromeRgba = peakBottom;
+            }
+          }
+
           const tFin0 = this.nowMs();
-          finalizeResult = session.finalizeRgba(streamRes.bottomChromeRgba);
+          finalizeResult = session.finalizeRgba(bottomChromeRgba);
           totalWasmMs += Math.max(0, this.nowMs() - tFin0);
         } finally {
           session.free();

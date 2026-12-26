@@ -119,6 +119,7 @@ interface FakeFrameSpec {
   readonly dimFactor?: number;
   readonly bottomSheet?: boolean;
   readonly topOverlay?: boolean;
+  readonly bottomChromeRgb?: readonly [number, number, number];
 }
 
 interface FakeDecoderFaults {
@@ -133,6 +134,9 @@ interface FakeDecoderFaults {
   cancelOnProbeSampleIndex?: { readonly index: number; readonly onTrigger: () => void } | undefined;
   overrideDims?: { readonly width: number; readonly height: number } | undefined;
   overrideStreamTimingsMs?: { readonly decodeDrawMs: number; readonly getImageDataMs: number } | undefined;
+  throwOnSampleBottomChromeAt?: Error | undefined;
+  returnNullOnSampleBottomChromeAt?: boolean | undefined;
+  onSampleBottomChromeAt?: (() => Promise<void> | void) | undefined;
 }
 
 class FakeScrollingDecoder implements MediaDecoder {
@@ -156,6 +160,8 @@ class FakeScrollingDecoder implements MediaDecoder {
   lastBgCandidateTimestamps: number[] = [];
   sampleAtCallCount = 0;
   sampleAtTimestamps: number[] = [];
+  sampleBottomChromeAtCallCount = 0;
+  sampleBottomChromeAtArgs: Array<{ readonly timestampSec: number; readonly cropBottom: number }> = [];
   streamFramesCallCount = 0;
   disposed = false;
 
@@ -215,7 +221,17 @@ class FakeScrollingDecoder implements MediaDecoder {
     const band = this.renderBandOverride
       ? this.renderBandOverride(spec.scrollY)
       : sliceBandRgba(this.page, this.width, spec.scrollY, this.activeBandH);
-    const out = composeFullFrameRgba(this.topChrome, band, this.bottomChrome);
+    const bottom =
+      spec.bottomChromeRgb !== undefined
+        ? makeSolidChromeRgba(
+            this.width,
+            this.bottomChromeH,
+            spec.bottomChromeRgb[0],
+            spec.bottomChromeRgb[1],
+            spec.bottomChromeRgb[2],
+          )
+        : this.bottomChrome;
+    const out = composeFullFrameRgba(this.topChrome, band, bottom);
     if (spec.dimFactor !== undefined) {
       for (let p = 0; p < out.length; p += 4) {
         out[p] = Math.floor(out[p]! * spec.dimFactor);
@@ -325,6 +341,36 @@ class FakeScrollingDecoder implements MediaDecoder {
     };
   }
 
+  async sampleBottomChromeAt(
+    timestampSec: number,
+    cropBottom: number,
+  ): Promise<Uint8Array | null> {
+    this.assertNotPoisoned();
+    this.sampleBottomChromeAtCallCount += 1;
+    this.sampleBottomChromeAtArgs.push({ timestampSec, cropBottom });
+    if (this.faults.onSampleBottomChromeAt) {
+      await this.faults.onSampleBottomChromeAt();
+    }
+    if (this.faults.throwOnSampleBottomChromeAt) {
+      throw this.faults.throwOnSampleBottomChromeAt;
+    }
+    if (this.faults.returnNullOnSampleBottomChromeAt) {
+      return null;
+    }
+    const sourceFrames = this.faults.overrideStreamFrames ?? this.frames;
+    let best = sourceFrames[0]!;
+    for (const f of sourceFrames) {
+      if (f.timestampSec <= timestampSec + 1e-6) {
+        best = f;
+      } else {
+        break;
+      }
+    }
+    const full = this.renderFullFrame(best);
+    const stride = this.width * 4;
+    return full.slice(cropBottom * stride, this.height * stride);
+  }
+
   async streamFrames(
     trimStartSec: number,
     trimEndSec: number,
@@ -362,6 +408,7 @@ class FakeScrollingDecoder implements MediaDecoder {
 
       await onFrame({
         frameIndex: i,
+        timestampSec: spec.timestampSec,
         timestampUs: Math.round(spec.timestampSec * 1_000_000),
         isInitial,
         rgba,
@@ -1850,6 +1897,8 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
             return 'Committed';
           },
           currentOutputHeight: () => 320,
+          peakFrameIndex: () => 2,
+          endedAtPeak: () => true,
           finalizeRgba: () => {
             clockMs += 8; // 8ms pure WASM compute
             stripHandle.flush();
@@ -1935,6 +1984,393 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
       });
     } finally {
       await pipeline.dispose();
+    }
+  });
+
+  it('skips sampleBottomChromeAt on normal peak-ending scroll and captures exact peak-frame bottomChrome on trailing bounce', async () => {
+    const readBottomRowRgb = (stripBytes: Uint8Array, width: number, height: number): number[] => {
+      const lastRowStart = 32 + (height - 1) * width * 3;
+      return Array.from(stripBytes.subarray(lastRowStart, lastRowStart + 3));
+    };
+
+    // 1. Normal monotonic downward scroll (endedAtPeak() === true) -> ZERO extra seeks!
+    {
+      const sys = new FakeOpfsSystem();
+      const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'peak-end-normal' }));
+      const decoder = new FakeScrollingDecoder({
+        frames: [
+          { timestampSec: 0.0, scrollY: 0, bottomChromeRgb: [40, 40, 40] },
+          { timestampSec: 0.25, scrollY: 50, bottomChromeRgb: [40, 40, 40] },
+          { timestampSec: 0.5, scrollY: 100, bottomChromeRgb: [40, 40, 40] },
+          { timestampSec: 0.75, scrollY: 150, bottomChromeRgb: [30, 180, 90] },
+        ],
+        durationSec: 1.0,
+      });
+      const pipeline = new StitchPipeline({
+        opfs,
+        openDecoder: async () => decoder,
+        wasm: createRealWasmBackend(wasmModule),
+        yieldFn: async () => {},
+      });
+
+      try {
+        await pipeline.probe(new File([new Uint8Array([1])], 'normal.mov'), () => false);
+        const run = await pipeline.stitch(
+          {
+            cropTop: 32,
+            cropBottom: 216,
+            trimStartSec: 0,
+            trimEndSec: decoder.durationSec,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: 'crossfade',
+          },
+          () => false,
+        );
+
+        expect(decoder.sampleBottomChromeAtCallCount).toBe(0);
+        const stripBytes = sys.readFileBytes('jobs/peak-end-normal/strips.rgb')!;
+        expect(
+          readBottomRowRgb(stripBytes, run.stitch.stitchedWidth, run.stitch.stitchedHeight),
+        ).toEqual([30, 180, 90]);
+      } finally {
+        await pipeline.dispose();
+      }
+    }
+
+    // 2. Trailing upward bounce (endedAtPeak() === false, peak at frame 3) -> single seek at exact peak timestampSec!
+    {
+      const sys = new FakeOpfsSystem();
+      const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'peak-bounce' }));
+      const peakTs = 0.7512345;
+      const decoder = new FakeScrollingDecoder({
+        frames: [
+          { timestampSec: 0.0, scrollY: 0, bottomChromeRgb: [40, 40, 40] },
+          { timestampSec: 0.25, scrollY: 60, bottomChromeRgb: [40, 40, 40] },
+          { timestampSec: 0.5, scrollY: 120, bottomChromeRgb: [40, 40, 40] },
+          { timestampSec: peakTs, scrollY: 180, bottomChromeRgb: [20, 200, 60] }, // peak!
+          { timestampSec: 1.0, scrollY: 150, bottomChromeRgb: [220, 30, 30] }, // bounced up
+          { timestampSec: 1.25, scrollY: 120, bottomChromeRgb: [220, 30, 30] }, // bounced up further
+        ],
+        durationSec: 1.5,
+      });
+      const pipeline = new StitchPipeline({
+        opfs,
+        openDecoder: async () => decoder,
+        wasm: createRealWasmBackend(wasmModule),
+        yieldFn: async () => {},
+      });
+
+      try {
+        await pipeline.probe(new File([new Uint8Array([1])], 'bounce.mov'), () => false);
+        const run = await pipeline.stitch(
+          {
+            cropTop: 32,
+            cropBottom: 216,
+            trimStartSec: 0,
+            trimEndSec: decoder.durationSec,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: 'crossfade',
+          },
+          () => false,
+        );
+
+        expect(decoder.sampleBottomChromeAtCallCount).toBe(1);
+        expect(decoder.sampleBottomChromeAtArgs).toEqual([
+          { timestampSec: peakTs, cropBottom: 216 },
+        ]);
+        const stripBytes = sys.readFileBytes('jobs/peak-bounce/strips.rgb')!;
+        expect(
+          readBottomRowRgb(stripBytes, run.stitch.stitchedWidth, run.stitch.stitchedHeight),
+        ).toEqual([20, 200, 60]);
+
+        // Re-stitching with cropBottom === height (zero bottom chrome) must NEVER call sampleBottomChromeAt.
+        decoder.sampleBottomChromeAtCallCount = 0;
+        decoder.sampleBottomChromeAtArgs.length = 0;
+        await pipeline.stitch(
+          {
+            cropTop: 32,
+            cropBottom: decoder.height,
+            trimStartSec: 0,
+            trimEndSec: decoder.durationSec,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: 'crossfade',
+          },
+          () => false,
+        );
+        expect(decoder.sampleBottomChromeAtCallCount).toBe(0);
+      } finally {
+        await pipeline.dispose();
+      }
+    }
+
+    // 3. Frame 0 peak case (verifies lastPeakFrameIndex starts at -1 so frame 0 timestampSec is still recorded).
+    {
+      const sys = new FakeOpfsSystem();
+      const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'peak-frame0' }));
+      const frame0Ts = 0.1234567;
+      const decoder = new FakeScrollingDecoder({
+        frames: [
+          { timestampSec: frame0Ts, scrollY: 0, bottomChromeRgb: [15, 90, 230] },
+          { timestampSec: 0.4, scrollY: 40, bottomChromeRgb: [220, 30, 30] },
+          { timestampSec: 0.7, scrollY: 80, bottomChromeRgb: [220, 30, 30] },
+        ],
+        firstTimestampSec: frame0Ts,
+        durationSec: 1.0,
+      });
+
+      const realWasm = createRealWasmBackend(wasmModule);
+      let receivedBottomChrome: Uint8Array | null = null;
+      const mockWasm: WasmBackend = {
+        ...realWasm,
+        createStitchSession: () => ({
+          pushInitialFrameRgba: () => {},
+          pushActiveBandRgba: () => 'SkippedReverse',
+          currentOutputHeight: () => 240,
+          peakFrameIndex: () => 0,
+          endedAtPeak: () => false,
+          finalizeRgba: (bottomChromeRgba) => {
+            receivedBottomChrome = bottomChromeRgba;
+            return {
+              stitchedWidth: 120,
+              stitchedHeight: 240,
+              seams: [],
+              trace: [],
+              stats: {
+                framesProcessed: 3,
+                framesSkipped: 2,
+                confidentMatches: 0,
+                gapCount: 0,
+                upwardCorrections: 2,
+                outputWidth: 120,
+                outputHeight: 240,
+                stripBytesWritten: 32 + 120 * 240 * 3,
+                meanConfidence: 1,
+              },
+            };
+          },
+          free: () => {},
+        }),
+        createPngEncodeJob: () => ({
+          step: () => ({ rowsWritten: 240, totalRows: 240, done: true }),
+          finish: () => ({ width: 120, height: 240, bytesWritten: 64 }),
+          abort: () => {},
+          free: () => {},
+        }),
+      };
+
+      const pipeline = new StitchPipeline({
+        opfs,
+        openDecoder: async () => decoder,
+        wasm: mockWasm,
+        yieldFn: async () => {},
+      });
+
+      try {
+        await pipeline.probe(new File([new Uint8Array([1])], 'frame0-peak.mov'), () => false);
+        await pipeline.stitch(
+          {
+            cropTop: 32,
+            cropBottom: 216,
+            trimStartSec: frame0Ts,
+            trimEndSec: decoder.durationSec,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: 'crossfade',
+          },
+          () => false,
+        );
+
+        expect(decoder.sampleBottomChromeAtCallCount).toBe(1);
+        expect(decoder.sampleBottomChromeAtArgs).toEqual([
+          { timestampSec: frame0Ts, cropBottom: 216 },
+        ]);
+        expect(receivedBottomChrome).not.toBeNull();
+        expect(Array.from(receivedBottomChrome!.subarray(0, 3))).toEqual([15, 90, 230]);
+      } finally {
+        await pipeline.dispose();
+      }
+    }
+  });
+
+  it('handles cancellation, RESOLUTION_CHANGED_MID_STREAM, and null fallback from sampleBottomChromeAt', async () => {
+    const bounceFrames: FakeFrameSpec[] = [
+      { timestampSec: 0.0, scrollY: 0, bottomChromeRgb: [40, 40, 40] },
+      { timestampSec: 0.25, scrollY: 60, bottomChromeRgb: [40, 40, 40] },
+      { timestampSec: 0.5, scrollY: 120, bottomChromeRgb: [40, 40, 40] },
+      { timestampSec: 0.75, scrollY: 180, bottomChromeRgb: [20, 200, 60] },
+      { timestampSec: 1.0, scrollY: 150, bottomChromeRgb: [220, 30, 30] },
+      { timestampSec: 1.25, scrollY: 120, bottomChromeRgb: [220, 30, 30] },
+    ];
+
+    // 1. Cancellation triggered while sampleBottomChromeAt is awaiting -> CANCELLED without finalizeRgba + OPFS cleanup.
+    {
+      const sys = new FakeOpfsSystem();
+      const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'peak-cancel' }));
+      let cancelled = false;
+      const decoder = new FakeScrollingDecoder({
+        frames: bounceFrames,
+        durationSec: 1.5,
+        faults: {
+          onSampleBottomChromeAt: async () => {
+            await Promise.resolve();
+            cancelled = true;
+          },
+        },
+      });
+      const realWasm = createRealWasmBackend(wasmModule);
+      let finalizeCallCount = 0;
+      const spyWasm: WasmBackend = {
+        ...realWasm,
+        createStitchSession: (...args) => {
+          const inner = realWasm.createStitchSession(...args);
+          return {
+            pushInitialFrameRgba: (rgba, ts) => inner.pushInitialFrameRgba(rgba, ts),
+            pushActiveBandRgba: (rgba, ts) => inner.pushActiveBandRgba(rgba, ts),
+            currentOutputHeight: () => inner.currentOutputHeight(),
+            peakFrameIndex: () => inner.peakFrameIndex(),
+            endedAtPeak: () => inner.endedAtPeak(),
+            finalizeRgba: (bottom) => {
+              finalizeCallCount += 1;
+              return inner.finalizeRgba(bottom);
+            },
+            free: () => inner.free(),
+          };
+        },
+      };
+      const pipeline = new StitchPipeline({
+        opfs,
+        openDecoder: async () => decoder,
+        wasm: spyWasm,
+        yieldFn: async () => {},
+      });
+
+      try {
+        await pipeline.probe(new File([new Uint8Array([1])], 'cancel-peak.mov'), () => false);
+        await expectPipelineError(
+          pipeline.stitch(
+            {
+              cropTop: 32,
+              cropBottom: 216,
+              trimStartSec: 0,
+              trimEndSec: decoder.durationSec,
+              exportFormat: 'png',
+              jpegQuality: 85,
+              scalePreset: 'full',
+              backgroundMode: 'crossfade',
+            },
+            () => cancelled,
+          ),
+          'CANCELLED',
+        );
+        expect(decoder.sampleBottomChromeAtCallCount).toBe(1);
+        expect(finalizeCallCount).toBe(0);
+        expect(pipeline.hasFinalizedResult()).toBe(false);
+        expect(sys.hasAnyOpenSyncHandles()).toBe(false);
+        expect(sys.listDir('jobs/peak-cancel')).toEqual([]);
+      } finally {
+        await pipeline.dispose();
+      }
+    }
+
+    // 2. RESOLUTION_CHANGED_MID_STREAM from sampleBottomChromeAt -> propagates fail-closed with OPFS cleanup.
+    {
+      const sys = new FakeOpfsSystem();
+      const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'peak-res-change' }));
+      const decoder = new FakeScrollingDecoder({
+        frames: bounceFrames,
+        durationSec: 1.5,
+        faults: {
+          throwOnSampleBottomChromeAt: new PipelineError(
+            'RESOLUTION_CHANGED_MID_STREAM',
+            'stitch',
+            'Video resolution changed on peak seek',
+          ),
+        },
+      });
+      const pipeline = new StitchPipeline({
+        opfs,
+        openDecoder: async () => decoder,
+        wasm: createRealWasmBackend(wasmModule),
+        yieldFn: async () => {},
+      });
+
+      try {
+        await pipeline.probe(new File([new Uint8Array([1])], 'res-peak.mov'), () => false);
+        await expectPipelineError(
+          pipeline.stitch(
+            {
+              cropTop: 32,
+              cropBottom: 216,
+              trimStartSec: 0,
+              trimEndSec: decoder.durationSec,
+              exportFormat: 'png',
+              jpegQuality: 85,
+              scalePreset: 'full',
+              backgroundMode: 'crossfade',
+            },
+            () => false,
+          ),
+          'RESOLUTION_CHANGED_MID_STREAM',
+        );
+        expect(decoder.sampleBottomChromeAtCallCount).toBe(1);
+        expect(pipeline.hasFinalizedResult()).toBe(false);
+        expect(sys.hasAnyOpenSyncHandles()).toBe(false);
+        expect(sys.listDir('jobs/peak-res-change')).toEqual([]);
+      } finally {
+        await pipeline.dispose();
+      }
+    }
+
+    // 3. Exotic container returning null from sampleBottomChromeAt -> safely falls back to streamRes.bottomChromeRgba.
+    {
+      const sys = new FakeOpfsSystem();
+      const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'peak-null-fallback' }));
+      const decoder = new FakeScrollingDecoder({
+        frames: bounceFrames,
+        durationSec: 1.5,
+        faults: {
+          returnNullOnSampleBottomChromeAt: true,
+        },
+      });
+      const pipeline = new StitchPipeline({
+        opfs,
+        openDecoder: async () => decoder,
+        wasm: createRealWasmBackend(wasmModule),
+        yieldFn: async () => {},
+      });
+
+      try {
+        await pipeline.probe(new File([new Uint8Array([1])], 'null-peak.mov'), () => false);
+        const run = await pipeline.stitch(
+          {
+            cropTop: 32,
+            cropBottom: 216,
+            trimStartSec: 0,
+            trimEndSec: decoder.durationSec,
+            exportFormat: 'png',
+            jpegQuality: 85,
+            scalePreset: 'full',
+            backgroundMode: 'crossfade',
+          },
+          () => false,
+        );
+
+        expect(decoder.sampleBottomChromeAtCallCount).toBe(1);
+        const stripBytes = sys.readFileBytes('jobs/peak-null-fallback/strips.rgb')!;
+        const lastRowStart = 32 + (run.stitch.stitchedHeight - 1) * run.stitch.stitchedWidth * 3;
+        expect(Array.from(stripBytes.subarray(lastRowStart, lastRowStart + 3))).toEqual([
+          220, 30, 30,
+        ]);
+      } finally {
+        await pipeline.dispose();
+      }
     }
   });
 });
