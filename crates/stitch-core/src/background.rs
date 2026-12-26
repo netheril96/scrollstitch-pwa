@@ -1411,4 +1411,125 @@ mod tests {
             Err(StitchError::StorageIoError(StoreError::OffsetOverflow))
         );
     }
+
+    #[test]
+    fn static_bg_luma_adversarial_dense_chat_color_collision_and_css_gradient() {
+        let layout = RoiHorizontalLayout::for_width(320).unwrap();
+        let w = layout.ds_width() as usize; // 72 px
+        let h = 200u32;
+        let hu = h as usize;
+        let crop = CropBand::full_frame(h).unwrap();
+        let wallpaper = make_textured_photo_luma(w, hu);
+
+        // 1. Dense >70% foreground chat/media coverage over textured photo wallpaper:
+        //    Distinct scrolling cards cover >85% of every row across 10 frames so almost no pixels
+        //    remain visible in >= 65% of frames -> graceful `detected == false`, zero panic.
+        let dense_frames: Vec<Vec<u8>> = (0..10)
+            .map(|i| {
+                let mut frame = wallpaper.clone();
+                let sy = i * 29;
+                for y in 0..hu {
+                    let doc_y = sy + y;
+                    let card_id = doc_y / 32;
+                    let local_y = doc_y % 32;
+                    // Dense varied-tone cards covering 28/32 rows (87.5% vertical) and 90% width!
+                    if local_y < 28 {
+                        let card_base = (40 + ((card_id * 59) % 190)) as u8;
+                        let x0 = (w * 5) / 100;
+                        let x1 = (w * 95) / 100;
+                        for x in x0..x1 {
+                            frame[y * w + x] = if (x + card_id * 11 + local_y).is_multiple_of(3) {
+                                card_base.saturating_sub(35)
+                            } else {
+                                card_base
+                            };
+                        }
+                    }
+                }
+                frame
+            })
+            .collect();
+        let dense_refs: Vec<&[u8]> = dense_frames.iter().map(Vec::as_slice).collect();
+        let dense_bg = StaticBgLuma::from_probe_frames(layout, h, &dense_refs, 9).unwrap();
+        let dense_summary = dense_bg.analyze_crop_band(crop).unwrap();
+        assert!(
+            !dense_summary.detected,
+            "dense >70% occluded chat should not falsely lock static background: {dense_summary:?}"
+        );
+        assert!(dense_summary.coverage_fraction < STATIC_BG_MIN_COVERAGE);
+
+        // 2. Color-colliding bubbles over textured photo wallpaper (foreground bubbles share
+        //    mid-gray luma ~120 matching part of the wallpaper, while still moving across ~30%
+        //    of the viewport): static wallpaper remains cleanly detected with finite stats.
+        let colliding_frames: Vec<Vec<u8>> = (0..10)
+            .map(|i| {
+                let mut frame = wallpaper.clone();
+                let sy = i * 47;
+                for y in 0..hu {
+                    let doc_y = sy + y;
+                    let card_id = doc_y / 120;
+                    let local_y = doc_y % 120;
+                    if local_y < 30 {
+                        let x0 = 12 + ((card_id * 17) % (w / 3));
+                        let x1 = (x0 + w / 3).min(w - 6);
+                        for x in x0..x1 {
+                            // Mid-gray bubble luma ~122 collides with mid-tone wallpaper pixels.
+                            frame[y * w + x] = if (x + local_y).is_multiple_of(5) { 22 } else { 122 };
+                        }
+                    }
+                }
+                frame
+            })
+            .collect();
+        let colliding_refs: Vec<&[u8]> = colliding_frames.iter().map(Vec::as_slice).collect();
+        let colliding_bg = StaticBgLuma::from_probe_frames(layout, h, &colliding_refs, 9).unwrap();
+        let colliding_summary = colliding_bg.analyze_crop_band(crop).unwrap();
+        assert!(colliding_summary.detected);
+        assert!(colliding_summary.coverage_fraction >= STATIC_BG_MIN_COVERAGE);
+        assert!(colliding_summary.bg_spatial_std >= STATIC_BG_MIN_SPATIAL_STD);
+
+        // 3. Flat solid webpage negative guardrail (`detected == false`).
+        let solid_frames: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                let mut frame = vec![248u8; w * hu];
+                let sy = i * 40;
+                for y in 0..hu {
+                    if (sy + y) % 80 < 20 {
+                        frame[y * w + 10..y * w + w - 10].fill(30);
+                    }
+                }
+                frame
+            })
+            .collect();
+        let solid_refs: Vec<&[u8]> = solid_frames.iter().map(Vec::as_slice).collect();
+        let solid_bg = StaticBgLuma::from_probe_frames(layout, h, &solid_refs, 7).unwrap();
+        let solid_summary = solid_bg.analyze_crop_band(crop).unwrap();
+        assert!(!solid_summary.detected);
+        assert!(solid_summary.bg_spatial_std < STATIC_BG_MIN_SPATIAL_STD);
+
+        // 4. Subtle CSS linear-gradient webpage negative guardrail (smooth vertical gradient
+        //    luma 249 -> 236, std ~3.8 < STATIC_BG_MIN_SPATIAL_STD = 6.0 -> `detected == false`).
+        let gradient_frames: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                let mut frame = vec![0u8; w * hu];
+                let sy = i * 42;
+                for y in 0..hu {
+                    let grad_luma = (249 - ((y * 13) / hu)) as u8;
+                    frame[y * w..(y + 1) * w].fill(grad_luma);
+                    if (sy + y) % 90 < 22 {
+                        frame[y * w + 12..y * w + w - 12].fill(26);
+                    }
+                }
+                frame
+            })
+            .collect();
+        let gradient_refs: Vec<&[u8]> = gradient_frames.iter().map(Vec::as_slice).collect();
+        let gradient_bg = StaticBgLuma::from_probe_frames(layout, h, &gradient_refs, 7).unwrap();
+        let gradient_summary = gradient_bg.analyze_crop_band(crop).unwrap();
+        assert!(
+            !gradient_summary.detected,
+            "subtle CSS linear-gradient webpage must not trigger photo-wallpaper mode: {gradient_summary:?}"
+        );
+        assert!(gradient_summary.bg_spatial_std < STATIC_BG_MIN_SPATIAL_STD);
+    }
 }

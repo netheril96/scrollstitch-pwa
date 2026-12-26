@@ -1219,4 +1219,87 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
       probe.free();
     }
   });
+
+  it('tracks peakFrameIndex and endedAtPeak on WasmStitchSession across peak-ending and trailing-bounce scrolls', () => {
+    const width = 120;
+    const topH = 24;
+    const bandH = 180;
+    const bottomH = 24;
+    const frameH = topH + bandH + bottomH;
+    const page = makeTexturedPageRgba(width, 900);
+    const topChrome = makeSolidChromeRgba(width, topH, 20, 24, 30);
+    const bottomChrome = makeSolidChromeRgba(width, bottomH, 40, 44, 52);
+
+    // 1. Normal downward scroll ending at the peak -> endedAtPeak === true, peakFrameIndex === last frame.
+    const peakStrip = new FakeSyncAccessHandle();
+    const peakSession = new WasmStitchSession(
+      peakStrip,
+      width,
+      frameH,
+      topH,
+      topH + bandH,
+      200_000,
+      100_000_000,
+    );
+    try {
+      peakSession.pushInitialFrameRgba(
+        composeFullFrameRgba(topChrome, sliceBandRgba(page, width, 0, bandH), bottomChrome),
+        0,
+      );
+      expect(peakSession.peakFrameIndex()).toBe(0);
+      expect(peakSession.endedAtPeak()).toBe(true);
+
+      peakSession.pushActiveBandRgba(sliceBandRgba(page, width, 90, bandH), 33_000);
+      expect(peakSession.peakFrameIndex()).toBe(1);
+      expect(peakSession.endedAtPeak()).toBe(true);
+
+      peakSession.pushActiveBandRgba(sliceBandRgba(page, width, 180, bandH), 66_000);
+      expect(peakSession.peakFrameIndex()).toBe(2);
+      expect(peakSession.endedAtPeak()).toBe(true);
+
+      peakSession.finalizeRgba(bottomChrome);
+    } finally {
+      peakSession.free();
+    }
+
+    // 2. Trailing rubber-band bounce / upward scroll -> endedAtPeak === false, peakFrameIndex pinned to peak!
+    const bounceStrip = new FakeSyncAccessHandle();
+    const bounceSession = new WasmStitchSession(
+      bounceStrip,
+      width,
+      frameH,
+      topH,
+      topH + bandH,
+      200_000,
+      100_000_000,
+    );
+    try {
+      bounceSession.pushInitialFrameRgba(
+        composeFullFrameRgba(topChrome, sliceBandRgba(page, width, 0, bandH), bottomChrome),
+        0,
+      );
+      bounceSession.pushActiveBandRgba(sliceBandRgba(page, width, 90, bandH), 33_000); // frame 1 (committed)
+      bounceSession.pushActiveBandRgba(sliceBandRgba(page, width, 150, bandH), 66_000); // frame 2 (pending_peak)
+      expect(bounceSession.peakFrameIndex()).toBe(2);
+      expect(bounceSession.endedAtPeak()).toBe(true);
+
+      // Bounce back to 110 -> below high-water peak (150).
+      bounceSession.pushActiveBandRgba(sliceBandRgba(page, width, 110, bandH), 99_000); // frame 3
+      expect(bounceSession.peakFrameIndex()).toBe(2);
+      expect(bounceSession.endedAtPeak()).toBe(false);
+
+      // Return to exact peak (150) -> endedAtPeak becomes true again.
+      bounceSession.pushActiveBandRgba(sliceBandRgba(page, width, 150, bandH), 132_000); // frame 4
+      expect(bounceSession.endedAtPeak()).toBe(true);
+
+      // Final bounce back to 120 -> endedAtPeak returns to false.
+      bounceSession.pushActiveBandRgba(sliceBandRgba(page, width, 120, bandH), 165_000); // frame 5
+      expect(bounceSession.endedAtPeak()).toBe(false);
+
+      const res = bounceSession.finalizeRgba(bottomChrome) as { stitchedHeight: number };
+      expect(res.stitchedHeight).toBe(frameH + 150);
+    } finally {
+      bounceSession.free();
+    }
+  });
 });

@@ -1283,6 +1283,20 @@ impl WasmStitchSession {
             .map_or(0, ScrollStitcher::current_output_height)
     }
 
+    #[wasm_bindgen(js_name = peakFrameIndex)]
+    pub fn peak_frame_index(&self) -> u32 {
+        self.inner
+            .as_ref()
+            .map_or(0, ScrollStitcher::peak_frame_index)
+    }
+
+    #[wasm_bindgen(js_name = endedAtPeak)]
+    pub fn ended_at_peak(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_none_or(ScrollStitcher::ended_at_peak)
+    }
+
     #[wasm_bindgen(js_name = finalizeRgba)]
     pub fn finalize_rgba(&mut self, bottom_chrome_rgba: Option<Vec<u8>>) -> Result<JsValue, JsValue> {
         let stitcher = self
