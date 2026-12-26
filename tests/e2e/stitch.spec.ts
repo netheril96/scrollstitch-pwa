@@ -37,6 +37,9 @@ interface SynthFixtureMeta {
   readonly reprobedTrimStartSec?: number;
   readonly reprobedCropTop?: number;
   readonly reprobedCropBottom?: number;
+  readonly expandedCropTop?: number;
+  readonly expandedCropBottom?: number;
+  readonly accentBadgeRows?: ReadonlyArray<{ readonly startY: number; readonly endY: number }>;
 }
 
 type SynthManifest = Record<string, SynthFixtureMeta>;
@@ -61,6 +64,47 @@ async function assertMatchesGroundTruth(
   expect(cmp.actualWidth).toBe(meta.expectedStitchedWidth);
   expect(cmp.heightDiff).toBeLessThanOrEqual(maxHeightDiffPx);
   expect(cmp.madRgb).toBeLessThanOrEqual(maxMadRgb);
+}
+
+async function measureRightStripInteriorMadRgb(
+  label: string,
+  actualPngBytes: Uint8Array,
+  meta: SynthFixtureMeta,
+  {
+    stripWidth = 10,
+    interiorPadRows = 320,
+  }: { readonly stripWidth?: number; readonly interiorPadRows?: number } = {},
+): Promise<number> {
+  expect(meta.truthPngFile, `${label} must have a ground-truth PNG`).not.toBeNull();
+  const truthBuf = await fs.readFile(path.join(synthDir, meta.truthPngFile!));
+  const truthBytes = new Uint8Array(truthBuf.buffer, truthBuf.byteOffset, truthBuf.byteLength);
+  const actual = decodePngRgb(actualPngBytes);
+  const truth = decodePngRgb(truthBytes);
+  expect(actual.width).toBe(truth.width);
+
+  const overlapH = Math.min(actual.height, truth.height);
+  const bottomChromeH = meta.height - meta.cropBottom;
+  const y0 = Math.min(overlapH, meta.cropTop + interiorPadRows);
+  const y1 = Math.max(y0, overlapH - bottomChromeH - interiorPadRows);
+  expect(y1, `${label} interior row range must be non-empty`).toBeGreaterThan(y0 + 100);
+
+  const x0 = Math.max(0, actual.width - stripWidth);
+  let sumAbsDiff = 0;
+  let sampleCount = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < actual.width; x++) {
+      const off = (y * actual.width + x) * 3;
+      sumAbsDiff += Math.abs(actual.rgb[off]! - truth.rgb[off]!);
+      sumAbsDiff += Math.abs(actual.rgb[off + 1]! - truth.rgb[off + 1]!);
+      sumAbsDiff += Math.abs(actual.rgb[off + 2]! - truth.rgb[off + 2]!);
+      sampleCount += 3;
+    }
+  }
+  const madRgb = sampleCount > 0 ? sumAbsDiff / sampleCount : 0;
+  console.log(
+    `[Right-strip ${label}] stripX=[${x0}..${actual.width}) rows=[${y0}..${y1}) madRgb=${madRgb.toFixed(2)}`,
+  );
+  return madRgb;
 }
 
 async function assertZeroTileSlotGaps(
@@ -565,6 +609,12 @@ test.describe('Chromium full WebCodecs + OPFS + WASM + UI pipeline', () => {
 
     const pngBytes = await readDownloadBytes(page, 'download-btn');
     await assertMatchesGroundTruth('frosted-ios-realistic', pngBytes, meta, 24);
+    // Wave 2: verify overlap-based right-edge scrollbar erasure cleaned the interior right 2.5% strip!
+    const stripMadRgb = await measureRightStripInteriorMadRgb('frosted-ios-realistic', pngBytes, meta, {
+      stripWidth: 10,
+      interiorPadRows: 340,
+    });
+    expect(stripMadRgb).toBeLessThanOrEqual(8.0);
 
     const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
     const debugText = Buffer.from(debugBytes).toString('utf8');
@@ -731,7 +781,7 @@ test.describe('Chromium full WebCodecs + OPFS + WASM + UI pipeline', () => {
     await page.getByTestId('file-input').setInputFiles(path.join(synthDir, meta.videoFile));
     await expect(page.getByTestId('stitch-btn')).toBeVisible();
 
-    // Initial probe sees majority Segment 1 (thick chrome, no static photo wallpaper).
+    // Initial probe sees >35% full-bleed leading junk Segment 1 (0-px static chrome, no static wallpaper).
     const initialCropTop = Number(await page.getByTestId('crop-top-input').inputValue());
     const initialCropBottom = Number(await page.getByTestId('crop-bottom-input').inputValue());
     expect(Math.abs(initialCropTop - meta.cropTop)).toBeLessThanOrEqual(MAX_AUTO_CROP_ERROR_PX);
@@ -740,15 +790,15 @@ test.describe('Chromium full WebCodecs + OPFS + WASM + UI pipeline', () => {
     );
     await expect(page.getByTestId('static-bg-badge')).toBeHidden();
 
-    // Drag Trim Start past leading segment into Segment 2 -> triggers debounced Preference B recalculation!
-    const targetTrimStart = meta.reprobedTrimStartSec ?? 3.3;
+    // Drag Trim Start past leading junk into Segment 2 -> triggers debounced Preference B recalculation!
+    const targetTrimStart = meta.reprobedTrimStartSec ?? 3.6;
     await page.getByTestId('trim-start-input').fill(String(targetTrimStart));
 
     // Wait for recalculation to settle: static-bg badge flips visible and reprobe-status hides!
     await expect(page.getByTestId('static-bg-badge')).toBeVisible();
     await expect(page.getByTestId('reprobe-status')).toBeHidden();
 
-    // Verify Preference B automatically snapped Top/Bottom Crop sliders to Segment 2's thin chrome!
+    // Verify Preference B automatically snapped Top/Bottom Crop sliders from [0..874] -> [64..822]!
     const snappedCropTop = Number(await page.getByTestId('crop-top-input').inputValue());
     const snappedCropBottom = Number(await page.getByTestId('crop-bottom-input').inputValue());
     expect(Math.abs(snappedCropTop - meta.reprobedCropTop!)).toBeLessThanOrEqual(
@@ -775,6 +825,319 @@ test.describe('Chromium full WebCodecs + OPFS + WASM + UI pipeline', () => {
     expect(Math.abs(bundle.source.autoCropBottom - meta.reprobedCropBottom!)).toBeLessThanOrEqual(
       MAX_AUTO_CROP_ERROR_PX,
     );
+    expect(bundle.stats.gapCount).toBe(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('collapsing-safari: opt-in toggle expands safe top+bottom envelope across mid-scroll re-expand, stitches cleanly, and preserves toggle across Adjust Crop', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['collapsing-safari']!;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('file-input').setInputFiles(path.join(synthDir, meta.videoFile));
+    await expect(page.getByTestId('stitch-btn')).toBeVisible();
+
+    // Toggle must default unchecked and initial probe must capture compact Safari chrome.
+    const toggle = page.getByTestId('collapsing-bars-toggle');
+    await expect(toggle).not.toBeChecked();
+    await expect(page.getByTestId('collapsing-envelope-note')).toBeHidden();
+    const compactTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    const compactBottom = Number(await page.getByTestId('crop-bottom-input').inputValue());
+    expect(Math.abs(compactTop - meta.cropTop)).toBeLessThanOrEqual(MAX_AUTO_CROP_ERROR_PX);
+    expect(Math.abs(compactBottom - meta.cropBottom)).toBeLessThanOrEqual(MAX_AUTO_CROP_ERROR_PX);
+
+    // Enable opt-in collapsing bars toggle -> live reprobe snaps both sliders to safe envelope!
+    await toggle.check();
+    await expect(page.getByTestId('collapsing-envelope-note')).toBeVisible();
+    await expect(page.getByTestId('reprobe-status')).toBeHidden();
+
+    const expandedTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    const expandedBottom = Number(await page.getByTestId('crop-bottom-input').inputValue());
+    expect(expandedTop).toBeGreaterThan(compactTop + 20);
+    expect(expandedBottom).toBeLessThan(compactBottom - 40);
+    // Enforce strictly no under-crop and bounded lossless mild over-crop on sparse 15 fps shrinking frames.
+    expect(expandedTop).toBeGreaterThanOrEqual(meta.expandedCropTop! - 4);
+    expect(expandedTop).toBeLessThanOrEqual(meta.expandedCropTop! + 26);
+    expect(expandedBottom).toBeLessThanOrEqual(meta.expandedCropBottom! + 4);
+    expect(expandedBottom).toBeGreaterThanOrEqual(meta.expandedCropBottom! - 26);
+
+    await page.getByTestId('stitch-btn').click();
+    await expect(page.getByTestId('tiled-preview')).toBeVisible();
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const pngBytes = await readDownloadBytes(page, 'download-btn');
+    await assertMatchesGroundTruth('collapsing-safari', pngBytes, meta, 24);
+
+    const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
+    expect(bundle.stats.gapCount).toBe(0);
+    expect(bundle.settings.collapsingBars).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.enabled).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.expanded).toBe(true);
+    expect(Math.abs(bundle.probe.collapsingEnvelope.baseCropTop - meta.cropTop)).toBeLessThanOrEqual(
+      MAX_AUTO_CROP_ERROR_PX,
+    );
+    expect(
+      Math.abs(bundle.probe.collapsingEnvelope.baseCropBottom - meta.cropBottom),
+    ).toBeLessThanOrEqual(MAX_AUTO_CROP_ERROR_PX);
+
+    // Reopening Crop Editor via "Adjust Crop / Trim" preserves the checked toggle & envelope note.
+    await page.getByTestId('adjust-crop-btn').click();
+    await expect(page.getByTestId('stitch-btn')).toBeVisible();
+    await expect(page.getByTestId('collapsing-bars-toggle')).toBeChecked();
+    await expect(page.getByTestId('collapsing-envelope-note')).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('collapsing-large-titles: opt-in toggle expands top crop over fading prefersLargeTitles band and stitches cleanly', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['collapsing-large-titles']!;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('file-input').setInputFiles(path.join(synthDir, meta.videoFile));
+    await expect(page.getByTestId('stitch-btn')).toBeVisible();
+
+    const toggle = page.getByTestId('collapsing-bars-toggle');
+    await expect(toggle).not.toBeChecked();
+    const compactTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    expect(Math.abs(compactTop - meta.cropTop)).toBeLessThanOrEqual(MAX_AUTO_CROP_ERROR_PX);
+
+    await toggle.check();
+    await expect(page.getByTestId('collapsing-envelope-note')).toBeVisible();
+    await expect(page.getByTestId('reprobe-status')).toBeHidden();
+
+    const expandedTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    const expandedBottom = Number(await page.getByTestId('crop-bottom-input').inputValue());
+    expect(expandedTop).toBeGreaterThan(compactTop + 20);
+    expect(Math.abs(expandedTop - meta.expandedCropTop!)).toBeLessThanOrEqual(10);
+    expect(Math.abs(expandedBottom - meta.expandedCropBottom!)).toBeLessThanOrEqual(
+      MAX_AUTO_CROP_ERROR_PX,
+    );
+
+    await page.getByTestId('stitch-btn').click();
+    await expect(page.getByTestId('tiled-preview')).toBeVisible();
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const pngBytes = await readDownloadBytes(page, 'download-btn');
+    await assertMatchesGroundTruth('collapsing-large-titles', pngBytes, meta, 20);
+
+    const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
+    expect(bundle.stats.gapCount).toBe(0);
+    expect(bundle.settings.collapsingBars).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.enabled).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.expanded).toBe(true);
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('collapsing-slide-hide: opt-in toggle expands top crop over slide-hide secondary nav strip across mid-scroll re-expand', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['collapsing-slide-hide']!;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('file-input').setInputFiles(path.join(synthDir, meta.videoFile));
+    await expect(page.getByTestId('stitch-btn')).toBeVisible();
+
+    const toggle = page.getByTestId('collapsing-bars-toggle');
+    await expect(toggle).not.toBeChecked();
+    const statusTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    expect(Math.abs(statusTop - meta.cropTop)).toBeLessThanOrEqual(MAX_AUTO_CROP_ERROR_PX);
+
+    await toggle.check();
+    await expect(page.getByTestId('collapsing-envelope-note')).toBeVisible();
+    await expect(page.getByTestId('reprobe-status')).toBeHidden();
+
+    const expandedTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    expect(expandedTop).toBeGreaterThan(statusTop + 24);
+    expect(Math.abs(expandedTop - meta.expandedCropTop!)).toBeLessThanOrEqual(10);
+
+    await page.getByTestId('stitch-btn').click();
+    await expect(page.getByTestId('tiled-preview')).toBeVisible();
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const pngBytes = await readDownloadBytes(page, 'download-btn');
+    await assertMatchesGroundTruth('collapsing-slide-hide', pngBytes, meta, 20);
+
+    const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
+    expect(bundle.stats.gapCount).toBe(0);
+    expect(bundle.settings.collapsingBars).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.enabled).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.expanded).toBe(true);
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('normal-scroll with collapsing-bars toggle ON: negative guardrail leaves fixed chrome crops unchanged', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['normal-scroll']!;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('file-input').setInputFiles(path.join(synthDir, meta.videoFile));
+    await expect(page.getByTestId('stitch-btn')).toBeVisible();
+
+    const initialTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    const initialBottom = Number(await page.getByTestId('crop-bottom-input').inputValue());
+    const toggle = page.getByTestId('collapsing-bars-toggle');
+    await expect(toggle).not.toBeChecked();
+
+    await toggle.check();
+    await expect(page.getByTestId('reprobe-status')).toBeHidden();
+    await expect(page.getByTestId('collapsing-envelope-note')).toBeHidden();
+
+    const afterTop = Number(await page.getByTestId('crop-top-input').inputValue());
+    const afterBottom = Number(await page.getByTestId('crop-bottom-input').inputValue());
+    expect(afterTop).toBe(initialTop);
+    expect(afterBottom).toBe(initialBottom);
+
+    await page.getByTestId('stitch-btn').click();
+    await expect(page.getByTestId('tiled-preview')).toBeVisible();
+    await expect(page.getByTestId('download-btn')).toBeEnabled();
+
+    const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
+    expect(bundle.settings.collapsingBars).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.enabled).toBe(true);
+    expect(bundle.probe.collapsingEnvelope.expanded).toBe(false);
+    expect(bundle.source.autoCropTop).toBe(initialTop);
+    expect(bundle.source.autoCropBottom).toBe(initialBottom);
+    expect(bundle.stats.gapCount).toBe(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('scrollbar-erasure: erases translucent light-mode auto-hiding scrollbar while preserving scrolling orange right-edge accent badges', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['scrollbar-erasure']!;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await runUiStitchAndWaitResult(page, path.join(synthDir, meta.videoFile));
+
+    const pngBytes = await readDownloadBytes(page, 'download-btn');
+    await assertMatchesGroundTruth('scrollbar-erasure', pngBytes, meta, 20);
+
+    const stripMadRgb = await measureRightStripInteriorMadRgb('scrollbar-erasure', pngBytes, meta, {
+      stripWidth: 10,
+      interiorPadRows: 320,
+    });
+    expect(stripMadRgb).toBeLessThanOrEqual(6.0);
+
+    // Verify scrolling coral/orange [240, 88, 36] 3 px right-edge accent badges at x in [396..399) remain intact!
+    const decoded = decodePngRgb(pngBytes);
+    const badgeRows = meta.accentBadgeRows ?? [];
+    expect(badgeRows.length).toBeGreaterThanOrEqual(3);
+    let checkedBadges = 0;
+    for (const badge of badgeRows) {
+      expect(badge.endY).toBeLessThanOrEqual(decoded.height);
+      const yStart = badge.startY + 6;
+      const yEnd = Math.min(decoded.height, badge.endY - 6);
+      expect(yEnd).toBeGreaterThan(yStart);
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let count = 0;
+      for (let y = yStart; y < yEnd; y++) {
+        for (let x = 396; x < 399; x++) {
+          const off = (y * decoded.width + x) * 3;
+          sumR += decoded.rgb[off]!;
+          sumG += decoded.rgb[off + 1]!;
+          sumB += decoded.rgb[off + 2]!;
+          count += 1;
+        }
+      }
+      const meanR = sumR / count;
+      const meanG = sumG / count;
+      const meanB = sumB / count;
+      expect(
+        meanR,
+        `expected intact orange badge R at rows [${badge.startY}..${badge.endY}), got rgb(${meanR.toFixed(1)},${meanG.toFixed(1)},${meanB.toFixed(1)})`,
+      ).toBeGreaterThan(185);
+      expect(
+        meanB,
+        `expected intact orange badge B at rows [${badge.startY}..${badge.endY}), got rgb(${meanR.toFixed(1)},${meanG.toFixed(1)},${meanB.toFixed(1)})`,
+      ).toBeLessThan(85);
+      checkedBadges += 1;
+    }
+    expect(checkedBadges).toBeGreaterThanOrEqual(3);
+
+    const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
+    assertAutoCropAccuracy(bundle, meta);
+    expect(bundle.stats.gapCount).toBe(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(cspErrors).toEqual([]);
+  });
+
+  test('scrollbar-dark: erases translucent light-gray scrollbar over OLED dark margin with bright cards adjacent to strip_x0', async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'Chromium WebCodecs pipeline test');
+
+    const { pageErrors, cspErrors } = attachRuntimeMonitors(page);
+    const meta = manifest['scrollbar-dark']!;
+
+    await page.goto(`${server.baseUrl}/?debug=1`, { waitUntil: 'domcontentloaded' });
+    await runUiStitchAndWaitResult(page, path.join(synthDir, meta.videoFile));
+
+    const pngBytes = await readDownloadBytes(page, 'download-btn');
+    await assertMatchesGroundTruth('scrollbar-dark', pngBytes, meta, 20);
+
+    const stripMadRgb = await measureRightStripInteriorMadRgb('scrollbar-dark', pngBytes, meta, {
+      stripWidth: 10,
+      interiorPadRows: 320,
+    });
+    expect(stripMadRgb).toBeLessThanOrEqual(6.0);
+
+    const debugBytes = await readDownloadBytes(page, 'debug-json-btn');
+    const debugText = Buffer.from(debugBytes).toString('utf8');
+    const bundle = JSON.parse(debugText) as DiagnosticBundle;
+    assertValidV2Bundle(bundle, debugText, meta.videoFile);
+    assertAutoCropAccuracy(bundle, meta);
     expect(bundle.stats.gapCount).toBe(0);
 
     expect(pageErrors).toEqual([]);

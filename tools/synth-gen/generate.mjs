@@ -93,6 +93,70 @@ function fillRect(buf, width, height, x0, y0, rw, rh, r, g, b) {
   }
 }
 
+function blendRectAlpha(buf, width, height, x0, y0, rw, rh, r, g, b, alpha) {
+  if (alpha <= 0) return;
+  const a = Math.min(1, alpha);
+  const inv = 1 - a;
+  const xStart = Math.max(0, Math.floor(x0));
+  const yStart = Math.max(0, Math.floor(y0));
+  const xEnd = Math.min(width, Math.floor(x0 + rw));
+  const yEnd = Math.min(height, Math.floor(y0 + rh));
+  for (let y = yStart; y < yEnd; y++) {
+    let idx = (y * width + xStart) * 3;
+    for (let x = xStart; x < xEnd; x++) {
+      buf[idx] = Math.round(buf[idx] * inv + r * a);
+      buf[idx + 1] = Math.round(buf[idx + 1] * inv + g * a);
+      buf[idx + 2] = Math.round(buf[idx + 2] * inv + b * a);
+      idx += 3;
+    }
+  }
+}
+
+function drawRoundedScrollbar(buf, width, height, x0, thumbY, thumbW, thumbH, r, g, b, alpha) {
+  if (alpha <= 0.005 || thumbH < 4 || thumbW < 2) return;
+  // Soft 1-px anti-aliased top & bottom rounded caps.
+  blendRectAlpha(buf, width, height, x0 + 1, thumbY, Math.max(1, thumbW - 2), 1, r, g, b, alpha * 0.5);
+  blendRectAlpha(buf, width, height, x0, thumbY + 1, thumbW, thumbH - 2, r, g, b, alpha);
+  blendRectAlpha(
+    buf,
+    width,
+    height,
+    x0 + 1,
+    thumbY + thumbH - 1,
+    Math.max(1, thumbW - 2),
+    1,
+    r,
+    g,
+    b,
+    alpha * 0.5,
+  );
+}
+
+function drawDynamicIslandStatusBar(frame, width, height, { darkMode = false } = {}) {
+  const islandW = 124;
+  const islandX = Math.floor((width - islandW) / 2);
+  fillRect(frame, width, height, islandX + 4, 10, islandW - 8, 24, 6, 8, 12);
+  fillRect(frame, width, height, islandX, 14, islandW, 16, 6, 8, 12);
+
+  const fg = darkMode ? [234, 238, 246] : [20, 24, 34];
+  for (let d = 0; d < 4; d++) {
+    const gx = 24 + d * 11;
+    fillRect(frame, width, height, gx, 15, 3, 12, fg[0], fg[1], fg[2]);
+    fillRect(frame, width, height, gx + 4, 15, 3, 12, fg[0], fg[1], fg[2]);
+    fillRect(frame, width, height, gx, 15, 7, 3, fg[0], fg[1], fg[2]);
+    fillRect(frame, width, height, gx, 24, 7, 3, fg[0], fg[1], fg[2]);
+  }
+  for (let b = 0; b < 4; b++) {
+    const bh = 4 + b * 2;
+    fillRect(frame, width, height, width - 82 + b * 5, 27 - bh, 3, bh, fg[0], fg[1], fg[2]);
+  }
+  fillRect(frame, width, height, width - 54, 16, 26, 2, fg[0], fg[1], fg[2]);
+  fillRect(frame, width, height, width - 54, 26, 26, 2, fg[0], fg[1], fg[2]);
+  fillRect(frame, width, height, width - 54, 16, 2, 12, fg[0], fg[1], fg[2]);
+  fillRect(frame, width, height, width - 30, 16, 2, 12, fg[0], fg[1], fg[2]);
+  fillRect(frame, width, height, width - 50, 19, 16, 6, 24, 148, 72);
+}
+
 function renderScrollingPage(
   width,
   pageHeight,
@@ -1762,39 +1826,36 @@ async function generateRotatedLandscapeFixture(outDir) {
 /**
  * 6. trim-recalc-preference-b.mp4:
  * 6.0s (90 frames @ 15fps):
- * - First ~52% (frames 0..46, t=0.0..3.07s): plain scrolling list with THICK opaque chrome
- *   (topH=148, bottomH=124 -> band [148..750]), exceeding AUTOTRIM_MAX_TRIM_PCT (35%) and
- *   dominating initial probe (no static wallpaper, thick chrome).
- * - Second ~48% (frames 47..89, t=3.13..5.93s): clean scrolling chat over STATIC PHOTO WALLPAPER
- *   with THIN opaque chrome (topH=64, bottomH=52 -> band [64..822]).
- * Dragging Trim Start past 3.2s triggers Preference B live recalculation, snapping Top/Bottom Crop
- * sliders to [64..822] and flipping staticBackground badge to detected!
+ * - First 57.8% (frames 0..51, t=0.0..3.40s): poisoned leading junk with full-height mid-tone
+ *   scrolling content / app-switcher motion (0-px static chrome: topH=0, bottomH=0, no static
+ *   wallpaper), exceeding AUTOTRIM_MAX_TRIM_PCT (35%) and dominating >50% of probe pairs so
+ *   initial probe yields poisoned [0..874] crop and staticBackground.detected = false.
+ * - Second 42.2% (frames 52..89, t=3.47..5.93s): clean scrolling chat over STATIC PHOTO WALLPAPER
+ *   with opaque chrome (topH=64, bottomH=52 -> band [64..822]).
+ * Dragging Trim Start past 3.6s triggers Preference B live recalculation, snapping Top/Bottom
+ * Crop sliders from [0..874] -> [64..822] and flipping staticBackground badge to detected!
  */
 async function generateTrimRecalcPreferenceBFixture(outDir) {
-  const seg1TopH = 148;
-  const seg1BottomH = 124;
-  const seg1BandH = HEIGHT - seg1TopH - seg1BottomH; // 602
-  const seg1Frames = 47; // 52.2% of 90 frames (t = 0.0 .. 3.07s)
-  const seg1MaxScroll = (seg1Frames - 1) * 20;
+  const seg1TopH = 0;
+  const seg1BottomH = 0;
+  const seg1BandH = HEIGHT; // 874 (0-px static chrome)
+  const seg1Frames = 52; // 57.8% of 90 frames (t = 0.0 .. 3.40s, >50% of probe pairs despite 8 trailing samples)
+  const seg1MaxScroll = (seg1Frames - 1) * 24;
+  // Scale page luma into the mid-tone range (~120) matching seg2's photo wallpaper so auto-trim
+  // does not classify the scene split as globalDimming.
   const seg1Page = renderScrollingPage(WIDTH, seg1MaxScroll + seg1BandH + 64, {
     darkMode: false,
     seed: 0x0b100001,
   });
-  const seg1TopChrome = renderOpaqueChrome(WIDTH, seg1TopH, {
-    darkMode: false,
-    isTop: true,
-    bgOverride: [26, 36, 54],
-  });
-  const seg1BottomChrome = renderOpaqueChrome(WIDTH, seg1BottomH, {
-    darkMode: false,
-    isTop: false,
-    bgOverride: [26, 36, 54],
-  });
+  for (let i = 0; i < seg1Page.length; i++) {
+    seg1Page[i] = Math.round(seg1Page[i] * 0.54);
+  }
+  const emptyChrome = Buffer.alloc(0);
 
   const seg2TopH = 64;
   const seg2BottomH = 52;
   const seg2BandH = HEIGHT - seg2TopH - seg2BottomH; // 758
-  const seg2Frames = 43; // 47.8% of 90 frames (t = 3.13 .. 5.93s)
+  const seg2Frames = 38; // 42.2% of 90 frames (t = 3.47 .. 5.93s)
   const seg2Wallpaper = renderStaticPhotoWallpaper(WIDTH, seg2BandH);
   const seg2TopChrome = renderOpaqueChrome(WIDTH, seg2TopH, {
     darkMode: true,
@@ -1807,13 +1868,11 @@ async function generateTrimRecalcPreferenceBFixture(outDir) {
     bgOverride: [22, 32, 48],
   });
 
-  const totalFrames = seg1Frames + seg2Frames; // 90 frames = 6.0s
-
   function* frameStream() {
     for (let i = 0; i < seg1Frames; i++) {
-      yield composeFrame(seg1Page, WIDTH, HEIGHT, seg1TopH, seg1BottomH, i * 20, {
-        topChrome: seg1TopChrome,
-        bottomChrome: seg1BottomChrome,
+      yield composeFrame(seg1Page, WIDTH, HEIGHT, seg1TopH, seg1BottomH, i * 24, {
+        topChrome: emptyChrome,
+        bottomChrome: emptyChrome,
         frostedTop: false,
       });
     }
@@ -1852,7 +1911,7 @@ async function generateTrimRecalcPreferenceBFixture(outDir) {
     frameCount,
     cropTop: seg1TopH,
     cropBottom: HEIGHT - seg1BottomH,
-    reprobedTrimStartSec: 3.3,
+    reprobedTrimStartSec: 3.6,
     reprobedCropTop: seg2TopH,
     reprobedCropBottom: HEIGHT - seg2BottomH,
     expectedStitchedWidth: WIDTH,
@@ -1860,6 +1919,701 @@ async function generateTrimRecalcPreferenceBFixture(outDir) {
     expectedGapCount: 0,
     expectErrorCode: null,
     expectedStaticBg: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 realistic collapsing-bars & auto-hiding vertical scrollbar scenarios
+// ---------------------------------------------------------------------------
+
+/**
+ * 7. collapsing-safari.mp4:
+ * Spatially blurred frosted top address bar (104 -> 56 px) + auto-hiding frosted bottom toolbar
+ * (84 -> 0 px with tab icons + 10 px plain padding + Home Indicator). Smooth barProgress in [0..1]
+ * collapses on initial downward scroll, re-expands smoothly to 1.0 on a mid-scroll upward nudge,
+ * then collapses back to 0.0 as downward scroll resumes.
+ */
+async function generateCollapsingSafariFixture(outDir) {
+  const compactTopH = 56;
+  const expandedTopH = 104;
+  const expandedBottomH = 84;
+  const maxScrollY = 1488;
+  const pageHeight = maxScrollY + HEIGHT + 96;
+  const page = renderScrollingPage(WIDTH, pageHeight, {
+    darkMode: false,
+    seed: 0x5afa4101,
+  });
+
+  // 76 frames @ 15 fps (~5.07s):
+  // - Frames 0..1: expanded rest at y=0 (barProgress=1.0)
+  // - Frames 2..7: smooth collapse while scrolling down (barProgress 0.85 -> 0.0)
+  // - Frames 8..32: steady downward scroll (barProgress=0.0) up to y=720
+  // - Frames 33..42: mid-scroll upward nudge re-expanding both bars to 1.0, then collapsing back to 0.0
+  // - Frames 43..73: steady downward scroll (barProgress=0.0) up to y=1488
+  // - Frames 74..75: rest at maxScrollY=1488 (barProgress=0.0)
+  const schedule = [
+    { scrollY: 0, barProgress: 1.0 },
+    { scrollY: 0, barProgress: 1.0 },
+    { scrollY: 18, barProgress: 0.82 },
+    { scrollY: 38, barProgress: 0.6 },
+    { scrollY: 58, barProgress: 0.38 },
+    { scrollY: 80, barProgress: 0.16 },
+    { scrollY: 102, barProgress: 0.0 },
+    { scrollY: 124, barProgress: 0.0 },
+  ];
+  for (let y = 148; y <= 724; y += 24) {
+    schedule.push({ scrollY: y, barProgress: 0.0 });
+  }
+  // Mid-scroll upward nudge re-expanding both Safari bars back to 1.0 (held ~0.40s), then resuming downward scroll!
+  schedule.push(
+    { scrollY: 704, barProgress: 0.35 },
+    { scrollY: 684, barProgress: 0.7 },
+    { scrollY: 664, barProgress: 1.0 },
+    { scrollY: 664, barProgress: 1.0 },
+    { scrollY: 664, barProgress: 1.0 },
+    { scrollY: 664, barProgress: 1.0 },
+    { scrollY: 664, barProgress: 1.0 },
+    { scrollY: 664, barProgress: 1.0 },
+    { scrollY: 686, barProgress: 0.68 },
+    { scrollY: 710, barProgress: 0.34 },
+    { scrollY: 734, barProgress: 0.0 },
+  );
+  for (let y = 768; y <= maxScrollY; y += 24) {
+    schedule.push({ scrollY: y, barProgress: 0.0 });
+  }
+  schedule.push({ scrollY: maxScrollY, barProgress: 0.0 });
+  schedule.push({ scrollY: maxScrollY, barProgress: 0.0 });
+
+  const renderSafariFrame = (scrollY, barProgress) => {
+    const frame = Buffer.alloc(WIDTH * HEIGHT * 3);
+    const stride = WIDTH * 3;
+
+    // 1. Full-viewport scrolling page underneath frosted bars.
+    renderPageBandInterpolated(page, WIDTH, pageHeight, HEIGHT, scrollY, frame, 0);
+
+    // 2. Spatially blurred frosted top address bar (56 .. 104 px).
+    const curTopH = Math.round(compactTopH + (expandedTopH - compactTopH) * barProgress);
+    const topGlass = renderFrostedGlassBackdrop(page, WIDTH, pageHeight, scrollY, curTopH);
+    topGlass.copy(frame, 0, 0, curTopH * stride);
+    drawDynamicIslandStatusBar(frame, WIDTH, HEIGHT, { darkMode: false });
+
+    // Compact URL domain pill in rows 38..52 (always visible when compact, morphs with barProgress).
+    if (barProgress < 0.35) {
+      fillRect(frame, WIDTH, HEIGHT, 128, 39, 146, 11, 212, 220, 232);
+      for (let gx = 142; gx <= 254; gx += 12) {
+        fillRect(frame, WIDTH, HEIGHT, gx, 42, 6, 5, 42, 50, 66);
+      }
+    } else {
+      // Expanded Safari address bar capsule + icons in [44 .. curTopH - 10).
+      const pillY = Math.min(curTopH - 26, 48);
+      const pillH = Math.max(18, curTopH - pillY - 12);
+      fillRect(frame, WIDTH, HEIGHT, 18, pillY, WIDTH - 36, pillH, 216, 224, 236);
+      // Lock icon + URL text glyphs + reload glyph inside expanded address bar.
+      fillRect(frame, WIDTH, HEIGHT, 30, pillY + Math.floor(pillH / 2) - 5, 10, 10, 32, 118, 72);
+      for (let gx = 54; gx <= WIDTH - 74; gx += 14) {
+        fillRect(frame, WIDTH, HEIGHT, gx, pillY + Math.floor(pillH / 2) - 4, 8, 9, 28, 34, 48);
+      }
+      fillRect(frame, WIDTH, HEIGHT, WIDTH - 44, pillY + Math.floor(pillH / 2) - 6, 12, 12, 18, 96, 214);
+    }
+    // Crisp bottom hairline divider at curTopH - 2 .. curTopH.
+    fillRect(frame, WIDTH, HEIGHT, 0, curTopH - 2, WIDTH, 2, 138, 148, 168);
+
+    // 3. Auto-hiding frosted bottom toolbar (0 .. 84 px, with 10 px plain padding + tab icons + Home Indicator).
+    const curBotH = Math.round(expandedBottomH * barProgress);
+    if (curBotH >= 4) {
+      const botStartY = HEIGHT - curBotH;
+      const botGlass = renderFrostedGlassBackdrop(page, WIDTH, pageHeight, scrollY + botStartY, curBotH);
+      botGlass.copy(frame, botStartY * stride, 0, curBotH * stride);
+      fillRect(frame, WIDTH, HEIGHT, 0, botStartY, WIDTH, 2, 138, 148, 168);
+      // 10 px plain frosted padding below top hairline before toolbar icons!
+      const iconY = botStartY + 12;
+      if (iconY + 20 < HEIGHT - 12) {
+        for (let t = 0; t < 5; t++) {
+          const ix = Math.floor(((t + 0.5) * WIDTH) / 5) - 10;
+          const col = t === 2 ? [18, 96, 214] : [36, 44, 62];
+          fillRect(frame, WIDTH, HEIGHT, ix, iconY, 20, 3, col[0], col[1], col[2]);
+          fillRect(frame, WIDTH, HEIGHT, ix, iconY + 17, 20, 3, col[0], col[1], col[2]);
+          fillRect(frame, WIDTH, HEIGHT, ix, iconY, 3, 20, col[0], col[1], col[2]);
+          fillRect(frame, WIDTH, HEIGHT, ix + 17, iconY, 3, 20, col[0], col[1], col[2]);
+          fillRect(frame, WIDTH, HEIGHT, ix + 6, iconY + 6, 8, 8, col[0], col[1], col[2]);
+        }
+      }
+      if (curBotH >= 24) {
+        fillRect(frame, WIDTH, HEIGHT, Math.floor((WIDTH - 144) / 2), HEIGHT - 12, 144, 5, 22, 26, 36);
+      }
+    }
+
+    return frame;
+  };
+
+  function* frameStream() {
+    for (const step of schedule) {
+      yield renderSafariFrame(step.scrollY, step.barProgress);
+    }
+  }
+
+  const videoFile = 'collapsing-safari.mp4';
+  const frameCount = await encodeFramesToVideo(
+    frameStream(),
+    WIDTH,
+    HEIGHT,
+    FPS,
+    path.join(outDir, videoFile),
+    'mp4',
+  );
+
+  // Ground truth: Frame 0 expanded top [0..104) + clean scrolling body [104..HEIGHT + maxScrollY) (final frame collapsed!).
+  const firstFrame = renderSafariFrame(0, 1.0);
+  const stride = WIDTH * 3;
+  const totalH = HEIGHT + maxScrollY;
+  const truthRgb = Buffer.alloc(WIDTH * totalH * 3);
+  firstFrame.copy(truthRgb, 0, 0, expandedTopH * stride);
+  page.copy(truthRgb, expandedTopH * stride, expandedTopH * stride, totalH * stride);
+
+  const truthPngFile = 'collapsing-safari.truth.png';
+  fs.writeFileSync(path.join(outDir, truthPngFile), encodePngRgb(WIDTH, totalH, truthRgb));
+
+  return {
+    videoFile,
+    truthPngFile,
+    width: WIDTH,
+    height: HEIGHT,
+    fps: FPS,
+    frameCount,
+    cropTop: compactTopH,
+    cropBottom: HEIGHT,
+    expandedCropTop: expandedTopH,
+    expandedCropBottom: HEIGHT - expandedBottomH,
+    expectedStitchedWidth: WIDTH,
+    expectedStitchedHeight: totalH,
+    expectedGapCount: 0,
+    expectErrorCode: null,
+  };
+}
+
+/**
+ * 8. collapsing-large-titles.mp4:
+ * iOS `prefersLargeTitles` (Settings / Notes / Mail): fixed compact bar (58 px) + bold left-aligned
+ * large title band (58..106 px) smoothly collapsing/cross-fading into centered compact title over
+ * the first ~0.35 s, followed by steady downward scroll.
+ */
+async function generateCollapsingLargeTitlesFixture(outDir) {
+  const compactTopH = 58;
+  const expandedTopH = 106;
+  const bottomH = 74;
+  const maxScrollY = 1240;
+  const pageHeight = maxScrollY + HEIGHT + 96;
+  const page = renderScrollingPage(WIDTH, pageHeight, {
+    darkMode: false,
+    seed: 0x1a49e717,
+  });
+  const bottomChrome = renderOpaqueChrome(WIDTH, bottomH, { darkMode: false, isTop: false });
+
+  // 69 frames @ 15 fps (~4.60s):
+  // Smooth acceleration during first ~0.33s while large title collapses 1.0 -> 0.0, then steady scroll.
+  const schedule = [
+    { scrollY: 0, barProgress: 1.0 },
+    { scrollY: 10, barProgress: 0.72 },
+    { scrollY: 20, barProgress: 0.42 },
+    { scrollY: 30, barProgress: 0.14 },
+    { scrollY: 42, barProgress: 0.0 },
+    { scrollY: 60, barProgress: 0.0 },
+  ];
+  for (let y = 80; y <= maxScrollY; y += 20) {
+    schedule.push({ scrollY: y, barProgress: 0.0 });
+  }
+  schedule.push({ scrollY: maxScrollY, barProgress: 0.0 });
+  schedule.push({ scrollY: maxScrollY, barProgress: 0.0 });
+
+  const renderLargeTitlesFrame = (scrollY, barProgress) => {
+    const frame = Buffer.alloc(WIDTH * HEIGHT * 3);
+    const stride = WIDTH * 3;
+    const contentH = HEIGHT - bottomH;
+
+    // Scrolling body below compact bar.
+    renderPageBandInterpolated(page, WIDTH, pageHeight, contentH, scrollY, frame, 0);
+
+    // Fixed compact navigation bar [0..58) + collapsing large-title band [58..curTopH).
+    const curTopH = Math.round(compactTopH + (expandedTopH - compactTopH) * barProgress);
+    fillRect(frame, WIDTH, HEIGHT, 0, 0, WIDTH, curTopH, 236, 240, 248);
+    drawDynamicIslandStatusBar(frame, WIDTH, HEIGHT, { darkMode: false });
+
+    // Back chevron on compact bar.
+    for (let k = 0; k < 10; k++) {
+      const cx = 24 - Math.abs(k - 5) * 2;
+      fillRect(frame, WIDTH, HEIGHT, cx, 38 + k, 3, 2, 18, 96, 214);
+    }
+
+    // Centered compact title fades IN as barProgress -> 0.
+    const compactAlpha = Math.max(0, Math.min(1, 1 - barProgress));
+    for (let tx = 142; tx <= 250; tx += 12) {
+      blendRectAlpha(frame, WIDTH, HEIGHT, tx, 38, 6, 13, 18, 24, 36, compactAlpha);
+    }
+
+    // Bold left-aligned large title inside [58..curTopH) cross-fades OUT as barProgress -> 0.
+    if (curTopH > compactTopH + 4) {
+      const titleH = Math.min(26, curTopH - compactTopH - 10);
+      const titleY = compactTopH + 8;
+      if (titleH >= 6) {
+        for (let lx = 20; lx <= 212; lx += 22) {
+          blendRectAlpha(frame, WIDTH, HEIGHT, lx, titleY, 14, titleH, 16, 22, 34, barProgress);
+        }
+      }
+    }
+    fillRect(frame, WIDTH, HEIGHT, 0, curTopH - 2, WIDTH, 2, 148, 158, 178);
+
+    // Fixed opaque bottom bar [HEIGHT - bottomH .. HEIGHT).
+    bottomChrome.copy(frame, contentH * stride, 0, bottomH * stride);
+    return frame;
+  };
+
+  function* frameStream() {
+    for (const step of schedule) {
+      yield renderLargeTitlesFrame(step.scrollY, step.barProgress);
+    }
+  }
+
+  const videoFile = 'collapsing-large-titles.mp4';
+  const frameCount = await encodeFramesToVideo(
+    frameStream(),
+    WIDTH,
+    HEIGHT,
+    FPS,
+    path.join(outDir, videoFile),
+    'mp4',
+  );
+
+  // Ground truth: Frame 0 top [0..106) + clean scrolling body [106..HEIGHT - bottomH + maxScrollY) + fixed bottom bar.
+  const firstFrame = renderLargeTitlesFrame(0, 1.0);
+  const stride = WIDTH * 3;
+  const totalH = HEIGHT + maxScrollY;
+  const activeEndRow = totalH - bottomH;
+  const truthRgb = Buffer.alloc(WIDTH * totalH * 3);
+  firstFrame.copy(truthRgb, 0, 0, expandedTopH * stride);
+  page.copy(truthRgb, expandedTopH * stride, expandedTopH * stride, activeEndRow * stride);
+  bottomChrome.copy(truthRgb, activeEndRow * stride, 0, bottomH * stride);
+
+  const truthPngFile = 'collapsing-large-titles.truth.png';
+  fs.writeFileSync(path.join(outDir, truthPngFile), encodePngRgb(WIDTH, totalH, truthRgb));
+
+  return {
+    videoFile,
+    truthPngFile,
+    width: WIDTH,
+    height: HEIGHT,
+    fps: FPS,
+    frameCount,
+    cropTop: compactTopH,
+    cropBottom: HEIGHT - bottomH,
+    expandedCropTop: expandedTopH,
+    expandedCropBottom: HEIGHT - bottomH,
+    expectedStitchedWidth: WIDTH,
+    expectedStitchedHeight: totalH,
+    expectedGapCount: 0,
+    expectErrorCode: null,
+  };
+}
+
+/**
+ * 9. collapsing-slide-hide.mp4:
+ * X / Reddit scroll-linked slide-hide header: fixed status bar (44 px) + secondary nav/tabs strip
+ * (44..96 px) translating 1:1 upward on downward scroll and sliding smoothly back down on a
+ * mid-scroll upward nudge, then hiding again as downward scroll resumes.
+ */
+async function generateCollapsingSlideHideFixture(outDir) {
+  const statusBarH = 44;
+  const secondaryStripH = 52;
+  const expandedTopH = statusBarH + secondaryStripH; // 96
+  const maxScrollY = 1466;
+  const pageHeight = maxScrollY + HEIGHT + 96;
+  const page = renderScrollingPage(WIDTH, pageHeight, {
+    darkMode: false,
+    seed: 0x511de41d,
+  });
+
+  // Render the 52 px secondary tabs/search strip once so it translates rigidly upward behind statusBarH.
+  const navStrip = Buffer.alloc(WIDTH * secondaryStripH * 3);
+  fillRect(navStrip, WIDTH, secondaryStripH, 0, 0, WIDTH, secondaryStripH, 248, 250, 253);
+  // Search pill in top half + "For You | Following" tab indicators + blue active underline + divider.
+  fillRect(navStrip, WIDTH, secondaryStripH, 16, 6, WIDTH - 32, 16, 224, 230, 240);
+  for (let gx = 30; gx <= 160; gx += 14) {
+    fillRect(navStrip, WIDTH, secondaryStripH, gx, 11, 8, 6, 86, 98, 118);
+  }
+  fillRect(navStrip, WIDTH, secondaryStripH, 42, 30, 88, 10, 24, 30, 44);
+  fillRect(navStrip, WIDTH, secondaryStripH, 230, 30, 102, 10, 96, 108, 128);
+  fillRect(navStrip, WIDTH, secondaryStripH, 42, 46, 88, 4, 18, 130, 235);
+  fillRect(navStrip, WIDTH, secondaryStripH, 0, secondaryStripH - 2, WIDTH, 2, 178, 188, 204);
+
+  // 76 frames @ 15 fps (~5.07s)
+  const schedule = [
+    { scrollY: 0, barProgress: 1.0 },
+    { scrollY: 0, barProgress: 1.0 },
+    { scrollY: 12, barProgress: 0.76 },
+    { scrollY: 24, barProgress: 0.5 },
+    { scrollY: 36, barProgress: 0.24 },
+    { scrollY: 50, barProgress: 0.0 },
+  ];
+  for (let y = 74; y <= 674; y += 24) {
+    schedule.push({ scrollY: y, barProgress: 0.0 });
+  }
+  // Mid-scroll upward nudge slides secondary nav strip back down to 1.0 (held ~0.40s), then hides again.
+  schedule.push(
+    { scrollY: 654, barProgress: 0.35 },
+    { scrollY: 634, barProgress: 0.7 },
+    { scrollY: 614, barProgress: 1.0 },
+    { scrollY: 614, barProgress: 1.0 },
+    { scrollY: 614, barProgress: 1.0 },
+    { scrollY: 614, barProgress: 1.0 },
+    { scrollY: 614, barProgress: 1.0 },
+    { scrollY: 614, barProgress: 1.0 },
+    { scrollY: 638, barProgress: 0.65 },
+    { scrollY: 662, barProgress: 0.3 },
+    { scrollY: 686, barProgress: 0.0 },
+  );
+  for (let y = 722; y <= maxScrollY; y += 24) {
+    schedule.push({ scrollY: y, barProgress: 0.0 });
+  }
+  schedule.push({ scrollY: maxScrollY, barProgress: 0.0 });
+  schedule.push({ scrollY: maxScrollY, barProgress: 0.0 });
+
+  const renderSlideHideFrame = (scrollY, barProgress) => {
+    const frame = Buffer.alloc(WIDTH * HEIGHT * 3);
+    const stride = WIDTH * 3;
+
+    // 1. Full-viewport scrolling page.
+    renderPageBandInterpolated(page, WIDTH, pageHeight, HEIGHT, scrollY, frame, 0);
+
+    // 2. Secondary nav strip sliding 1:1 upward behind fixed status bar.
+    const visibleStripH = Math.round(secondaryStripH * barProgress);
+    if (visibleStripH > 0) {
+      const srcStartRow = secondaryStripH - visibleStripH;
+      navStrip.copy(
+        frame,
+        statusBarH * stride,
+        srcStartRow * stride,
+        secondaryStripH * stride,
+      );
+    }
+
+    // 3. Fixed opaque status bar [0..44) on top.
+    fillRect(frame, WIDTH, HEIGHT, 0, 0, WIDTH, statusBarH, 248, 250, 253);
+    drawDynamicIslandStatusBar(frame, WIDTH, HEIGHT, { darkMode: false });
+    fillRect(frame, WIDTH, HEIGHT, 0, statusBarH - 2, WIDTH, 2, 186, 196, 212);
+
+    return frame;
+  };
+
+  function* frameStream() {
+    for (const step of schedule) {
+      yield renderSlideHideFrame(step.scrollY, step.barProgress);
+    }
+  }
+
+  const videoFile = 'collapsing-slide-hide.mp4';
+  const frameCount = await encodeFramesToVideo(
+    frameStream(),
+    WIDTH,
+    HEIGHT,
+    FPS,
+    path.join(outDir, videoFile),
+    'mp4',
+  );
+
+  // Ground truth: Frame 0 top [0..96) + clean scrolling body [96..HEIGHT + maxScrollY).
+  const firstFrame = renderSlideHideFrame(0, 1.0);
+  const stride = WIDTH * 3;
+  const totalH = HEIGHT + maxScrollY;
+  const truthRgb = Buffer.alloc(WIDTH * totalH * 3);
+  firstFrame.copy(truthRgb, 0, 0, expandedTopH * stride);
+  page.copy(truthRgb, expandedTopH * stride, expandedTopH * stride, totalH * stride);
+
+  const truthPngFile = 'collapsing-slide-hide.truth.png';
+  fs.writeFileSync(path.join(outDir, truthPngFile), encodePngRgb(WIDTH, totalH, truthRgb));
+
+  return {
+    videoFile,
+    truthPngFile,
+    width: WIDTH,
+    height: HEIGHT,
+    fps: FPS,
+    frameCount,
+    cropTop: statusBarH,
+    cropBottom: HEIGHT,
+    expandedCropTop: expandedTopH,
+    expandedCropBottom: HEIGHT,
+    expectedStitchedWidth: WIDTH,
+    expectedStitchedHeight: totalH,
+    expectedGapCount: 0,
+    expectErrorCode: null,
+  };
+}
+
+/**
+ * 10. scrollbar-erasure.mp4:
+ * Light-mode scroll-and-pause recording with translucent dark-gray (rgba(0,0,0,0.38)) 3 px
+ * rounded opposite-moving vertical scrollbar at x in [396..399) with smooth pause fade-out,
+ * PLUS vivid coral/orange [240, 88, 36] scrolling 3 px right-edge accent badges at x in [396..399)
+ * that MUST stay 100% intact in the stitched output!
+ */
+async function generateScrollbarErasureFixture(outDir) {
+  const topH = 104;
+  const bottomH = 82;
+  const bandH = HEIGHT - topH - bottomH; // 688
+  const maxScrollY = 1320;
+  const pageHeight = maxScrollY + bandH + 64;
+  const page = renderScrollingPage(WIDTH, pageHeight, {
+    darkMode: false,
+    seed: 0x5c401101,
+  });
+
+  // Paint vivid coral/orange [240, 88, 36] 3 px right-edge accent badges at x in [396..399) on cards!
+  const accentColor = [240, 88, 36];
+  const accentBadgePageRows = [];
+  const cardStep = 94; // 80 + 14 from renderScrollingPage
+  for (let c = 4; c <= 18; c += 3) {
+    const by = c * cardStep + 22;
+    const bh = 44;
+    if (by + bh < bandH + maxScrollY - 120) {
+      fillRect(page, WIDTH, pageHeight, 396, by, 3, bh, accentColor[0], accentColor[1], accentColor[2]);
+      accentBadgePageRows.push({ startY: topH + by, endY: topH + by + bh });
+    }
+  }
+
+  const topChrome = renderOpaqueChrome(WIDTH, topH, { darkMode: false, isTop: true });
+  const bottomChrome = renderOpaqueChrome(WIDTH, bottomH, { darkMode: false, isTop: false });
+
+  // 70 frames @ 15 fps (~4.67s): 3 active swipes separated by pauses with smooth scrollbar fade-out.
+  const schedule = [
+    { scrollY: 0, alpha: 0.0 },
+    { scrollY: 0, alpha: 0.0 },
+  ];
+  for (let y = 30; y <= 450; y += 30) {
+    schedule.push({ scrollY: y, alpha: 0.38 });
+  }
+  // Pause #1 with smooth fade-out 0.38 -> 0.0
+  for (const a of [0.38, 0.3, 0.22, 0.14, 0.06, 0.0, 0.0]) {
+    schedule.push({ scrollY: 450, alpha: a });
+  }
+  for (let y = 480; y <= 900; y += 30) {
+    schedule.push({ scrollY: y, alpha: 0.38 });
+  }
+  // Pause #2 with smooth fade-out 0.38 -> 0.0
+  for (const a of [0.38, 0.3, 0.22, 0.14, 0.06, 0.0, 0.0]) {
+    schedule.push({ scrollY: 900, alpha: a });
+  }
+  for (let y = 930; y <= maxScrollY; y += 30) {
+    schedule.push({ scrollY: y, alpha: 0.38 });
+  }
+  // Final pause with smooth fade-out 0.38 -> 0.0
+  for (const a of [0.38, 0.28, 0.18, 0.08, 0.0, 0.0]) {
+    schedule.push({ scrollY: maxScrollY, alpha: a });
+  }
+
+  const trackTop = topH + 10;
+  const trackH = bandH - 20;
+  const thumbH = 54;
+
+  function* frameStream() {
+    for (const step of schedule) {
+      const frame = composeFrame(page, WIDTH, HEIGHT, topH, bottomH, step.scrollY, {
+        topChrome,
+        bottomChrome,
+        frostedTop: false,
+      });
+      if (step.alpha > 0) {
+        const frac = Math.max(0, Math.min(1, step.scrollY / maxScrollY));
+        const thumbY = trackTop + Math.round(frac * Math.max(0, trackH - thumbH));
+        drawRoundedScrollbar(frame, WIDTH, HEIGHT, 396, thumbY, 3, thumbH, 0, 0, 0, step.alpha);
+      }
+      yield frame;
+    }
+  }
+
+  const videoFile = 'scrollbar-erasure.mp4';
+  const frameCount = await encodeFramesToVideo(
+    frameStream(),
+    WIDTH,
+    HEIGHT,
+    FPS,
+    path.join(outDir, videoFile),
+    'mp4',
+  );
+
+  // Ground truth: exact scrollbar-free page WITH scrolling orange right-edge accent badges intact!
+  const truth = buildGroundTruthRgb(
+    page,
+    WIDTH,
+    topH,
+    bandH,
+    bottomH,
+    maxScrollY,
+    topChrome,
+    bottomChrome,
+    false,
+  );
+  const truthPngFile = 'scrollbar-erasure.truth.png';
+  fs.writeFileSync(path.join(outDir, truthPngFile), encodePngRgb(WIDTH, truth.totalH, truth.rgb));
+
+  return {
+    videoFile,
+    truthPngFile,
+    width: WIDTH,
+    height: HEIGHT,
+    fps: FPS,
+    frameCount,
+    cropTop: topH,
+    cropBottom: HEIGHT - bottomH,
+    expectedStitchedWidth: WIDTH,
+    expectedStitchedHeight: truth.totalH,
+    expectedGapCount: 0,
+    expectErrorCode: null,
+    accentBadgeRows: accentBadgePageRows,
+  };
+}
+
+/**
+ * 11. scrollbar-dark.mp4:
+ * OLED dark-mode (margin luma ~10) continuous scroll with bright cards (luma ~245) ending right
+ * at strip_x0 = 392 and a translucent light-gray (rgba(255,255,255,0.45)) 3 px opposite-moving
+ * vertical scrollbar at x in [396..399).
+ */
+async function generateScrollbarDarkFixture(outDir) {
+  const topH = 104;
+  const bottomH = 82;
+  const bandH = HEIGHT - topH - bottomH; // 688
+  const maxScrollY = 1320;
+  const pageHeight = maxScrollY + bandH + 64;
+
+  // Build OLED dark margin (RGB [10, 12, 16]) with bright cards (RGB [244, 246, 250]) extending
+  // right up to strip_x0 = 392 (x in [14..392)) so [ref_x0..strip_x0) is bright while [392..402) is OLED dark!
+  const rng = makePrng(0xd4a45c01);
+  const page = Buffer.alloc(WIDTH * pageHeight * 3);
+  fillRect(page, WIDTH, pageHeight, 0, 0, WIDTH, pageHeight, 10, 12, 16);
+  const cardH = 80;
+  const gap = 14;
+  const step = cardH + gap;
+  const numCards = Math.ceil(pageHeight / step);
+  for (let c = 0; c < numCards; c++) {
+    const cy = c * step + 6;
+    // Bright card extending strictly to x = 392 (adjacent to strip_x0 = width - 10 = 392!).
+    fillRect(page, WIDTH, pageHeight, 14, cy, 378, cardH, 244, 246, 250);
+    // Distinct colored avatar + deterministic text stripes inside bright card.
+    const ar = 30 + (rng() % 180);
+    const ag = 30 + (rng() % 180);
+    const ab = 30 + (rng() % 180);
+    fillRect(page, WIDTH, pageHeight, 24, cy + 12, 36, 36, ar, ag, ab);
+    for (let line = 0; line < 4; line++) {
+      const ly = cy + 10 + line * 15;
+      let lx = 70;
+      while (lx < 376) {
+        const segW = 12 + (rng() % 38);
+        const spaceW = 5 + (rng() % 14);
+        const lum = 25 + (rng() % 85);
+        fillRect(page, WIDTH, pageHeight, lx, ly, Math.min(segW, 378 - lx), 6, lum, lum, lum);
+        lx += segW + spaceW;
+      }
+    }
+    for (let bx = 24; bx < 372; bx += 18) {
+      const val = rng();
+      fillRect(
+        page,
+        WIDTH,
+        pageHeight,
+        bx,
+        cy + 60,
+        12,
+        9,
+        40 + (val & 0x9f),
+        40 + ((val >>> 8) & 0x9f),
+        40 + ((val >>> 16) & 0x9f),
+      );
+    }
+  }
+
+  const topChrome = renderOpaqueChrome(WIDTH, topH, { darkMode: true, isTop: true });
+  const bottomChrome = renderOpaqueChrome(WIDTH, bottomH, { darkMode: true, isTop: false });
+
+  // 70 frames @ 15 fps (~4.67s): smooth continuous scroll with translucent light scrollbar rgba(255,255,255,0.45).
+  const schedule = [
+    { scrollY: 0, alpha: 0.0 },
+    { scrollY: 0, alpha: 0.0 },
+  ];
+  for (let y = 20; y <= maxScrollY; y += 20) {
+    schedule.push({ scrollY: y, alpha: 0.45 });
+  }
+  schedule.push({ scrollY: maxScrollY, alpha: 0.0 });
+  schedule.push({ scrollY: maxScrollY, alpha: 0.0 });
+
+  const trackTop = topH + 10;
+  const trackH = bandH - 20;
+  const thumbH = 54;
+
+  function* frameStream() {
+    for (const stepItem of schedule) {
+      const frame = composeFrame(page, WIDTH, HEIGHT, topH, bottomH, stepItem.scrollY, {
+        topChrome,
+        bottomChrome,
+        frostedTop: false,
+      });
+      if (stepItem.alpha > 0) {
+        const frac = Math.max(0, Math.min(1, stepItem.scrollY / maxScrollY));
+        const thumbY = trackTop + Math.round(frac * Math.max(0, trackH - thumbH));
+        drawRoundedScrollbar(
+          frame,
+          WIDTH,
+          HEIGHT,
+          396,
+          thumbY,
+          3,
+          thumbH,
+          255,
+          255,
+          255,
+          stepItem.alpha,
+        );
+      }
+      yield frame;
+    }
+  }
+
+  const videoFile = 'scrollbar-dark.mp4';
+  const frameCount = await encodeFramesToVideo(
+    frameStream(),
+    WIDTH,
+    HEIGHT,
+    FPS,
+    path.join(outDir, videoFile),
+    'mp4',
+  );
+
+  // Ground truth: exact scrollbar-free OLED dark-mode page!
+  const truth = buildGroundTruthRgb(
+    page,
+    WIDTH,
+    topH,
+    bandH,
+    bottomH,
+    maxScrollY,
+    topChrome,
+    bottomChrome,
+    false,
+  );
+  const truthPngFile = 'scrollbar-dark.truth.png';
+  fs.writeFileSync(path.join(outDir, truthPngFile), encodePngRgb(WIDTH, truth.totalH, truth.rgb));
+
+  return {
+    videoFile,
+    truthPngFile,
+    width: WIDTH,
+    height: HEIGHT,
+    fps: FPS,
+    frameCount,
+    cropTop: topH,
+    cropBottom: HEIGHT - bottomH,
+    expectedStitchedWidth: WIDTH,
+    expectedStitchedHeight: truth.totalH,
+    expectedGapCount: 0,
+    expectErrorCode: null,
   };
 }
 
@@ -1954,6 +2708,11 @@ export async function generateFixtures(outDir) {
   manifest['vfr-mov-ios'] = await generateVfrMovIosFixture(outDir);
   manifest['rotated-landscape'] = await generateRotatedLandscapeFixture(outDir);
   manifest['trim-recalc-preference-b'] = await generateTrimRecalcPreferenceBFixture(outDir);
+  manifest['collapsing-safari'] = await generateCollapsingSafariFixture(outDir);
+  manifest['collapsing-large-titles'] = await generateCollapsingLargeTitlesFixture(outDir);
+  manifest['collapsing-slide-hide'] = await generateCollapsingSlideHideFixture(outDir);
+  manifest['scrollbar-erasure'] = await generateScrollbarErasureFixture(outDir);
+  manifest['scrollbar-dark'] = await generateScrollbarDarkFixture(outDir);
 
   fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
   return manifest;
