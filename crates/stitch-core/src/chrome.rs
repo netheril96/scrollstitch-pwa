@@ -73,6 +73,29 @@ pub struct ChromeDetection {
     pub bottom_stop_reason: Option<ChromeStopReason>,
 }
 
+/// Per-pair full-width ROI row metrics computed between two consecutive probe frames.
+///
+/// Enforces the structural invariant `rows.len() == height as usize` at construction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChromePairMetrics {
+    height: u32,
+    central_mad: f32,
+    rows: Vec<RowMetrics>,
+}
+
+impl ChromePairMetrics {
+    /// Height in pixels of the probe frames represented by this pair.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Mean absolute difference across the central vertical band `[height/4 .. 3*height/4)`
+    /// within the horizontal ROI.
+    pub const fn central_mad(&self) -> f32 {
+        self.central_mad
+    }
+}
+
 /// Converts a single sRGB pixel `(r, g, b)` to BT.601 integer luma.
 #[inline]
 pub(crate) fn rgb_pixel_luma(r: u8, g: u8, b: u8) -> u8 {
@@ -188,6 +211,57 @@ fn interleaved_to_roi_downscaled_luma(
     Ok((layout, out))
 }
 
+/// Converts a full-frame packed RGBA32 buffer (`width * height * 4`) to a full-width ROI
+/// BT.601 grayscale luma buffer covering `[roi_start .. roi_start + roi_width)` for every row
+/// `0..height`, reusing `out`'s allocation.
+///
+/// Validates `rgba.len() == dims.rgba_frame_bytes()` and output dimensions before mutating `out`.
+pub fn rgba_to_full_roi_luma_into(
+    rgba: &[u8],
+    dims: FrameDims,
+    out: &mut Vec<u8>,
+) -> Result<RoiHorizontalLayout, StitchError> {
+    let expected = dims.rgba_frame_bytes();
+    let actual = rgba.len() as u64;
+    if actual != expected {
+        return Err(StitchError::InvalidBufferLength { expected, actual });
+    }
+
+    let layout = RoiHorizontalLayout::for_width(dims.width())?;
+    let out_len_u64 = u64::from(layout.roi_width())
+        .checked_mul(u64::from(dims.height()))
+        .ok_or(StitchError::InvalidDimension {
+            width: layout.roi_width(),
+            height: dims.height(),
+        })?;
+    let out_len = usize::try_from(out_len_u64).map_err(|_| StitchError::InvalidDimension {
+        width: layout.roi_width(),
+        height: dims.height(),
+    })?;
+
+    out.clear();
+    out.reserve(out_len);
+
+    let w = dims.width() as usize;
+    let h = dims.height() as usize;
+    let roi_start = layout.roi_start() as usize;
+    let roi_w = layout.roi_width() as usize;
+    let src_row_bytes = w * (BYTES_PER_RGBA_PIXEL as usize);
+    let roi_byte_start = roi_start * (BYTES_PER_RGBA_PIXEL as usize);
+    let roi_byte_end = (roi_start + roi_w) * (BYTES_PER_RGBA_PIXEL as usize);
+
+    for y in 0..h {
+        let row_offset = y * src_row_bytes;
+        let roi_row = &rgba[row_offset + roi_byte_start..row_offset + roi_byte_end];
+        for px in roi_row.as_chunks::<{ BYTES_PER_RGBA_PIXEL as usize }>().0 {
+            out.push(rgb_pixel_luma(px[0], px[1], px[2]));
+        }
+    }
+
+    debug_assert_eq!(out.len(), out_len);
+    Ok(layout)
+}
+
 /// Converts a full-frame packed RGBA32 buffer (`width * height * 4`) to a `4×`-horizontally-
 /// downscaled ROI grayscale luma buffer (`layout.ds_width × height`).
 pub fn rgba_to_roi_downscaled_luma(
@@ -235,7 +309,7 @@ enum RowKind {
     Moving,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct RowMetrics {
     pixel_mad: f32,
     static_pixel_fraction: f32,
@@ -744,16 +818,144 @@ fn scan_chrome_extent(kinds: impl Iterator<Item = RowKind>, max_rows: usize) -> 
     confirmed
 }
 
-fn detect_chrome_internal(
+fn compute_pair_metrics_strided(
+    prev: &[u8],
+    curr: &[u8],
     frame_width: usize,
-    height_u32: u32,
     x0: usize,
     x1: usize,
-    frames: &[&[u8]],
+    height_u32: u32,
+) -> ChromePairMetrics {
+    debug_assert!(frame_width > 0 && x0 < x1 && x1 <= frame_width && height_u32 > 0);
+
+    let height = height_u32 as usize;
+    let roi_w = x1 - x0;
+    let edge_w = roi_w.saturating_sub(1);
+
+    let h_u64 = u64::from(height_u32);
+    let central_y0 = (h_u64 / 4) as usize;
+    let central_y1 = ((h_u64 * 3) / 4)
+        .max((central_y0 as u64) + 1)
+        .min(h_u64) as usize;
+
+    let mut central_sum_diff: u64 = 0;
+    let mut central_count: u64 = 0;
+    let mut rows = Vec::with_capacity(height);
+
+    for y in 0..height {
+        let row_start = y * frame_width;
+        let ra = &prev[row_start + x0..row_start + x1];
+        let rb = &curr[row_start + x0..row_start + x1];
+
+        let mut pix_diff_sum: u64 = 0;
+        let mut static_cols: u64 = 0;
+        for (&pa, &pb) in ra.iter().zip(rb.iter()) {
+            let d = pa.abs_diff(pb);
+            pix_diff_sum += u64::from(d);
+            if d <= OPAQUE_STATIC_PIXEL_DIFF {
+                static_cols += 1;
+            }
+        }
+
+        if y >= central_y0 && y < central_y1 {
+            central_sum_diff += pix_diff_sum;
+            central_count += roi_w as u64;
+        }
+
+        let pixel_mad = (pix_diff_sum as f64 / roi_w as f64) as f32;
+        let static_pixel_fraction = (static_cols as f64 / roi_w as f64) as f32;
+
+        let (edge_mad, edge_energy) = if edge_w > 0 {
+            let mut edge_diff_sum: u64 = 0;
+            let mut edge_energy_sum: u64 = 0;
+            for x in 0..edge_w {
+                let ga = i32::from(ra[x + 1]) - i32::from(ra[x]);
+                let gb = i32::from(rb[x + 1]) - i32::from(rb[x]);
+                edge_diff_sum += u64::from(ga.abs_diff(gb));
+                edge_energy_sum += u64::from(ga.unsigned_abs()) + u64::from(gb.unsigned_abs());
+            }
+            (
+                (edge_diff_sum as f64 / edge_w as f64) as f32,
+                (edge_energy_sum as f64 / (2.0 * edge_w as f64)) as f32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        rows.push(RowMetrics {
+            pixel_mad,
+            static_pixel_fraction,
+            edge_mad,
+            edge_energy,
+        });
+    }
+
+    let central_mad = if central_count == 0 {
+        0.0
+    } else {
+        (central_sum_diff as f64 / central_count as f64) as f32
+    };
+
+    debug_assert_eq!(rows.len(), height);
+    ChromePairMetrics {
+        height: height_u32,
+        central_mad,
+        rows,
+    }
+}
+
+/// Computes exact full-width central-band MAD and per-row chrome metrics between two consecutive
+/// packed ROI luma frames (`roi_width × height`).
+pub fn compute_chrome_pair_metrics(
+    prev_roi_luma: &[u8],
+    curr_roi_luma: &[u8],
+    roi_width: u32,
+    height: u32,
+) -> Result<ChromePairMetrics, StitchError> {
+    if roi_width == 0 || height == 0 {
+        return Err(StitchError::InvalidDimension {
+            width: roi_width,
+            height,
+        });
+    }
+
+    let expected = u64::from(roi_width)
+        .checked_mul(u64::from(height))
+        .ok_or(StitchError::InvalidDimension {
+            width: roi_width,
+            height,
+        })?;
+    let prev_actual = prev_roi_luma.len() as u64;
+    if prev_actual != expected {
+        return Err(StitchError::InvalidBufferLength {
+            expected,
+            actual: prev_actual,
+        });
+    }
+    let curr_actual = curr_roi_luma.len() as u64;
+    if curr_actual != expected {
+        return Err(StitchError::InvalidBufferLength {
+            expected,
+            actual: curr_actual,
+        });
+    }
+
+    let roi_w = roi_width as usize;
+    Ok(compute_pair_metrics_strided(
+        prev_roi_luma,
+        curr_roi_luma,
+        roi_w,
+        0,
+        roi_w,
+        height,
+    ))
+}
+
+fn detect_chrome_from_pairs_with_thresholds(
+    height_u32: u32,
+    pairs: &[ChromePairMetrics],
     thresholds: FrostedThresholds,
 ) -> Result<ChromeDetection, StitchError> {
-    debug_assert!(frame_width > 0 && x0 < x1 && x1 <= frame_width);
-
     if height_u32 < MIN_ACTIVE_BAND_PX {
         return Err(StitchError::InvalidCropBand {
             top: 0,
@@ -763,35 +965,24 @@ fn detect_chrome_internal(
         });
     }
 
-    if frames.len() < 2 {
-        return Err(StitchError::InsufficientFramesInTrimRange {
-            frame_count: frames.len() as u32,
-        });
+    if pairs.is_empty() {
+        return Err(StitchError::InsufficientFramesInTrimRange { frame_count: 1 });
     }
 
-    let height = height_u32 as usize;
-    let expected_len = (frame_width as u64)
-        .checked_mul(u64::from(height_u32))
-        .ok_or(StitchError::InvalidDimension {
-            width: frame_width as u32,
-            height: height_u32,
-        })?;
-    for frame in frames {
-        let actual = frame.len() as u64;
-        if actual != expected_len {
-            return Err(StitchError::InvalidBufferLength {
-                expected: expected_len,
-                actual,
-            });
+    for (idx, pair) in pairs.iter().enumerate() {
+        if pair.height != height_u32 {
+            return Err(StitchError::InvalidConfig(format!(
+                "chrome pair {idx} height ({}) does not match expected frame height ({height_u32})",
+                pair.height
+            )));
         }
+        debug_assert_eq!(pair.rows.len(), height_u32 as usize);
     }
 
-    let total_pairs = frames.len() - 1;
+    let total_pairs = pairs.len();
     let mut moving_pair_indices = Vec::with_capacity(total_pairs);
-    for i in 0..total_pairs {
-        if central_band_mad_roi(frames[i], frames[i + 1], frame_width, x0, x1, height)
-            >= PAIR_MOTION_THRESHOLD
-        {
+    for (i, pair) in pairs.iter().enumerate() {
+        if pair.central_mad >= PAIR_MOTION_THRESHOLD {
             moving_pair_indices.push(i);
         }
     }
@@ -807,9 +998,7 @@ fn detect_chrome_internal(
         });
     }
 
-    let roi_w = x1 - x0;
-    let edge_w = roi_w.saturating_sub(1);
-
+    let height = height_u32 as usize;
     let mut pair_pix_mads = Vec::with_capacity(moving_pairs);
     let mut pair_static_fracs = Vec::with_capacity(moving_pairs);
     let mut pair_edge_mads = Vec::with_capacity(moving_pairs);
@@ -817,44 +1006,19 @@ fn detect_chrome_internal(
     let mut row_metrics = Vec::with_capacity(height);
     let mut row_kinds = Vec::with_capacity(height);
 
+    #[allow(clippy::needless_range_loop)]
     for y in 0..height {
         pair_pix_mads.clear();
         pair_static_fracs.clear();
         pair_edge_mads.clear();
         pair_edge_energies.clear();
-        let row_start = y * frame_width;
 
         for &pair_idx in &moving_pair_indices {
-            let ra = &frames[pair_idx][row_start + x0..row_start + x1];
-            let rb = &frames[pair_idx + 1][row_start + x0..row_start + x1];
-
-            let mut pix_diff_sum: u64 = 0;
-            let mut static_cols: u64 = 0;
-            for (&pa, &pb) in ra.iter().zip(rb.iter()) {
-                let d = pa.abs_diff(pb);
-                pix_diff_sum += u64::from(d);
-                if d <= OPAQUE_STATIC_PIXEL_DIFF {
-                    static_cols += 1;
-                }
-            }
-            pair_pix_mads.push((pix_diff_sum as f64 / roi_w as f64) as f32);
-            pair_static_fracs.push((static_cols as f64 / roi_w as f64) as f32);
-
-            if edge_w > 0 {
-                let mut edge_diff_sum: u64 = 0;
-                let mut edge_energy_sum: u64 = 0;
-                for x in 0..edge_w {
-                    let ga = i32::from(ra[x + 1]) - i32::from(ra[x]);
-                    let gb = i32::from(rb[x + 1]) - i32::from(rb[x]);
-                    edge_diff_sum += u64::from(ga.abs_diff(gb));
-                    edge_energy_sum += u64::from(ga.unsigned_abs()) + u64::from(gb.unsigned_abs());
-                }
-                pair_edge_mads.push((edge_diff_sum as f64 / edge_w as f64) as f32);
-                pair_edge_energies.push((edge_energy_sum as f64 / (2.0 * edge_w as f64)) as f32);
-            } else {
-                pair_edge_mads.push(0.0);
-                pair_edge_energies.push(0.0);
-            }
+            let row = pairs[pair_idx].rows[y];
+            pair_pix_mads.push(row.pixel_mad);
+            pair_static_fracs.push(row.static_pixel_fraction);
+            pair_edge_mads.push(row.edge_mad);
+            pair_edge_energies.push(row.edge_energy);
         }
 
         let metrics = RowMetrics {
@@ -900,6 +1064,71 @@ fn detect_chrome_internal(
         top_stop_reason,
         bottom_stop_reason,
     })
+}
+
+/// Detects static top and bottom UI chrome from precomputed full-width consecutive
+/// [`ChromePairMetrics`].
+pub fn detect_chrome_from_pairs(
+    height: u32,
+    pairs: &[ChromePairMetrics],
+) -> Result<ChromeDetection, StitchError> {
+    detect_chrome_from_pairs_with_thresholds(height, pairs, FrostedThresholds::FULL_WIDTH)
+}
+
+fn detect_chrome_internal(
+    frame_width: usize,
+    height_u32: u32,
+    x0: usize,
+    x1: usize,
+    frames: &[&[u8]],
+    thresholds: FrostedThresholds,
+) -> Result<ChromeDetection, StitchError> {
+    debug_assert!(frame_width > 0 && x0 < x1 && x1 <= frame_width);
+
+    if height_u32 < MIN_ACTIVE_BAND_PX {
+        return Err(StitchError::InvalidCropBand {
+            top: 0,
+            bottom: height_u32,
+            frame_height: height_u32,
+            min_active_band_px: MIN_ACTIVE_BAND_PX,
+        });
+    }
+
+    if frames.len() < 2 {
+        return Err(StitchError::InsufficientFramesInTrimRange {
+            frame_count: frames.len() as u32,
+        });
+    }
+
+    let expected_len = (frame_width as u64)
+        .checked_mul(u64::from(height_u32))
+        .ok_or(StitchError::InvalidDimension {
+            width: frame_width as u32,
+            height: height_u32,
+        })?;
+    for frame in frames {
+        let actual = frame.len() as u64;
+        if actual != expected_len {
+            return Err(StitchError::InvalidBufferLength {
+                expected: expected_len,
+                actual,
+            });
+        }
+    }
+
+    let mut pairs = Vec::with_capacity(frames.len() - 1);
+    for w in frames.windows(2) {
+        pairs.push(compute_pair_metrics_strided(
+            w[0],
+            w[1],
+            frame_width,
+            x0,
+            x1,
+            height_u32,
+        ));
+    }
+
+    detect_chrome_from_pairs_with_thresholds(height_u32, &pairs, thresholds)
 }
 
 /// Detects static top and bottom UI chrome from a sequence of sparse probe full-width grayscale frames.
@@ -2138,5 +2367,391 @@ mod tests {
         assert_eq!(max_side_res.crop.bottom(), 100);
         assert_eq!(max_side_res.top_stop_reason.unwrap().y, 36);
         assert_eq!(max_side_res.bottom_stop_reason.unwrap().y, 99);
+    }
+
+    fn assert_stop_reason_bit_exact(
+        actual: Option<ChromeStopReason>,
+        expected: Option<ChromeStopReason>,
+        label: &str,
+    ) {
+        match (actual, expected) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!(a.y, b.y, "{label}: stop y mismatch");
+                assert_eq!(
+                    a.pixel_mad.to_bits(),
+                    b.pixel_mad.to_bits(),
+                    "{label}: pixel_mad bits mismatch"
+                );
+                assert_eq!(
+                    a.static_pixel_fraction.to_bits(),
+                    b.static_pixel_fraction.to_bits(),
+                    "{label}: static_pixel_fraction bits mismatch"
+                );
+                assert_eq!(
+                    a.edge_mad.to_bits(),
+                    b.edge_mad.to_bits(),
+                    "{label}: edge_mad bits mismatch"
+                );
+                assert_eq!(
+                    a.edge_energy.to_bits(),
+                    b.edge_energy.to_bits(),
+                    "{label}: edge_energy bits mismatch"
+                );
+            }
+            (a, b) => panic!("{label}: stop reason mismatch: actual={a:?}, expected={b:?}"),
+        }
+    }
+
+    fn luma_frame_to_colored_rgba(luma: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let v = luma[y * width + x];
+                // Vary R/G/B around v deterministically to exercise full BT.601 integer math
+                // while keeping static rows static across frames.
+                let delta = (((x * 3 + y * 5) % 17) as i16) - 8;
+                let r = (i16::from(v) + delta).clamp(0, 255) as u8;
+                let g = v;
+                let b = (i16::from(v) - delta).clamp(0, 255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        rgba
+    }
+
+    fn run_streaming_and_assert_parity(
+        dims: FrameDims,
+        rgba_frames: &[Vec<u8>],
+        scenario: &str,
+    ) -> (ChromeDetection, Vec<ChromePairMetrics>) {
+        // Batch reference path: rgba_to_luma -> detect_chrome.
+        let batch_lumas: Vec<Vec<u8>> = rgba_frames
+            .iter()
+            .map(|f| rgba_to_luma(f, dims).expect("rgba_to_luma valid"))
+            .collect();
+        let batch_refs: Vec<&[u8]> = batch_lumas.iter().map(Vec::as_slice).collect();
+        let batch_det = detect_chrome(dims, &batch_refs).expect("batch detect_chrome valid");
+
+        // Streaming path: rgba_to_full_roi_luma_into (reusing buffers) ->
+        // compute_chrome_pair_metrics -> detect_chrome_from_pairs.
+        let mut prev_roi = Vec::new();
+        let mut curr_roi = Vec::new();
+        let mut pairs = Vec::with_capacity(rgba_frames.len().saturating_sub(1));
+        let mut prev_ptr_after_alloc: Option<*const u8> = None;
+        let mut curr_ptr_after_alloc: Option<*const u8> = None;
+
+        for (idx, rgba) in rgba_frames.iter().enumerate() {
+            let layout = rgba_to_full_roi_luma_into(rgba, dims, &mut curr_roi)
+                .expect("rgba_to_full_roi_luma_into valid");
+            assert_eq!(
+                curr_roi.len(),
+                (layout.roi_width() as usize) * (dims.height() as usize),
+                "{scenario}: ROI luma length mismatch"
+            );
+
+            if idx == 0 {
+                curr_ptr_after_alloc = Some(curr_roi.as_ptr());
+            } else if idx == 1 {
+                prev_ptr_after_alloc = Some(prev_roi.as_ptr());
+                // After idx == 0 swap, curr_roi was empty and just allocated on idx == 1.
+                assert_eq!(prev_ptr_after_alloc, curr_ptr_after_alloc);
+                curr_ptr_after_alloc = Some(curr_roi.as_ptr());
+            } else {
+                // Once both buffers have been populated, subsequent frames must reuse
+                // their existing heap allocations without reallocating.
+                let expected_ptr = if idx % 2 == 0 {
+                    prev_ptr_after_alloc
+                } else {
+                    curr_ptr_after_alloc
+                };
+                assert_eq!(
+                    Some(curr_roi.as_ptr()),
+                    expected_ptr,
+                    "{scenario}: expected allocation reuse on frame {idx}"
+                );
+            }
+
+            if idx > 0 {
+                let pair = compute_chrome_pair_metrics(
+                    &prev_roi,
+                    &curr_roi,
+                    layout.roi_width(),
+                    dims.height(),
+                )
+                .expect("compute_chrome_pair_metrics valid");
+                assert_eq!(pair.height(), dims.height());
+                pairs.push(pair);
+            }
+            std::mem::swap(&mut prev_roi, &mut curr_roi);
+        }
+
+        let stream_det =
+            detect_chrome_from_pairs(dims.height(), &pairs).expect("detect_chrome_from_pairs valid");
+
+        assert_eq!(stream_det.crop, batch_det.crop, "{scenario}: crop mismatch");
+        assert_eq!(
+            stream_det.moving_pairs, batch_det.moving_pairs,
+            "{scenario}: moving_pairs mismatch"
+        );
+        assert_eq!(
+            stream_det.total_pairs, batch_det.total_pairs,
+            "{scenario}: total_pairs mismatch"
+        );
+        assert_stop_reason_bit_exact(
+            stream_det.top_stop_reason,
+            batch_det.top_stop_reason,
+            &format!("{scenario} top_stop_reason"),
+        );
+        assert_stop_reason_bit_exact(
+            stream_det.bottom_stop_reason,
+            batch_det.bottom_stop_reason,
+            &format!("{scenario} bottom_stop_reason"),
+        );
+
+        (stream_det, pairs)
+    }
+
+    #[test]
+    fn streaming_chrome_pair_metrics_matches_detect_chrome_bit_for_bit_across_widths() {
+        // Test widths including 402 (roi_width = 362, % 4 == 2), 1206 (roi_width = 1086, % 4 == 2),
+        // 160 (roi_width = 144, % 4 == 0), and 1 (roi_width = 1, edge_w == 0).
+        let configs: [(u32, u32, usize, usize); 4] = [
+            (402, 240, 36, 28),
+            (1206, 200, 32, 24),
+            (160, 240, 36, 28),
+            (1, 128, 16, 14),
+        ];
+
+        for (w, h, top_c, bot_c) in configs {
+            let dims = FrameDims::new(w, h).unwrap();
+            let layout = RoiHorizontalLayout::for_width(w).unwrap();
+            if w == 402 {
+                assert_eq!(layout.roi_width(), 362);
+                assert_eq!(layout.roi_width() % 4, 2);
+            }
+            let wu = w as usize;
+            let hu = h as usize;
+            let page = make_textured_page(wu, hu + 400);
+
+            // 1. Opaque top + bottom bars with interleaved stationary pauses.
+            let pause_offsets = [0usize, 0, 0, 35, 70, 70, 105, 140];
+            let opaque_rgba: Vec<Vec<u8>> = pause_offsets
+                .iter()
+                .map(|&sy| {
+                    let luma = render_frame_with_opaque_chrome(&page, wu, hu, sy, top_c, bot_c);
+                    luma_frame_to_colored_rgba(&luma, wu, hu)
+                })
+                .collect();
+            let (det, pairs) = run_streaming_and_assert_parity(
+                dims,
+                &opaque_rgba,
+                &format!("opaque+pauses {w}x{h}"),
+            );
+            assert_eq!(det.total_pairs, pause_offsets.len() - 1);
+            assert_eq!(det.moving_pairs, 4);
+            assert_eq!(det.crop.top(), top_c as u32);
+            assert_eq!(det.crop.bottom(), (hu - bot_c) as u32);
+            // Stationary pairs have central_mad == 0.0; moving pairs exceed threshold.
+            assert_eq!(pairs[0].central_mad(), 0.0);
+            assert_eq!(pairs[1].central_mad(), 0.0);
+            assert!(pairs[2].central_mad() >= PAIR_MOTION_THRESHOLD);
+            assert_eq!(pairs[4].central_mad(), 0.0);
+
+            // 2. 0-px chrome (fullscreen scrolling).
+            let full_rgba: Vec<Vec<u8>> = [0usize, 30, 60, 90, 120]
+                .iter()
+                .map(|&sy| {
+                    let luma = render_frame_with_opaque_chrome(&page, wu, hu, sy, 0, 0);
+                    luma_frame_to_colored_rgba(&luma, wu, hu)
+                })
+                .collect();
+            let (full_det, _) = run_streaming_and_assert_parity(
+                dims,
+                &full_rgba,
+                &format!("zero-chrome {w}x{h}"),
+            );
+            assert_eq!(full_det.crop.top(), 0);
+            assert_eq!(full_det.crop.bottom(), h);
+
+            // 3. Purely static recording (moving_pairs == 0 -> None stop reasons).
+            let static_frame = luma_frame_to_colored_rgba(
+                &render_frame_with_opaque_chrome(&page, wu, hu, 0, top_c, bot_c),
+                wu,
+                hu,
+            );
+            let static_rgba = vec![static_frame.clone(), static_frame.clone(), static_frame];
+            let (static_det, static_pairs) = run_streaming_and_assert_parity(
+                dims,
+                &static_rgba,
+                &format!("all-static {w}x{h}"),
+            );
+            assert_eq!(static_det.moving_pairs, 0);
+            assert_eq!(static_det.top_stop_reason, None);
+            assert_eq!(static_det.bottom_stop_reason, None);
+            assert!(static_pairs.iter().all(|p| p.central_mad() == 0.0));
+
+            // 4. Frosted top and bottom bars (for widths with horizontal edges).
+            if w > 1 {
+                let tints: [u8; 6] = [180, 205, 190, 215, 185, 210];
+                let frosted_rgba: Vec<Vec<u8>> = tints
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &tint)| {
+                        let sy = i * 40;
+                        let mut luma = vec![0u8; wu * hu];
+                        for y in 0..hu {
+                            let dst = &mut luma[y * wu..(y + 1) * wu];
+                            if y < top_c {
+                                for (x, px) in dst.iter_mut().enumerate() {
+                                    if (8..(top_c - 6)).contains(&y) && (x % 8 < 4) {
+                                        *px = tint.saturating_sub(110);
+                                    } else {
+                                        *px = tint;
+                                    }
+                                }
+                            } else if y >= hu - bot_c {
+                                let rel = y - (hu - bot_c);
+                                for (x, px) in dst.iter_mut().enumerate() {
+                                    if (6..(bot_c - 6)).contains(&rel) && (x % 10 < 5) {
+                                        *px = tint.saturating_sub(110);
+                                    } else {
+                                        *px = tint;
+                                    }
+                                }
+                            } else {
+                                let src_y = sy + (y - top_c);
+                                dst.copy_from_slice(&page[src_y * wu..(src_y + 1) * wu]);
+                            }
+                        }
+                        luma_frame_to_colored_rgba(&luma, wu, hu)
+                    })
+                    .collect();
+                let (frosted_det, _) = run_streaming_and_assert_parity(
+                    dims,
+                    &frosted_rgba,
+                    &format!("frosted {w}x{h}"),
+                );
+                assert_eq!(frosted_det.moving_pairs, 5);
+                assert_eq!(frosted_det.crop.top(), top_c as u32);
+                assert_eq!(frosted_det.crop.bottom(), (hu - bot_c) as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_chrome_helpers_fail_fast_without_corrupting_output_buffer() {
+        // 1. rgba_to_full_roi_luma_into validates input length BEFORE mutating `out`.
+        let dims = FrameDims::new(40, 10).unwrap();
+        let expected_bytes = dims.rgba_frame_bytes();
+        let sentinel = vec![0xA5u8, 0x5A, 0x11, 0x22, 0x33];
+        let mut out = sentinel.clone();
+
+        // Too short.
+        let err_short = rgba_to_full_roi_luma_into(&[0u8; 12], dims, &mut out)
+            .expect_err("short rgba buffer must fail fast");
+        assert_eq!(
+            err_short,
+            StitchError::InvalidBufferLength {
+                expected: expected_bytes,
+                actual: 12,
+            }
+        );
+        assert_eq!(out, sentinel, "out buffer must remain untouched on error");
+
+        // Too long.
+        let too_long = vec![0u8; expected_bytes as usize + 4];
+        let err_long = rgba_to_full_roi_luma_into(&too_long, dims, &mut out)
+            .expect_err("oversized rgba buffer must fail fast");
+        assert_eq!(
+            err_long,
+            StitchError::InvalidBufferLength {
+                expected: expected_bytes,
+                actual: expected_bytes + 4,
+            }
+        );
+        assert_eq!(out, sentinel, "out buffer must remain untouched on error");
+
+        // 2. compute_chrome_pair_metrics rejects zero dimensions and mismatched lengths.
+        assert_eq!(
+            compute_chrome_pair_metrics(&[], &[], 0, 64),
+            Err(StitchError::InvalidDimension {
+                width: 0,
+                height: 64
+            })
+        );
+        assert_eq!(
+            compute_chrome_pair_metrics(&[], &[], 32, 0),
+            Err(StitchError::InvalidDimension {
+                width: 32,
+                height: 0
+            })
+        );
+        assert_eq!(
+            compute_chrome_pair_metrics(&[], &[], 0, 0),
+            Err(StitchError::InvalidDimension {
+                width: 0,
+                height: 0
+            })
+        );
+
+        let valid_roi = vec![128u8; 32 * 64];
+        let short_roi = vec![128u8; 32 * 64 - 1];
+        let long_roi = vec![128u8; 32 * 64 + 1];
+        assert_eq!(
+            compute_chrome_pair_metrics(&short_roi, &valid_roi, 32, 64),
+            Err(StitchError::InvalidBufferLength {
+                expected: 32 * 64,
+                actual: 32 * 64 - 1,
+            })
+        );
+        assert_eq!(
+            compute_chrome_pair_metrics(&valid_roi, &long_roi, 32, 64),
+            Err(StitchError::InvalidBufferLength {
+                expected: 32 * 64,
+                actual: 32 * 64 + 1,
+            })
+        );
+
+        // 3. detect_chrome_from_pairs rejects height < MIN_ACTIVE_BAND_PX, empty pairs,
+        //    and mismatched pair heights.
+        assert_eq!(
+            detect_chrome_from_pairs(0, &[]),
+            Err(StitchError::InvalidCropBand {
+                top: 0,
+                bottom: 0,
+                frame_height: 0,
+                min_active_band_px: MIN_ACTIVE_BAND_PX,
+            })
+        );
+        assert_eq!(
+            detect_chrome_from_pairs(MIN_ACTIVE_BAND_PX - 1, &[]),
+            Err(StitchError::InvalidCropBand {
+                top: 0,
+                bottom: MIN_ACTIVE_BAND_PX - 1,
+                frame_height: MIN_ACTIVE_BAND_PX - 1,
+                min_active_band_px: MIN_ACTIVE_BAND_PX,
+            })
+        );
+        assert_eq!(
+            detect_chrome_from_pairs(MIN_ACTIVE_BAND_PX, &[]),
+            Err(StitchError::InsufficientFramesInTrimRange { frame_count: 1 })
+        );
+
+        let pair_h64 = compute_chrome_pair_metrics(&valid_roi, &valid_roi, 32, 64).unwrap();
+        let pair_h80_buf = vec![128u8; 32 * 80];
+        let pair_h80 = compute_chrome_pair_metrics(&pair_h80_buf, &pair_h80_buf, 32, 80).unwrap();
+
+        // Single mismatched pair.
+        let err_mismatch_first = detect_chrome_from_pairs(80, std::slice::from_ref(&pair_h64))
+            .expect_err("mismatched pair height must fail fast");
+        assert!(matches!(err_mismatch_first, StitchError::InvalidConfig(_)));
+        assert_eq!(err_mismatch_first.error_code(), "INVALID_CONFIG");
+
+        // Second pair mismatches expected height.
+        let err_mismatch_second = detect_chrome_from_pairs(64, &[pair_h64, pair_h80])
+            .expect_err("later mismatched pair height must fail fast");
+        assert!(matches!(err_mismatch_second, StitchError::InvalidConfig(_)));
+        assert_eq!(err_mismatch_second.error_code(), "INVALID_CONFIG");
     }
 }
