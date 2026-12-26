@@ -19,6 +19,7 @@ import {
   type ProbePairMetrics,
   type ProbeResultEvent,
   type ProgressEvent,
+  type ReprobeTrimResultEvent,
   type ScalePreset,
   type SeamRecord,
   type StaticBgSummary,
@@ -30,11 +31,13 @@ import {
 import type { OpfsJobManager, SyncAccessHandleLike } from './opfs.ts';
 
 export const MAX_PROBE_SAMPLES = 24;
+export const MAX_REPROBE_SAMPLES = 20;
 export const DEFAULT_PREVIEW_MAX_WIDTH = 480;
 export const DEFAULT_PNG_STEP_ROWS = 256;
 export const BG_MEDIAN_MAX_CANDIDATES = 15;
 export const BG_MEDIAN_MAX_FRAMES = 9;
 const MIN_PROBE_SAMPLE_GAP_SEC = 0.08;
+const MIN_REPROBE_SAMPLE_GAP_SEC = 0.04;
 const PROBE_END_SAFETY_MARGIN_SEC = 0.02;
 
 export function yieldToMacrotask(): Promise<void> {
@@ -147,6 +150,17 @@ export interface WasmProbeV2Result {
   readonly staticBg: StaticBgSummary;
 }
 
+export interface WasmManualTrimProbeResult {
+  readonly cropTop: number;
+  readonly cropBottom: number;
+  readonly frameHeight: number;
+  readonly movingPairs: number;
+  readonly totalPairs: number;
+  readonly chromeTopStopReason: ChromeStopReason | null | undefined;
+  readonly chromeBottomStopReason: ChromeStopReason | null | undefined;
+  readonly staticBg: StaticBgSummary;
+}
+
 export interface CachedStaticBgLuma {
   readonly sourceWidth: number;
   readonly dsWidth: number;
@@ -161,6 +175,7 @@ export interface WasmChromeProbeLike {
   pushFrameRgba(rgba: Uint8Array): void;
   detect(): WasmChromeDetectionResult;
   detectV2(firstTsUs: number, durationUs: number): WasmProbeV2Result;
+  detectForManualTrim(): WasmManualTrimProbeResult;
   exportStaticBgLuma(): CachedStaticBgLuma;
   free(): void;
 }
@@ -611,6 +626,72 @@ export function buildProbeTimestamps(firstTimestampSec: number, durationSec: num
   return deduped.slice(0, MAX_PROBE_SAMPLES);
 }
 
+/**
+ * Generates up to `MAX_REPROBE_SAMPLES` strictly increasing timestamps inside a user's manual
+ * `[startSec .. endSec]` trim window (clamped against `firstTimestampSec` and EOF safety margin).
+ */
+export function buildTrimRangeProbeTimestamps(
+  firstTimestampSec: number,
+  startSec: number,
+  endSec: number,
+  durationSec: number,
+): number[] {
+  if (
+    !Number.isFinite(firstTimestampSec) ||
+    !Number.isFinite(startSec) ||
+    !Number.isFinite(endSec) ||
+    !Number.isFinite(durationSec) ||
+    durationSec <= 0
+  ) {
+    throw new PipelineError(
+      'INVALID_TRIM_RANGE',
+      'reprobe',
+      'Trim range timestamps and duration must be finite positive values',
+    );
+  }
+
+  const safeFirst = Math.max(0, firstTimestampSec);
+  const safeStart = Math.max(startSec, safeFirst);
+  if (safeStart >= endSec) {
+    throw new PipelineError(
+      'INVALID_TRIM_RANGE',
+      'reprobe',
+      `Trim range [${startSec}s..${endSec}s] does not overlap decodable media starting at ${safeFirst}s`,
+    );
+  }
+
+  const safeEnd =
+    endSec >= durationSec - PROBE_END_SAFETY_MARGIN_SEC
+      ? Math.max(safeStart, durationSec - PROBE_END_SAFETY_MARGIN_SEC)
+      : endSec;
+
+  if (safeEnd <= safeStart) {
+    throw new PipelineError(
+      'INVALID_TRIM_RANGE',
+      'reprobe',
+      `Trim range [${startSec}s..${endSec}s] is too narrow to re-probe`,
+    );
+  }
+
+  const span = safeEnd - safeStart;
+  const rawCount = Math.min(
+    MAX_REPROBE_SAMPLES,
+    Math.max(2, Math.floor(span / MIN_REPROBE_SAMPLE_GAP_SEC) + 1),
+  );
+  const deduped: number[] = [safeStart];
+  for (let i = 1; i < rawCount - 1; i++) {
+    const ts = safeStart + (span * i) / (rawCount - 1);
+    const prev = deduped[deduped.length - 1]!;
+    if (ts - prev >= MIN_REPROBE_SAMPLE_GAP_SEC - 1e-9 && ts < safeEnd) {
+      deduped.push(ts);
+    }
+  }
+  if (safeEnd > deduped[deduped.length - 1]!) {
+    deduped.push(safeEnd);
+  }
+  return deduped.slice(0, MAX_REPROBE_SAMPLES);
+}
+
 function buildBgCandidateTimestamps(
   firstTimestampSec: number,
   trimStartSec: number,
@@ -654,18 +735,19 @@ export function validateAndClampTrimRange(
   trimStartSec: number,
   trimEndSec: number,
   durationSec: number,
+  stage: PipelineStage = 'stitch',
 ): { startSec: number; endSec: number } {
   if (!Number.isFinite(trimStartSec) || !Number.isFinite(trimEndSec)) {
     throw new PipelineError(
       'INVALID_TRIM_RANGE',
-      'stitch',
+      stage,
       'Trim start and end timestamps must be finite numbers',
     );
   }
   if (trimStartSec < 0) {
     throw new PipelineError(
       'INVALID_TRIM_RANGE',
-      'stitch',
+      stage,
       `Trim start (${trimStartSec}s) cannot be negative`,
     );
   }
@@ -677,7 +759,7 @@ export function validateAndClampTrimRange(
   if (endSec > durationSec || trimStartSec >= endSec) {
     throw new PipelineError(
       'INVALID_TRIM_RANGE',
-      'stitch',
+      stage,
       `Invalid trim range [${trimStartSec}s..${trimEndSec}s] for duration ${durationSec}s`,
     );
   }
@@ -838,6 +920,7 @@ export class StitchPipeline {
         width: this.decoder.width,
         height: this.decoder.height,
         durationSec: this.decoder.durationSec,
+        firstTimestampSec: Math.max(0, this.decoder.firstTimestampSec),
         autoCropTop: det.cropTop,
         autoCropBottom: det.cropBottom,
         movingPairs: det.movingPairs,
@@ -860,6 +943,108 @@ export class StitchPipeline {
         decoder.dispose();
       }
       throw normalizePipelineError(err, 'probe', 'DECODE_ERROR');
+    }
+  }
+
+  async reprobeTrimRange(
+    requestId: number,
+    trimStartSec: number,
+    trimEndSec: number,
+    isCancelled: () => boolean,
+  ): Promise<ReprobeTrimResultEvent> {
+    this.assertNotDisposed('reprobe');
+    if (this.decoder === null) {
+      throw new PipelineError(
+        'UNSUPPORTED_MEDIA',
+        'reprobe',
+        'No open video decoder is available for trim-range re-probing',
+      );
+    }
+
+    const decoder = this.decoder;
+    const { startSec, endSec } = validateAndClampTrimRange(
+      trimStartSec,
+      trimEndSec,
+      decoder.durationSec,
+      'reprobe',
+    );
+    const timestamps = buildTrimRangeProbeTimestamps(
+      decoder.firstTimestampSec,
+      startSec,
+      endSec,
+      decoder.durationSec,
+    );
+
+    if (isCancelled()) {
+      throw new PipelineError('CANCELLED', 'reprobe', 'Trim re-probe cancelled');
+    }
+
+    const firstTsUs = toSafeMicrosecondTimestamp(Math.max(0, decoder.firstTimestampSec));
+    const durationUs = Math.max(
+      firstTsUs + 1,
+      toSafeMicrosecondTimestamp(decoder.durationSec),
+    );
+
+    const chromeProbe = this.wasm.createChromeProbe(decoder.width, decoder.height);
+    try {
+      let lastSampleTsUs = firstTsUs;
+      const sampleCount = await decoder.probeSamples(
+        timestamps,
+        (rgba, _idx, timestampSec) => {
+          const clampedTsUs = Math.max(
+            firstTsUs,
+            Math.min(durationUs, toSafeMicrosecondTimestamp(timestampSec)),
+          );
+          const sampleTsUs = Math.max(lastSampleTsUs, clampedTsUs);
+          lastSampleTsUs = sampleTsUs;
+          chromeProbe.pushFrameRgbaAt(rgba, sampleTsUs);
+        },
+        isCancelled,
+      );
+
+      if (isCancelled()) {
+        throw new PipelineError('CANCELLED', 'reprobe', 'Trim re-probe cancelled');
+      }
+      if (sampleCount < 2) {
+        throw new PipelineError(
+          'INSUFFICIENT_FRAMES_IN_TRIM_RANGE',
+          'reprobe',
+          `Selected trim range yielded only ${sampleCount} decodable frame(s); at least 2 are required`,
+        );
+      }
+
+      const det = chromeProbe.detectForManualTrim();
+      if (isCancelled()) {
+        throw new PipelineError('CANCELLED', 'reprobe', 'Trim re-probe cancelled');
+      }
+
+      if (det.movingPairs > 0) {
+        this.cachedStaticBg = chromeProbe.exportStaticBgLuma();
+      }
+
+      return {
+        type: 'reprobeTrimResult',
+        requestId,
+        trimStartSec: startSec,
+        trimEndSec: endSec,
+        autoCropTop: det.cropTop,
+        autoCropBottom: det.cropBottom,
+        movingPairs: det.movingPairs,
+        totalPairs: det.totalPairs,
+        chromeTopStopReason: det.chromeTopStopReason ?? null,
+        chromeBottomStopReason: det.chromeBottomStopReason ?? null,
+        staticBackground: det.staticBg,
+      };
+    } catch (err) {
+      if (err instanceof PipelineError) {
+        if (err.stage !== 'reprobe') {
+          throw new PipelineError(err.code, 'reprobe', err.message, { cause: err });
+        }
+        throw err;
+      }
+      throw normalizePipelineError(err, 'reprobe', 'DECODE_ERROR');
+    } finally {
+      chromeProbe.free();
     }
   }
 
@@ -1414,7 +1599,9 @@ export class StitchPipeline {
     }
   }
 
-  private assertNotDisposed(stage: 'probe' | 'preview' | 'stitch' | 'encode' | 'tile'): void {
+  private assertNotDisposed(
+    stage: 'probe' | 'reprobe' | 'preview' | 'stitch' | 'encode' | 'tile',
+  ): void {
     if (this.disposed) {
       throw new PipelineError('STORAGE_UNAVAILABLE', stage, 'StitchPipeline has been disposed');
     }

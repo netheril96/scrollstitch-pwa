@@ -50,6 +50,7 @@ export function isErrorCode(value: unknown): value is ErrorCode {
 export type PipelineStage =
   | 'init'
   | 'probe'
+  | 'reprobe'
   | 'preview'
   | 'stitch'
   | 'encode'
@@ -170,6 +171,12 @@ export interface StitchRequest {
 export type WorkerRequest =
   | { readonly type: 'init' }
   | { readonly type: 'probe'; readonly file: File }
+  | {
+      readonly type: 'reprobeTrimRange';
+      readonly requestId: number;
+      readonly trimStartSec: number;
+      readonly trimEndSec: number;
+    }
   | { readonly type: 'previewTrimFrame'; readonly timestampSec: number }
   | StitchRequest
   | {
@@ -193,6 +200,7 @@ export interface ProbeResultEvent {
   readonly width: number;
   readonly height: number;
   readonly durationSec: number;
+  readonly firstTimestampSec: number;
   readonly autoCropTop: number;
   readonly autoCropBottom: number;
   readonly movingPairs: number;
@@ -208,6 +216,20 @@ export interface ProbeResultEvent {
   readonly previewRgba: Uint8Array;
   readonly previewWidth: number;
   readonly previewHeight: number;
+}
+
+export interface ReprobeTrimResultEvent {
+  readonly type: 'reprobeTrimResult';
+  readonly requestId: number;
+  readonly trimStartSec: number;
+  readonly trimEndSec: number;
+  readonly autoCropTop: number;
+  readonly autoCropBottom: number;
+  readonly movingPairs: number;
+  readonly totalPairs: number;
+  readonly chromeTopStopReason: ChromeStopReason | null;
+  readonly chromeBottomStopReason: ChromeStopReason | null;
+  readonly staticBackground: StaticBgSummary;
 }
 
 export interface TrimFramePreviewEvent {
@@ -270,11 +292,13 @@ export interface WorkerErrorEvent {
   readonly code: ErrorCode;
   readonly message: string;
   readonly stage: PipelineStage;
+  readonly requestId?: number;
 }
 
 export type WorkerEvent =
   | { readonly type: 'ready' }
   | ProbeResultEvent
+  | ReprobeTrimResultEvent
   | TrimFramePreviewEvent
   | ProgressEvent
   | StitchCompleteEvent

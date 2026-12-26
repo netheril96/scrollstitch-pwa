@@ -5,6 +5,7 @@ import {
   type EncodeCompleteEvent,
   type PreviewTileEvent,
   type ProbeResultEvent,
+  type ReprobeTrimResultEvent,
   type StitchCompleteEvent,
   type WorkerEvent,
 } from '../../web/src/protocol.ts';
@@ -93,6 +94,7 @@ function makeFakePipeline(overrides: Partial<WorkerPipelineLike> = {}): WorkerPi
       width: 120,
       height: 240,
       durationSec: 1.5,
+      firstTimestampSec: 0,
       autoCropTop: 32,
       autoCropBottom: 216,
       movingPairs: 5,
@@ -113,6 +115,28 @@ function makeFakePipeline(overrides: Partial<WorkerPipelineLike> = {}): WorkerPi
       previewRgba: new Uint8Array([1, 2, 3, 255]),
       previewWidth: 1,
       previewHeight: 1,
+    }),
+    reprobeTrimRange: async (
+      requestId: number,
+      trimStartSec: number,
+      trimEndSec: number,
+    ): Promise<ReprobeTrimResultEvent> => ({
+      type: 'reprobeTrimResult',
+      requestId,
+      trimStartSec,
+      trimEndSec,
+      autoCropTop: 32,
+      autoCropBottom: 216,
+      movingPairs: 4,
+      totalPairs: 5,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
     }),
     previewTrimFrame: async (timestampSec: number): Promise<PreviewFrame> => ({
       rgba: new Uint8Array([10, 20, 30, 255]),
@@ -513,5 +537,171 @@ describe('WorkerCoordinator', () => {
       (ev): ev is StitchCompleteEvent => ev.type === 'stitchComplete',
     );
     expect(stitchCompletes.map((e) => e.backgroundMode)).toEqual(['crossfade', 'mirror', 'solid']);
+  });
+
+  it('supersedes stale reprobeTrimRange requests without dropping interleaved previewTrimFrame, and tags reprobe errors with requestId', async () => {
+    const events: WorkerEvent[] = [];
+    const reprobe1Started = createDeferred<void>();
+    const reprobe1Gate = createDeferred<void>();
+    const startedReprobeIds: number[] = [];
+    const previewTimestamps: number[] = [];
+
+    const fakePipeline = makeFakePipeline({
+      reprobeTrimRange: async (requestId, trimStartSec, trimEndSec, isCancelled) => {
+        startedReprobeIds.push(requestId);
+        if (requestId === 1) {
+          reprobe1Started.resolve();
+          await reprobe1Gate.promise;
+          if (isCancelled()) {
+            throw new PipelineError('CANCELLED', 'reprobe', 'superseded');
+          }
+        }
+        if (requestId === 4) {
+          throw new PipelineError('INVALID_TRIM_RANGE', 'reprobe', 'bad range');
+        }
+        return {
+          type: 'reprobeTrimResult',
+          requestId,
+          trimStartSec,
+          trimEndSec,
+          autoCropTop: 40,
+          autoCropBottom: 210,
+          movingPairs: 5,
+          totalPairs: 6,
+          chromeTopStopReason: null,
+          chromeBottomStopReason: null,
+          staticBackground: {
+            detected: false,
+            coverageFraction: 0,
+            bgSpatialStd: 0,
+            foregroundFraction: 1,
+          },
+        };
+      },
+      previewTrimFrame: async (timestampSec) => {
+        previewTimestamps.push(timestampSec);
+        return {
+          rgba: new Uint8Array([1, 2, 3, 255]),
+          width: 1,
+          height: 1,
+          timestampSec,
+        };
+      },
+    });
+
+    const coordinator = new WorkerCoordinator({
+      initPipeline: async () => fakePipeline,
+      postMessage: (ev) => events.push(ev),
+    });
+
+    coordinator.handleMessage({ type: 'init' });
+    await coordinator.whenIdle();
+    events.length = 0;
+
+    // 1. Start reprobe #1, interleave previewTrimFrame(0.5), then supersede with #2 and #3.
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 1,
+      trimStartSec: 0.1,
+      trimEndSec: 1.4,
+    });
+    await reprobe1Started.promise;
+
+    coordinator.handleMessage({ type: 'previewTrimFrame', timestampSec: 0.5 });
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 2,
+      trimStartSec: 0.2,
+      trimEndSec: 1.4,
+    });
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 3,
+      trimStartSec: 0.3,
+      trimEndSec: 1.4,
+    });
+
+    reprobe1Gate.resolve();
+    await coordinator.whenIdle();
+
+    // #1 was cancelled in-flight, #2 was skipped entirely, previewTrimFrame ran, and only #3 emitted a result!
+    expect(startedReprobeIds).toEqual([1, 3]);
+    expect(previewTimestamps).toEqual([0.5]);
+    expect(events.map((e) => e.type)).toEqual(['trimFramePreview', 'reprobeTrimResult']);
+    expect(events[1]).toMatchObject({
+      type: 'reprobeTrimResult',
+      requestId: 3,
+      trimStartSec: 0.3,
+      trimEndSec: 1.4,
+      autoCropTop: 40,
+      autoCropBottom: 210,
+    });
+
+    // 2. Non-CANCELLED reprobe error emits stage: 'reprobe' with exact requestId.
+    events.length = 0;
+    coordinator.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 4,
+      trimStartSec: 0.5,
+      trimEndSec: 1.2,
+    });
+    await coordinator.whenIdle();
+    expect(events).toEqual([
+      {
+        type: 'error',
+        code: 'INVALID_TRIM_RANGE',
+        message: 'bad range',
+        stage: 'reprobe',
+        requestId: 4,
+      },
+    ]);
+
+    // 3. Explicit cancel while a reprobe is in-flight emits cancelled and suppresses stale result.
+    events.length = 0;
+    const cancelReprobeStarted = createDeferred<void>();
+    const cancelReprobeGate = createDeferred<void>();
+    const cancelPipeline = makeFakePipeline({
+      reprobeTrimRange: async (requestId, trimStartSec, trimEndSec) => {
+        cancelReprobeStarted.resolve();
+        await cancelReprobeGate.promise;
+        return {
+          type: 'reprobeTrimResult',
+          requestId,
+          trimStartSec,
+          trimEndSec,
+          autoCropTop: 32,
+          autoCropBottom: 216,
+          movingPairs: 3,
+          totalPairs: 4,
+          chromeTopStopReason: null,
+          chromeBottomStopReason: null,
+          staticBackground: {
+            detected: false,
+            coverageFraction: 0,
+            bgSpatialStd: 0,
+            foregroundFraction: 1,
+          },
+        };
+      },
+    });
+    const cancelCoord = new WorkerCoordinator({
+      initPipeline: async () => cancelPipeline,
+      postMessage: (ev) => events.push(ev),
+    });
+    cancelCoord.handleMessage({ type: 'init' });
+    await cancelCoord.whenIdle();
+    events.length = 0;
+
+    cancelCoord.handleMessage({
+      type: 'reprobeTrimRange',
+      requestId: 10,
+      trimStartSec: 0.1,
+      trimEndSec: 1.2,
+    });
+    await cancelReprobeStarted.promise;
+    cancelCoord.handleMessage({ type: 'cancel' });
+    cancelReprobeGate.resolve();
+    await cancelCoord.whenIdle();
+    expect(events).toEqual([{ type: 'cancelled' }]);
   });
 });

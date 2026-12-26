@@ -1,13 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { buildDiagnosticBundle } from '../../web/src/debug.ts';
 import {
   ERROR_CODES,
   type EncodeCompleteEvent,
   type FrameTraceSample,
   type ProbeResultEvent,
+  type ReprobeTrimResultEvent,
   type SeamRecord,
   type StitchCompleteEvent,
   type WorkerEvent,
@@ -682,6 +684,7 @@ function makeProbeEvent(): ProbeResultEvent {
     width: 120,
     height: 240,
     durationSec: 2.0,
+    firstTimestampSec: 0,
     autoCropTop: 32,
     autoCropBottom: 216,
     movingPairs: 5,
@@ -1312,6 +1315,633 @@ describe('UiSessionController headless state & race tests', () => {
     expect(cancelSnap.view).toBe('review');
     expect(cancelSnap.activeOp).toBe('idle');
     expect(cancelSnap.stitchResult).toBeNull();
+  });
+
+  it('manages Preference B live trim reprobe lifecycle, stale requestId filtering, reprobe errors, startStitch cancellation, stationary guardrail, and DiagnosticBundle parity', async () => {
+    const workers: FakeWorker[] = [];
+    const reprobeCallbacks: ReprobeTrimResultEvent[] = [];
+
+    const controller = new UiSessionController({
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+      loadOutputFile: async (_jobId, _fn, name, mime) =>
+        new File([new Uint8Array([1, 2, 3])], name, { type: mime }),
+      callbacks: {
+        onTrimReprobeResult: (ev) => {
+          reprobeCallbacks.push(ev);
+        },
+      },
+    });
+
+    controller.startProbe(new File([new Uint8Array([1])], 'reprobe.mov'));
+    const w = workers[0]!;
+    w.emit({ type: 'ready' });
+    w.emit({
+      ...makeProbeEvent(),
+      durationSec: 4.0,
+      firstTimestampSec: 0.4,
+      autoTrimStartSec: 0.8,
+      autoTrimEndSec: 3.4,
+      trimStartReason: 'borderChange',
+      trimEndReason: 'globalDimming',
+    });
+
+    expect(controller.getSnapshot().view).toBe('review');
+    expect(controller.getSnapshot().isReprobing).toBe(false);
+
+    // 1. Trigger two rapid reprobes (id1 -> id2); stale result #1 must be dropped.
+    w.posted.length = 0;
+    controller.requestTrimReprobe(0.6, 3.0);
+    controller.requestTrimReprobe(1.0, 3.2);
+    expect(controller.getSnapshot().isReprobing).toBe(true);
+    expect(w.posted).toHaveLength(2);
+    const req1 = w.posted[0]!;
+    const req2 = w.posted[1]!;
+    expect(req1.type).toBe('reprobeTrimRange');
+    expect(req2.type).toBe('reprobeTrimRange');
+    if (req1.type !== 'reprobeTrimRange' || req2.type !== 'reprobeTrimRange') {
+      throw new Error('expected reprobeTrimRange requests');
+    }
+    const id1 = req1.requestId;
+    const id2 = req2.requestId;
+    expect(id2).toBeGreaterThan(id1);
+    expect(req1).toEqual({
+      type: 'reprobeTrimRange',
+      requestId: id1,
+      trimStartSec: 0.6,
+      trimEndSec: 3.0,
+    });
+    expect(req2).toEqual({
+      type: 'reprobeTrimRange',
+      requestId: id2,
+      trimStartSec: 1.0,
+      trimEndSec: 3.2,
+    });
+
+    // Stale result #1 dropped -> isReprobing remains true, probeResult unchanged.
+    w.emit({
+      type: 'reprobeTrimResult',
+      requestId: id1,
+      trimStartSec: 0.6,
+      trimEndSec: 3.0,
+      autoCropTop: 99,
+      autoCropBottom: 190,
+      movingPairs: 3,
+      totalPairs: 4,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
+    });
+    expect(controller.getSnapshot().isReprobing).toBe(true);
+    expect(controller.getSnapshot().probeResult?.autoCropTop).toBe(32);
+    expect(reprobeCallbacks).toHaveLength(0);
+
+    // Matching result #2 (movingPairs > 0) updates probeResult (preserving autoTrim bounds) & DiagnosticBundle parity!
+    const topStop = {
+      y: 44,
+      pixelMad: 18.5,
+      staticPixelFraction: 0.25,
+      edgeMad: 12.1,
+      edgeEnergy: 30.2,
+    };
+    const botStop = {
+      y: 204,
+      pixelMad: 22.0,
+      staticPixelFraction: 0.2,
+      edgeMad: 14.0,
+      edgeEnergy: 28.0,
+    };
+    const updatedStaticBg = {
+      detected: true,
+      coverageFraction: 0.58,
+      bgSpatialStd: 19.2,
+      foregroundFraction: 0.42,
+    };
+    w.emit({
+      type: 'reprobeTrimResult',
+      requestId: id2,
+      trimStartSec: 1.0,
+      trimEndSec: 3.2,
+      autoCropTop: 44,
+      autoCropBottom: 204,
+      movingPairs: 9,
+      totalPairs: 12,
+      chromeTopStopReason: topStop,
+      chromeBottomStopReason: botStop,
+      staticBackground: updatedStaticBg,
+    });
+
+    const snap2 = controller.getSnapshot();
+    expect(snap2.isReprobing).toBe(false);
+    expect(reprobeCallbacks).toHaveLength(1);
+    expect(snap2.probeResult?.autoCropTop).toBe(44);
+    expect(snap2.probeResult?.autoCropBottom).toBe(204);
+    expect(snap2.probeResult?.movingPairs).toBe(9);
+    expect(snap2.probeResult?.totalPairs).toBe(12);
+    expect(snap2.probeResult?.chromeTopStopReason).toEqual(topStop);
+    expect(snap2.probeResult?.chromeBottomStopReason).toEqual(botStop);
+    expect(snap2.probeResult?.staticBackground).toEqual(updatedStaticBg);
+    // Original autoTrimStartSec/autoTrimEndSec preserved for "Reset Auto"!
+    expect(snap2.probeResult?.autoTrimStartSec).toBe(0.8);
+    expect(snap2.probeResult?.autoTrimEndSec).toBe(3.4);
+
+    // 2. Stationary reprobe result (#3, movingPairs === 0) clears isReprobing, preserves prior probeResult, notifies callback.
+    w.posted.length = 0;
+    controller.requestTrimReprobe(3.2, 3.6);
+    const id3 = (w.posted[0] as { readonly requestId: number }).requestId;
+    w.emit({
+      type: 'reprobeTrimResult',
+      requestId: id3,
+      trimStartSec: 3.2,
+      trimEndSec: 3.6,
+      autoCropTop: 0,
+      autoCropBottom: 240,
+      movingPairs: 0,
+      totalPairs: 5,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 0,
+      },
+    });
+    const snap3 = controller.getSnapshot();
+    expect(snap3.isReprobing).toBe(false);
+    expect(reprobeCallbacks).toHaveLength(2);
+    expect(snap3.probeResult?.autoCropTop).toBe(44);
+    expect(snap3.probeResult?.autoCropBottom).toBe(204);
+    expect(snap3.probeResult?.movingPairs).toBe(9);
+    expect(snap3.probeResult?.staticBackground).toEqual(updatedStaticBg);
+
+    // 3. Reprobe error: stale requestId ignored, matching requestId clears isReprobing and surfaces error in review view.
+    w.posted.length = 0;
+    controller.requestTrimReprobe(1.2, 2.8);
+    const id4 = (w.posted[0] as { readonly requestId: number }).requestId;
+    w.emit({
+      type: 'error',
+      code: 'INVALID_TRIM_RANGE',
+      message: 'stale error',
+      stage: 'reprobe',
+      requestId: id3,
+    });
+    expect(controller.getSnapshot().isReprobing).toBe(true);
+    expect(controller.getSnapshot().errorMessage).toBeNull();
+
+    w.emit({
+      type: 'error',
+      code: 'INSUFFICIENT_FRAMES_IN_TRIM_RANGE',
+      message: 'only 1 frame',
+      stage: 'reprobe',
+      requestId: id4,
+    });
+    expect(controller.getSnapshot().view).toBe('review');
+    expect(controller.getSnapshot().isReprobing).toBe(false);
+    expect(controller.getSnapshot().errorMessage).toContain('only 1 frame');
+
+    // 4. Starting stitch while reprobe #5 is in-flight sends cancel before stitch, ignores late reprobe events,
+    //    and yields updated DiagnosticBundle parity!
+    w.posted.length = 0;
+    controller.requestTrimReprobe(1.0, 3.2);
+    const id5 = (w.posted[0] as { readonly requestId: number }).requestId;
+    expect(controller.getSnapshot().isReprobing).toBe(true);
+    w.posted.length = 0;
+
+    controller.startStitch({ cropTop: 44, cropBottom: 204, trimStartSec: 1.0, trimEndSec: 3.2 });
+    expect(w.posted.map((r) => r.type)).toEqual(['cancel', 'stitch']);
+    expect(controller.getSnapshot().isReprobing).toBe(false);
+    expect(controller.getSnapshot().view).toBe('busy');
+
+    // Late stale reprobe #5 result & error must be completely ignored!
+    w.emit({
+      type: 'reprobeTrimResult',
+      requestId: id5,
+      trimStartSec: 1.0,
+      trimEndSec: 3.2,
+      autoCropTop: 10,
+      autoCropBottom: 230,
+      movingPairs: 2,
+      totalPairs: 2,
+      chromeTopStopReason: null,
+      chromeBottomStopReason: null,
+      staticBackground: {
+        detected: false,
+        coverageFraction: 0,
+        bgSpatialStd: 0,
+        foregroundFraction: 1,
+      },
+    });
+    w.emit({
+      type: 'error',
+      code: 'DECODE_ERROR',
+      message: 'late reprobe error',
+      stage: 'reprobe',
+      requestId: id5,
+    });
+    w.emit({ type: 'cancelled' });
+    expect(controller.getSnapshot().view).toBe('busy');
+    expect(controller.getSnapshot().errorMessage).toBeNull();
+
+    const stitchEv = { ...makeStitchEvent(120, 440), staticBackground: updatedStaticBg };
+    w.emit(stitchEv);
+    w.emit(makeEncodeEvent(1, 'image/png', 120, 440));
+    await flushMicrotasks();
+
+    const finalSnap = controller.getSnapshot();
+    expect(finalSnap.view).toBe('result');
+    const bundle = buildDiagnosticBundle({
+      appVersion: '0.1.0',
+      source: {
+        width: finalSnap.probeResult!.width,
+        height: finalSnap.probeResult!.height,
+        durationSec: finalSnap.probeResult!.durationSec,
+        autoCropTop: finalSnap.probeResult!.autoCropTop,
+        autoCropBottom: finalSnap.probeResult!.autoCropBottom,
+        movingPairs: finalSnap.probeResult!.movingPairs,
+        totalPairs: finalSnap.probeResult!.totalPairs,
+      },
+      probe: {
+        autoTrimStartSec: finalSnap.probeResult!.autoTrimStartSec,
+        autoTrimEndSec: finalSnap.probeResult!.autoTrimEndSec,
+        trimStartReason: finalSnap.probeResult!.trimStartReason,
+        trimEndReason: finalSnap.probeResult!.trimEndReason,
+        chromeTopStopReason: finalSnap.probeResult!.chromeTopStopReason,
+        chromeBottomStopReason: finalSnap.probeResult!.chromeBottomStopReason,
+        pairs: finalSnap.probeResult!.probePairs,
+      },
+      staticBackground: {
+        ...finalSnap.stitchResult!.staticBackground,
+        mode: finalSnap.stitchResult!.backgroundMode,
+      },
+      includeFilename: false,
+      settings: {
+        cropTop: finalSnap.lastCropTrim!.cropTop,
+        cropBottom: finalSnap.lastCropTrim!.cropBottom,
+        trimStartSec: finalSnap.lastCropTrim!.trimStartSec,
+        trimEndSec: finalSnap.lastCropTrim!.trimEndSec,
+        exportFormat: finalSnap.exportFormat,
+        jpegQuality: finalSnap.jpegQuality,
+        scalePreset: finalSnap.scalePreset,
+        backgroundMode: finalSnap.stitchResult!.backgroundMode,
+      },
+      output: {
+        stitchedWidth: finalSnap.stitchResult!.stitchedWidth,
+        stitchedHeight: finalSnap.stitchResult!.stitchedHeight,
+        encodedWidth: finalSnap.encodeResult!.width,
+        encodedHeight: finalSnap.encodeResult!.height,
+        mimeType: finalSnap.encodeResult!.mimeType,
+        bytesWritten: finalSnap.encodeResult!.bytesWritten,
+      },
+      timingsMs: {
+        probeMs: finalSnap.stitchResult!.probeMs,
+        stitchMs: finalSnap.stitchResult!.stitchMs,
+        encodeMs: finalSnap.encodeResult!.encodeMs,
+        stitchBreakdown: finalSnap.stitchResult!.stitchBreakdown,
+      },
+      storage: {
+        opfsStripBytes: finalSnap.stitchResult!.opfsStripBytes,
+        opfsOutputBytes: finalSnap.encodeResult!.opfsOutputBytes,
+        wasmMemoryBytes: finalSnap.encodeResult!.wasmMemoryBytes,
+      },
+      stats: finalSnap.stitchResult!.stats,
+      seams: finalSnap.stitchResult!.seams,
+      trace: finalSnap.stitchResult!.trace,
+    });
+    expect(bundle.source.autoCropTop).toBe(44);
+    expect(bundle.source.autoCropBottom).toBe(204);
+    expect(bundle.source.movingPairs).toBe(9);
+    expect(bundle.source.totalPairs).toBe(12);
+    expect(bundle.probe.chromeTopStopReason).toEqual(topStop);
+    expect(bundle.probe.chromeBottomStopReason).toEqual(botStop);
+  });
+
+  it('exercises CropEditor Preference B snapping, firstTimestampSec anchoring, Reset Full Video, stationary guardrail, and timer cleanup', async () => {
+    interface FakeEditorEl {
+      readonly tagName: string;
+      className: string;
+      readonly dataset: Record<string, string>;
+      readonly style: Record<string, string>;
+      readonly classList: {
+        add: (...names: string[]) => void;
+        remove: (...names: string[]) => void;
+        toggle: (name: string, force?: boolean) => boolean;
+        contains: (name: string) => boolean;
+      };
+      type: string;
+      min: string;
+      max: string;
+      step: string;
+      value: string;
+      width: number;
+      height: number;
+      textContent: string;
+      readonly children: FakeEditorEl[];
+      append: (...nodes: FakeEditorEl[]) => void;
+      addEventListener: (ev: string, fn: () => void) => void;
+      dispatch: (ev: string) => void;
+      getContext: () => null;
+    }
+
+    const allCreated: FakeEditorEl[] = [];
+    const createFakeEditorEl = (tag: string): FakeEditorEl => {
+      const classes = new Set<string>();
+      const listeners = new Map<string, Array<() => void>>();
+      const children: FakeEditorEl[] = [];
+      let text = '';
+      const el: FakeEditorEl = {
+        tagName: tag.toUpperCase(),
+        get className() {
+          return Array.from(classes).join(' ');
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const part of v.split(/\s+/u)) {
+            if (part) classes.add(part);
+          }
+        },
+        dataset: {},
+        style: {},
+        classList: {
+          add: (...names: string[]) => {
+            for (const n of names) classes.add(n);
+          },
+          remove: (...names: string[]) => {
+            for (const n of names) classes.delete(n);
+          },
+          toggle: (name: string, force?: boolean) => {
+            const shouldHave = force !== undefined ? force : !classes.has(name);
+            if (shouldHave) {
+              classes.add(name);
+            } else {
+              classes.delete(name);
+            }
+            return shouldHave;
+          },
+          contains: (name: string) => classes.has(name),
+        },
+        type: '',
+        min: '',
+        max: '',
+        step: '',
+        value: '',
+        width: 0,
+        height: 0,
+        get textContent() {
+          return text;
+        },
+        set textContent(v: string) {
+          text = v;
+        },
+        children,
+        append: (...nodes: FakeEditorEl[]) => {
+          children.push(...nodes);
+        },
+        addEventListener: (ev: string, fn: () => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        dispatch: (ev: string) => {
+          for (const fn of listeners.get(ev) ?? []) {
+            fn();
+          }
+        },
+        getContext: () => null,
+      };
+      allCreated.push(el);
+      return el;
+    };
+
+    const findByTestId = (id: string): FakeEditorEl => {
+      const found = allCreated.find((e) => e.dataset.testid === id);
+      expect(found, `expected element with data-testid="${id}"`).toBeDefined();
+      return found!;
+    };
+
+    // Hoist dynamic import before stubbing document so the global-stub window is strictly synchronous.
+    const cropEditorModulePath = '../../web/src/ui/crop-editor.ts';
+    const mod = (await import(cropEditorModulePath)) as {
+      CropEditor: new (callbacks: {
+        readonly onRequestTrimPreview: (timestampSec: number) => void;
+        readonly onRequestTrimReprobe?: (trimStartSec: number, trimEndSec: number) => void;
+      }) => {
+        setSource: (source: ProbeResultEvent) => void;
+        setReprobing: (reprobing: boolean) => void;
+        applyReprobeResult: (event: ReprobeTrimResultEvent) => void;
+        clearPendingTimers: () => void;
+        getValues: () => {
+          readonly cropTop: number;
+          readonly cropBottom: number;
+          readonly trimStartSec: number;
+          readonly trimEndSec: number;
+        };
+        clear: () => void;
+      };
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const hadDocument = Object.prototype.hasOwnProperty.call(g, 'document');
+    const prevDocument = g.document;
+
+    vi.useFakeTimers();
+    g.document = {
+      createElement: (tag: string) => createFakeEditorEl(tag),
+    };
+
+    try {
+      const previewCalls: number[] = [];
+      const reprobeCalls: Array<{ readonly start: number; readonly end: number }> = [];
+      const editor = new mod.CropEditor({
+        onRequestTrimPreview: (ts) => previewCalls.push(ts),
+        onRequestTrimReprobe: (start, end) => reprobeCalls.push({ start, end }),
+      });
+
+      const initialSource: ProbeResultEvent = {
+        ...makeProbeEvent(),
+        durationSec: 4.0,
+        firstTimestampSec: 0.4,
+        autoCropTop: 32,
+        autoCropBottom: 216,
+        autoTrimStartSec: 0.8,
+        autoTrimEndSec: 3.4,
+        trimStartReason: 'borderChange',
+        trimEndReason: 'globalDimming',
+      };
+      editor.setSource(initialSource);
+
+      const trimStartInput = findByTestId('trim-start-input');
+      const trimEndInput = findByTestId('trim-end-input');
+      const reprobeStatusEl = findByTestId('reprobe-status');
+      const stationaryNoteEl = findByTestId('reprobe-stationary-note');
+      const resetFullBtn = findByTestId('reset-full-video-btn');
+      const resetAutoBtn = findByTestId('reset-auto-btn');
+
+      // 1. Sliders anchored at firstTimestampSec = 0.4 (never hardcoded 0!).
+      expect(trimStartInput.min).toBe('0.4');
+      expect(trimEndInput.min).toBe('0.4');
+
+      // Attempting to drag trimStart below firstTimestampSec clamps cleanly to 0.4.
+      trimStartInput.value = '0.1';
+      trimStartInput.dispatch('input');
+      expect(editor.getValues().trimStartSec).toBeCloseTo(0.4, 6);
+      expect(trimStartInput.value).toBe('0.4');
+
+      // 2. Debounced preview (120ms) and reprobe (350ms) fire on schedule.
+      expect(previewCalls).toEqual([]);
+      expect(reprobeCalls).toEqual([]);
+      vi.advanceTimersByTime(120);
+      expect(previewCalls).toEqual([0.4]);
+      expect(reprobeCalls).toEqual([]);
+      vi.advanceTimersByTime(230);
+      expect(reprobeCalls).toEqual([{ start: 0.4, end: 3.4 }]);
+
+      // 3. clearPendingTimers cancels pending preview & reprobe timers (e.g., on "Stitch Now").
+      previewCalls.length = 0;
+      reprobeCalls.length = 0;
+      trimEndInput.value = '3.0';
+      trimEndInput.dispatch('input');
+      editor.clearPendingTimers();
+      vi.advanceTimersByTime(1000);
+      expect(previewCalls).toEqual([]);
+      expect(reprobeCalls).toEqual([]);
+
+      // 4. setReprobing toggles status pill visibility.
+      expect(reprobeStatusEl.classList.contains('hidden')).toBe(true);
+      editor.setReprobing(true);
+      expect(reprobeStatusEl.classList.contains('hidden')).toBe(false);
+      expect(reprobeStatusEl.textContent).toBe('Recalculating crop…');
+      editor.setReprobing(false);
+      expect(reprobeStatusEl.classList.contains('hidden')).toBe(true);
+
+      // 5. applyReprobeResult (movingPairs > 0) snaps crop sliders (Preference B) without mutating initialSource!
+      editor.applyReprobeResult({
+        type: 'reprobeTrimResult',
+        requestId: 1,
+        trimStartSec: 0.4,
+        trimEndSec: 3.0,
+        autoCropTop: 48,
+        autoCropBottom: 200,
+        movingPairs: 7,
+        totalPairs: 10,
+        chromeTopStopReason: null,
+        chromeBottomStopReason: null,
+        staticBackground: {
+          detected: true,
+          coverageFraction: 0.65,
+          bgSpatialStd: 21.0,
+          foregroundFraction: 0.35,
+        },
+      });
+      expect(editor.getValues().cropTop).toBe(48);
+      expect(editor.getValues().cropBottom).toBe(200);
+      expect(initialSource.autoCropTop).toBe(32); // immutable!
+      expect(stationaryNoteEl.classList.contains('hidden')).toBe(true);
+
+      // 6. applyReprobeResult (movingPairs === 0) preserves current crops and shows non-blocking note.
+      editor.applyReprobeResult({
+        type: 'reprobeTrimResult',
+        requestId: 2,
+        trimStartSec: 2.8,
+        trimEndSec: 3.0,
+        autoCropTop: 0,
+        autoCropBottom: 240,
+        movingPairs: 0,
+        totalPairs: 4,
+        chromeTopStopReason: null,
+        chromeBottomStopReason: null,
+        staticBackground: {
+          detected: false,
+          coverageFraction: 0,
+          bgSpatialStd: 0,
+          foregroundFraction: 0,
+        },
+      });
+      expect(editor.getValues().cropTop).toBe(48);
+      expect(editor.getValues().cropBottom).toBe(200);
+      expect(stationaryNoteEl.classList.contains('hidden')).toBe(false);
+      expect(stationaryNoteEl.textContent).toBe(
+        'Selected range appears stationary — keeping current crop',
+      );
+
+      // 7. "Reset Full Video" anchors at firstTimestampSec (0.4), clears stationary note, and immediately triggers preview + reprobe.
+      previewCalls.length = 0;
+      reprobeCalls.length = 0;
+      resetFullBtn.dispatch('click');
+      expect(editor.getValues().trimStartSec).toBeCloseTo(0.4, 6);
+      expect(editor.getValues().trimEndSec).toBeCloseTo(4.0, 6);
+      expect(stationaryNoteEl.classList.contains('hidden')).toBe(true);
+      expect(previewCalls).toEqual([0.4]);
+      expect(reprobeCalls).toEqual([{ start: 0.4, end: 4.0 }]);
+
+      // 8. "Reset Auto" restores autoTrimStartSec/autoTrimEndSec and triggers immediate preview + reprobe.
+      previewCalls.length = 0;
+      reprobeCalls.length = 0;
+      resetAutoBtn.dispatch('click');
+      expect(editor.getValues().trimStartSec).toBeCloseTo(0.8, 6);
+      expect(editor.getValues().trimEndSec).toBeCloseTo(3.4, 6);
+      expect(previewCalls).toEqual([0.8]);
+      expect(reprobeCalls).toEqual([{ start: 0.8, end: 3.4 }]);
+
+      // 9. Regression: clicking "Reset Auto" when reprobeDebounceTimer is pending at target bounds
+      //    (trimChanged === false) MUST still fire preview + reprobe immediately instead of dropping it!
+      previewCalls.length = 0;
+      reprobeCalls.length = 0;
+      trimStartInput.value = '0.8';
+      trimStartInput.dispatch('input'); // arms 350ms reprobeDebounceTimer at target auto bounds
+      resetAutoBtn.dispatch('click');
+      expect(previewCalls).toEqual([0.8]);
+      expect(reprobeCalls).toEqual([{ start: 0.8, end: 3.4 }]);
+      // Pending timer was cleared so advancing timers must not duplicate the request.
+      vi.advanceTimersByTime(1000);
+      expect(previewCalls).toEqual([0.8]);
+      expect(reprobeCalls).toEqual([{ start: 0.8, end: 3.4 }]);
+
+      // 10. Regression: clicking "Reset Auto" / "Reset Full Video" while isReprobing === true at target bounds
+      //     (trimChanged === false) MUST still fire preview + reprobe to supersede the in-flight reprobe!
+      previewCalls.length = 0;
+      reprobeCalls.length = 0;
+      editor.setReprobing(true);
+      resetAutoBtn.dispatch('click');
+      expect(previewCalls).toEqual([0.8]);
+      expect(reprobeCalls).toEqual([{ start: 0.8, end: 3.4 }]);
+      editor.setReprobing(false);
+
+      // Same check for "Reset Full Video": move to full bounds, arm pending timer, then test both pending & in-flight.
+      resetFullBtn.dispatch('click');
+      previewCalls.length = 0;
+      reprobeCalls.length = 0;
+      trimEndInput.value = '4.0';
+      trimEndInput.dispatch('input'); // arms pending timer at full bounds [0.4..4.0]
+      resetFullBtn.dispatch('click');
+      expect(previewCalls).toEqual([0.4]);
+      expect(reprobeCalls).toEqual([{ start: 0.4, end: 4.0 }]);
+
+      previewCalls.length = 0;
+      reprobeCalls.length = 0;
+      editor.setReprobing(true);
+      resetFullBtn.dispatch('click');
+      expect(previewCalls).toEqual([0.4]);
+      expect(reprobeCalls).toEqual([{ start: 0.4, end: 4.0 }]);
+      editor.setReprobing(false);
+
+      editor.clear();
+    } finally {
+      vi.useRealTimers();
+      if (hadDocument) {
+        g.document = prevDocument;
+      } else {
+        delete g.document;
+      }
+    }
   });
 });
 

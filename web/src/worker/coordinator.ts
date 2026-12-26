@@ -5,6 +5,7 @@ import {
   type PipelineStage,
   type PreviewTileEvent,
   type ProbeResultEvent,
+  type ReprobeTrimResultEvent,
   type StitchCompleteEvent,
   type WorkerEvent,
   type WorkerRequest,
@@ -27,6 +28,12 @@ export interface WorkerPipelineLike {
     isCancelled: () => boolean,
     onProgress?: ProgressCallback,
   ): Promise<ProbeResultEvent>;
+  reprobeTrimRange(
+    requestId: number,
+    trimStartSec: number,
+    trimEndSec: number,
+    isCancelled: () => boolean,
+  ): Promise<ReprobeTrimResultEvent>;
   previewTrimFrame(timestampSec: number): Promise<PreviewFrame>;
   stitch(
     params: StitchParams,
@@ -87,6 +94,8 @@ function stageForRequest(req: WorkerRequest): PipelineStage {
       return 'init';
     case 'probe':
       return 'probe';
+    case 'reprobeTrimRange':
+      return 'reprobe';
     case 'previewTrimFrame':
       return 'preview';
     case 'stitch':
@@ -108,6 +117,7 @@ export class WorkerCoordinator {
   private pipeline: WorkerPipelineLike | null = null;
   private wasDisposed = false;
   private interruptSeq = 0;
+  private latestReprobeRequestId = 0;
   private pendingCancelAck = false;
   private activeRunning = false;
   private queueChain: Promise<void> = Promise.resolve();
@@ -139,6 +149,12 @@ export class WorkerCoordinator {
       this.interruptSeq += 1;
     }
 
+    // Supersede stale manual-trim re-probes out-of-band without bumping `interruptSeq`
+    // so interleaved `previewTrimFrame` requests are never dropped.
+    if (req.type === 'reprobeTrimRange') {
+      this.latestReprobeRequestId = req.requestId;
+    }
+
     const enqueuedInterruptSeq = this.interruptSeq;
     this.queueChain = this.queueChain.then(async () => {
       if (
@@ -164,11 +180,18 @@ export class WorkerCoordinator {
             this.emit({ type: 'cancelled' });
           }
         } else {
+          if (
+            req.type === 'reprobeTrimRange' &&
+            req.requestId !== this.latestReprobeRequestId
+          ) {
+            return;
+          }
           this.emit({
             type: 'error',
             code: normalized.code,
             message: normalized.message,
             stage: normalized.stage,
+            ...(req.type === 'reprobeTrimRange' ? { requestId: req.requestId } : {}),
           });
         }
       } finally {
@@ -204,6 +227,7 @@ export class WorkerCoordinator {
         return;
       }
       case 'ready':
+      case 'reprobeTrimResult':
       case 'progress':
       case 'stitchComplete':
       case 'encodeComplete':
@@ -258,6 +282,26 @@ export class WorkerCoordinator {
           }
         });
         if (isCancelled()) {
+          return;
+        }
+        this.emit(result);
+        return;
+      }
+
+      case 'reprobeTrimRange': {
+        if (req.requestId !== this.latestReprobeRequestId) {
+          return;
+        }
+        const p = this.requirePipeline('reprobe');
+        const reprobeCancelled = (): boolean =>
+          isCancelled() || req.requestId !== this.latestReprobeRequestId;
+        const result = await p.reprobeTrimRange(
+          req.requestId,
+          req.trimStartSec,
+          req.trimEndSec,
+          reprobeCancelled,
+        );
+        if (reprobeCancelled()) {
           return;
         }
         this.emit(result);

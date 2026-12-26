@@ -1,6 +1,7 @@
 import {
   MIN_ACTIVE_BAND_PX,
   type BackgroundMode,
+  type ReprobeTrimResultEvent,
   type StaticBgSummary,
   type TrimReason,
 } from '../protocol.ts';
@@ -19,6 +20,7 @@ export interface CropEditorSource {
   readonly width: number;
   readonly height: number;
   readonly durationSec: number;
+  readonly firstTimestampSec: number;
   readonly autoCropTop: number;
   readonly autoCropBottom: number;
   readonly autoTrimStartSec: number;
@@ -35,6 +37,7 @@ export interface CropEditorSource {
 
 export interface CropEditorCallbacks {
   readonly onRequestTrimPreview: (timestampSec: number) => void;
+  readonly onRequestTrimReprobe?: (trimStartSec: number, trimEndSec: number) => void;
   readonly onBackgroundModeChange?: (mode: BackgroundMode) => void;
 }
 
@@ -64,8 +67,10 @@ export function formatStaticBgBadge(summary: StaticBgSummary): string {
   return `Static background detected (${pct}%)`;
 }
 
-const TRIM_PREVIEW_DEBOUNCE_MS = 150;
+const TRIM_PREVIEW_DEBOUNCE_MS = 120;
+const TRIM_REPROBE_DEBOUNCE_MS = 350;
 const MIN_TRIM_GAP_SEC = 0.05;
+const STATIONARY_RANGE_NOTE = 'Selected range appears stationary — keeping current crop';
 
 export class CropEditor {
   readonly element: HTMLElement;
@@ -75,6 +80,8 @@ export class CropEditor {
   private readonly badgesRowEl: HTMLElement;
   private readonly autoTrimNoteEl: HTMLElement;
   private readonly staticBgBadgeEl: HTMLElement;
+  private readonly reprobeStatusEl: HTMLElement;
+  private readonly stationaryNoteEl: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly shadeTop: HTMLElement;
   private readonly shadeBottom: HTMLElement;
@@ -99,7 +106,12 @@ export class CropEditor {
   private trimStartSec = 0;
   private trimEndSec = 1;
   private debugEnabled = false;
-  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private hasAutoTrimNote = false;
+  private hasStaticBgBadge = false;
+  private isReprobing = false;
+  private hasStationaryNote = false;
+  private previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private reprobeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(callbacks: CropEditorCallbacks) {
     this.callbacks = callbacks;
@@ -148,7 +160,21 @@ export class CropEditor {
     this.staticBgBadgeEl.className = 'status-pill status-pill-accent hidden';
     this.staticBgBadgeEl.dataset.testid = 'static-bg-badge';
 
-    this.badgesRowEl.append(this.autoTrimNoteEl, this.staticBgBadgeEl);
+    this.reprobeStatusEl = document.createElement('span');
+    this.reprobeStatusEl.className = 'status-pill hidden';
+    this.reprobeStatusEl.dataset.testid = 'reprobe-status';
+    this.reprobeStatusEl.textContent = 'Recalculating crop…';
+
+    this.stationaryNoteEl = document.createElement('div');
+    this.stationaryNoteEl.className = 'editor-note editor-note-warn hidden';
+    this.stationaryNoteEl.dataset.testid = 'reprobe-stationary-note';
+
+    this.badgesRowEl.append(
+      this.autoTrimNoteEl,
+      this.staticBgBadgeEl,
+      this.reprobeStatusEl,
+      this.stationaryNoteEl,
+    );
 
     const stageWrap = document.createElement('div');
     stageWrap.className = 'crop-stage-wrap';
@@ -228,23 +254,34 @@ export class CropEditor {
 
     this.trimStartInput.addEventListener('input', () => {
       if (!this.source) return;
-      const maxStart = Math.max(0, this.trimEndSec - MIN_TRIM_GAP_SEC);
-      this.trimStartSec = Math.max(0, Math.min(Number(this.trimStartInput.value), maxStart));
+      const minTs = this.getMinTrimSec(this.source);
+      const maxStart = Math.max(minTs, this.trimEndSec - MIN_TRIM_GAP_SEC);
+      this.trimStartSec = Math.max(minTs, Math.min(Number(this.trimStartInput.value), maxStart));
       this.trimStartInput.value = String(this.trimStartSec);
+      this.clearStationaryNote();
+      this.syncBadgesRowVisibility();
       this.syncOverlayAndLabels();
       this.scheduleTrimPreview(this.trimStartSec);
+      this.scheduleTrimReprobe();
     });
 
     this.trimEndInput.addEventListener('input', () => {
       if (!this.source) return;
-      const minEnd = Math.min(this.source.durationSec, this.trimStartSec + MIN_TRIM_GAP_SEC);
+      const minTs = this.getMinTrimSec(this.source);
+      const minEnd = Math.min(
+        this.source.durationSec,
+        Math.max(minTs, this.trimStartSec + MIN_TRIM_GAP_SEC),
+      );
       this.trimEndSec = Math.max(
         minEnd,
         Math.min(Number(this.trimEndInput.value), this.source.durationSec),
       );
       this.trimEndInput.value = String(this.trimEndSec);
+      this.clearStationaryNote();
+      this.syncBadgesRowVisibility();
       this.syncOverlayAndLabels();
       this.scheduleTrimPreview(this.trimEndSec);
+      this.scheduleTrimReprobe();
     });
 
     const bgField = document.createElement('label');
@@ -272,13 +309,19 @@ export class CropEditor {
   }
 
   setSource(source: CropEditorSource, initialValues?: CropTrimValues): void {
-    this.clearDebounce();
+    this.clearPendingTimers();
+    this.clearStationaryNote();
+    this.isReprobing = false;
+    this.reprobeStatusEl.classList.add('hidden');
     this.source = source;
 
+    const minTs = this.getMinTrimSec(source);
     this.cropTop = initialValues ? initialValues.cropTop : source.autoCropTop;
     this.cropBottom = initialValues ? initialValues.cropBottom : source.autoCropBottom;
-    this.trimStartSec = initialValues ? initialValues.trimStartSec : source.autoTrimStartSec;
-    this.trimEndSec = initialValues ? initialValues.trimEndSec : source.autoTrimEndSec;
+    const rawTrimStart = initialValues ? initialValues.trimStartSec : source.autoTrimStartSec;
+    const rawTrimEnd = initialValues ? initialValues.trimEndSec : source.autoTrimEndSec;
+    this.trimStartSec = Math.max(minTs, Math.min(rawTrimStart, source.durationSec));
+    this.trimEndSec = Math.max(this.trimStartSec, Math.min(rawTrimEnd, source.durationSec));
 
     this.cropTopInput.min = '0';
     this.cropTopInput.max = String(Math.max(0, source.height - MIN_ACTIVE_BAND_PX));
@@ -288,15 +331,15 @@ export class CropEditor {
     this.cropBottomInput.max = String(source.height);
     this.cropBottomInput.value = String(this.cropBottom);
 
-    this.trimStartInput.min = '0';
+    this.trimStartInput.min = String(minTs);
     this.trimStartInput.max = String(source.durationSec);
     this.trimStartInput.value = String(this.trimStartSec);
 
-    this.trimEndInput.min = '0';
+    this.trimEndInput.min = String(minTs);
     this.trimEndInput.max = String(source.durationSec);
     this.trimEndInput.value = String(this.trimEndSec);
 
-    this.metaEl.textContent = `${source.width}×${source.height} · ${formatDurationSec(source.durationSec)} · Auto-crop [${source.autoCropTop}..${source.autoCropBottom}]`;
+    this.syncSourceMetaAndStaticBg();
 
     const autoTrimNote = formatAutoTrimNote(
       source.autoTrimStartSec,
@@ -307,26 +350,65 @@ export class CropEditor {
     if (autoTrimNote !== null) {
       this.autoTrimNoteEl.textContent = autoTrimNote;
       this.autoTrimNoteEl.classList.remove('hidden');
+      this.hasAutoTrimNote = true;
     } else {
       this.autoTrimNoteEl.textContent = '';
       this.autoTrimNoteEl.classList.add('hidden');
+      this.hasAutoTrimNote = false;
     }
 
-    if (source.staticBackground.detected) {
-      this.staticBgBadgeEl.textContent = formatStaticBgBadge(source.staticBackground);
-      this.staticBgBadgeEl.classList.remove('hidden');
-    } else {
-      this.staticBgBadgeEl.textContent = '';
-      this.staticBgBadgeEl.classList.add('hidden');
-    }
-
-    this.badgesRowEl.classList.toggle(
-      'hidden',
-      autoTrimNote === null && !source.staticBackground.detected,
-    );
-
+    this.syncBadgesRowVisibility();
     this.paintPreviewFrame(source.previewRgba, source.previewWidth, source.previewHeight);
     this.syncOverlayAndLabels();
+  }
+
+  setReprobing(reprobing: boolean): void {
+    this.isReprobing = reprobing;
+    this.reprobeStatusEl.classList.toggle('hidden', !reprobing);
+    this.syncBadgesRowVisibility();
+  }
+
+  applyReprobeResult(event: ReprobeTrimResultEvent): void {
+    if (!this.source) return;
+
+    if (event.movingPairs > 0) {
+      this.source = {
+        ...this.source,
+        autoCropTop: event.autoCropTop,
+        autoCropBottom: event.autoCropBottom,
+        movingPairs: event.movingPairs,
+        totalPairs: event.totalPairs,
+        staticBackground: event.staticBackground,
+      };
+      // Preference B: snap crop sliders to recalculated auto-crop values for the chosen trim range.
+      this.cropTop = event.autoCropTop;
+      this.cropBottom = event.autoCropBottom;
+      this.cropTopInput.value = String(this.cropTop);
+      this.cropBottomInput.value = String(this.cropBottom);
+
+      this.clearStationaryNote();
+      this.syncSourceMetaAndStaticBg();
+      this.syncBadgesRowVisibility();
+      this.syncOverlayAndLabels();
+      return;
+    }
+
+    // Stationary guardrail: keep existing crop sliders and surface non-blocking note.
+    this.stationaryNoteEl.textContent = STATIONARY_RANGE_NOTE;
+    this.stationaryNoteEl.classList.remove('hidden');
+    this.hasStationaryNote = true;
+    this.syncBadgesRowVisibility();
+  }
+
+  clearPendingTimers(): void {
+    if (this.previewDebounceTimer !== null) {
+      clearTimeout(this.previewDebounceTimer);
+      this.previewDebounceTimer = null;
+    }
+    if (this.reprobeDebounceTimer !== null) {
+      clearTimeout(this.reprobeDebounceTimer);
+      this.reprobeDebounceTimer = null;
+    }
   }
 
   setBackgroundMode(mode: BackgroundMode): void {
@@ -362,56 +444,95 @@ export class CropEditor {
 
   resetToAuto(): void {
     if (!this.source) return;
+    const hadPendingOrInFlightReprobe = this.reprobeDebounceTimer !== null || this.isReprobing;
+    this.clearPendingTimers();
+    this.clearStationaryNote();
+
+    const minTs = this.getMinTrimSec(this.source);
+    const targetStart = Math.max(minTs, Math.min(this.source.autoTrimStartSec, this.source.durationSec));
+    const targetEnd = Math.max(targetStart, Math.min(this.source.autoTrimEndSec, this.source.durationSec));
     const trimChanged =
-      Math.abs(this.trimStartSec - this.source.autoTrimStartSec) > 1e-6 ||
-      Math.abs(this.trimEndSec - this.source.autoTrimEndSec) > 1e-6;
+      Math.abs(this.trimStartSec - targetStart) > 1e-6 ||
+      Math.abs(this.trimEndSec - targetEnd) > 1e-6;
 
-    this.cropTop = this.source.autoCropTop;
-    this.cropBottom = this.source.autoCropBottom;
-    this.trimStartSec = this.source.autoTrimStartSec;
-    this.trimEndSec = this.source.autoTrimEndSec;
-
-    this.cropTopInput.value = String(this.cropTop);
-    this.cropBottomInput.value = String(this.cropBottom);
+    this.trimStartSec = targetStart;
+    this.trimEndSec = targetEnd;
     this.trimStartInput.value = String(this.trimStartSec);
     this.trimEndInput.value = String(this.trimEndSec);
 
-    this.syncOverlayAndLabels();
-    if (trimChanged) {
-      this.scheduleTrimPreview(this.trimStartSec);
+    if (trimChanged || hadPendingOrInFlightReprobe) {
+      if (!this.callbacks.onRequestTrimReprobe) {
+        this.cropTop = this.source.autoCropTop;
+        this.cropBottom = this.source.autoCropBottom;
+        this.cropTopInput.value = String(this.cropTop);
+        this.cropBottomInput.value = String(this.cropBottom);
+      }
+      this.syncBadgesRowVisibility();
+      this.syncOverlayAndLabels();
+      this.callbacks.onRequestTrimPreview(this.trimStartSec);
+      this.callbacks.onRequestTrimReprobe?.(this.trimStartSec, this.trimEndSec);
+    } else {
+      this.cropTop = this.source.autoCropTop;
+      this.cropBottom = this.source.autoCropBottom;
+      this.cropTopInput.value = String(this.cropTop);
+      this.cropBottomInput.value = String(this.cropBottom);
+      this.syncBadgesRowVisibility();
+      this.syncOverlayAndLabels();
     }
   }
 
   resetToFullVideo(): void {
     if (!this.source) return;
+    const hadPendingOrInFlightReprobe = this.reprobeDebounceTimer !== null || this.isReprobing;
+    this.clearPendingTimers();
+    this.clearStationaryNote();
+
+    const minTs = this.getMinTrimSec(this.source);
     const trimChanged =
-      Math.abs(this.trimStartSec - 0) > 1e-6 ||
+      Math.abs(this.trimStartSec - minTs) > 1e-6 ||
       Math.abs(this.trimEndSec - this.source.durationSec) > 1e-6;
 
-    this.cropTop = this.source.autoCropTop;
-    this.cropBottom = this.source.autoCropBottom;
-    this.trimStartSec = 0;
+    this.trimStartSec = minTs;
     this.trimEndSec = this.source.durationSec;
-
-    this.cropTopInput.value = String(this.cropTop);
-    this.cropBottomInput.value = String(this.cropBottom);
     this.trimStartInput.value = String(this.trimStartSec);
     this.trimEndInput.value = String(this.trimEndSec);
 
-    this.syncOverlayAndLabels();
-    if (trimChanged) {
-      this.scheduleTrimPreview(0);
+    if (trimChanged || hadPendingOrInFlightReprobe) {
+      if (!this.callbacks.onRequestTrimReprobe) {
+        this.cropTop = this.source.autoCropTop;
+        this.cropBottom = this.source.autoCropBottom;
+        this.cropTopInput.value = String(this.cropTop);
+        this.cropBottomInput.value = String(this.cropBottom);
+      }
+      this.syncBadgesRowVisibility();
+      this.syncOverlayAndLabels();
+      this.callbacks.onRequestTrimPreview(this.trimStartSec);
+      this.callbacks.onRequestTrimReprobe?.(this.trimStartSec, this.trimEndSec);
+    } else {
+      this.cropTop = this.source.autoCropTop;
+      this.cropBottom = this.source.autoCropBottom;
+      this.cropTopInput.value = String(this.cropTop);
+      this.cropBottomInput.value = String(this.cropBottom);
+      this.syncBadgesRowVisibility();
+      this.syncOverlayAndLabels();
     }
   }
 
   clear(): void {
-    this.clearDebounce();
+    this.clearPendingTimers();
     this.source = null;
+    this.hasAutoTrimNote = false;
+    this.hasStaticBgBadge = false;
+    this.isReprobing = false;
+    this.hasStationaryNote = false;
     this.badgesRowEl.classList.add('hidden');
     this.autoTrimNoteEl.textContent = '';
     this.autoTrimNoteEl.classList.add('hidden');
     this.staticBgBadgeEl.textContent = '';
     this.staticBgBadgeEl.classList.add('hidden');
+    this.reprobeStatusEl.classList.add('hidden');
+    this.stationaryNoteEl.textContent = '';
+    this.stationaryNoteEl.classList.add('hidden');
     this.canvas.width = 0;
     this.canvas.height = 0;
   }
@@ -475,18 +596,65 @@ export class CropEditor {
     this.trimEndVal.textContent = formatDurationSec(this.trimEndSec);
   }
 
+  private getMinTrimSec(source: CropEditorSource): number {
+    if (!Number.isFinite(source.firstTimestampSec) || source.firstTimestampSec <= 0) {
+      return 0;
+    }
+    return Math.min(source.firstTimestampSec, source.durationSec);
+  }
+
+  private syncSourceMetaAndStaticBg(): void {
+    if (!this.source) return;
+    this.metaEl.textContent = `${this.source.width}×${this.source.height} · ${formatDurationSec(this.source.durationSec)} · Auto-crop [${this.source.autoCropTop}..${this.source.autoCropBottom}]`;
+
+    if (this.source.staticBackground.detected) {
+      this.staticBgBadgeEl.textContent = formatStaticBgBadge(this.source.staticBackground);
+      this.staticBgBadgeEl.classList.remove('hidden');
+      this.hasStaticBgBadge = true;
+    } else {
+      this.staticBgBadgeEl.textContent = '';
+      this.staticBgBadgeEl.classList.add('hidden');
+      this.hasStaticBgBadge = false;
+    }
+  }
+
+  private clearStationaryNote(): void {
+    this.hasStationaryNote = false;
+    this.stationaryNoteEl.textContent = '';
+    this.stationaryNoteEl.classList.add('hidden');
+  }
+
+  private syncBadgesRowVisibility(): void {
+    const anyVisible =
+      this.hasAutoTrimNote ||
+      this.hasStaticBgBadge ||
+      this.isReprobing ||
+      this.hasStationaryNote;
+    this.badgesRowEl.classList.toggle('hidden', !anyVisible);
+  }
+
   private scheduleTrimPreview(timestampSec: number): void {
-    this.clearDebounce();
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
+    if (this.previewDebounceTimer !== null) {
+      clearTimeout(this.previewDebounceTimer);
+      this.previewDebounceTimer = null;
+    }
+    this.previewDebounceTimer = setTimeout(() => {
+      this.previewDebounceTimer = null;
       this.callbacks.onRequestTrimPreview(timestampSec);
     }, TRIM_PREVIEW_DEBOUNCE_MS);
   }
 
-  private clearDebounce(): void {
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
+  private scheduleTrimReprobe(): void {
+    if (!this.callbacks.onRequestTrimReprobe) {
+      return;
     }
+    if (this.reprobeDebounceTimer !== null) {
+      clearTimeout(this.reprobeDebounceTimer);
+      this.reprobeDebounceTimer = null;
+    }
+    this.reprobeDebounceTimer = setTimeout(() => {
+      this.reprobeDebounceTimer = null;
+      this.callbacks.onRequestTrimReprobe?.(this.trimStartSec, this.trimEndSec);
+    }, TRIM_REPROBE_DEBOUNCE_MS);
   }
 }

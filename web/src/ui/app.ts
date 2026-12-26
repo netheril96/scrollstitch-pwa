@@ -191,6 +191,9 @@ export class ScrollStitchApp {
       onRequestTrimPreview: (timestampSec) => {
         this.session.requestTrimPreview(timestampSec);
       },
+      onRequestTrimReprobe: (trimStartSec, trimEndSec) => {
+        this.session.requestTrimReprobe(trimStartSec, trimEndSec);
+      },
       onBackgroundModeChange: (mode) => {
         this.clearJpegDebounce();
         this.session.setBackgroundMode(mode);
@@ -208,6 +211,7 @@ export class ScrollStitchApp {
     this.stitchBtn.textContent = 'Stitch Now';
     this.stitchBtn.addEventListener('click', () => {
       this.clearJpegDebounce();
+      this.cropEditor.clearPendingTimers();
       this.session.startStitch(this.cropEditor.getValues());
     });
 
@@ -492,6 +496,9 @@ export class ScrollStitchApp {
         onTrimFramePreview: (frame) => {
           this.cropEditor.paintPreviewFrame(frame.rgba, frame.width, frame.height);
         },
+        onTrimReprobeResult: (event) => {
+          this.cropEditor.applyReprobeResult(event);
+        },
         onMountPreview: (stitch) => {
           this.tiledPreview.mount(
             stitch.stitchedWidth,
@@ -591,6 +598,7 @@ export class ScrollStitchApp {
     this.jpegQualityVal.textContent = `${snap.jpegQuality}%`;
     this.scaleSelect.value = snap.scalePreset;
     this.cropEditor.setBackgroundMode(snap.backgroundMode);
+    this.cropEditor.setReprobing(snap.isReprobing);
     this.resultBgModeSelect.value = snap.backgroundMode;
 
     if (snap.staticBackground?.detected) {

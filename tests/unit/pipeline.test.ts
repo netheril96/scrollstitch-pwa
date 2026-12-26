@@ -14,8 +14,10 @@ import {
 import { OpfsJobManager } from '../../web/src/worker/opfs.ts';
 import {
   MAX_PROBE_SAMPLES,
+  MAX_REPROBE_SAMPLES,
   StitchPipeline,
   buildProbeTimestamps,
+  buildTrimRangeProbeTimestamps,
   createRealWasmBackend,
   validateAndClampTrimRange,
   wrapDecodeError,
@@ -152,7 +154,9 @@ class FakeScrollingDecoder implements MediaDecoder {
   private readonly topChrome: Uint8Array;
   private readonly bottomChrome: Uint8Array;
   private readonly frames: readonly FakeFrameSpec[];
-  private readonly renderBandOverride: ((scrollY: number) => Uint8Array) | undefined;
+  private readonly renderBandOverride:
+    | ((scrollY: number, spec: FakeFrameSpec) => Uint8Array)
+    | undefined;
   readonly faults: FakeDecoderFaults;
 
   probeCallCount = 0;
@@ -173,7 +177,7 @@ class FakeScrollingDecoder implements MediaDecoder {
     frames?: readonly FakeFrameSpec[];
     firstTimestampSec?: number;
     durationSec?: number;
-    renderBandOverride?: (scrollY: number) => Uint8Array;
+    renderBandOverride?: (scrollY: number, spec: FakeFrameSpec) => Uint8Array;
     faults?: FakeDecoderFaults;
   }) {
     this.width = options?.faults?.overrideDims?.width ?? options?.width ?? 120;
@@ -219,7 +223,7 @@ class FakeScrollingDecoder implements MediaDecoder {
 
   private renderFullFrame(spec: FakeFrameSpec): Uint8Array {
     const band = this.renderBandOverride
-      ? this.renderBandOverride(spec.scrollY)
+      ? this.renderBandOverride(spec.scrollY, spec)
       : sliceBandRgba(this.page, this.width, spec.scrollY, this.activeBandH);
     const bottom =
       spec.bottomChromeRgb !== undefined
@@ -2371,6 +2375,225 @@ describe('StitchPipeline (with real compiled stitch-wasm + FakeOpfs + FakeDecode
       } finally {
         await pipeline.dispose();
       }
+    }
+  });
+
+  it('builds strictly increasing manual trim-range probe timestamps and fails fast on invalid windows', () => {
+    // 1. Standard range capped at MAX_REPROBE_SAMPLES (20) with >= 0.04s spacing.
+    const normal = buildTrimRangeProbeTimestamps(0, 1.0, 9.0, 10.0);
+    expect(normal.length).toBe(MAX_REPROBE_SAMPLES);
+    expect(normal[0]).toBeCloseTo(1.0, 6);
+    expect(normal[normal.length - 1]).toBeCloseTo(9.0, 6);
+    for (let i = 1; i < normal.length; i++) {
+      expect(normal[i]! - normal[i - 1]!).toBeGreaterThanOrEqual(0.04 - 1e-6);
+    }
+
+    // 2. Non-zero firstTimestampSec clamps safeStart and EOF margin clamps safeEnd.
+    const clamped = buildTrimRangeProbeTimestamps(0.4, 0.1, 2.0, 2.0);
+    expect(clamped.length).toBeGreaterThanOrEqual(2);
+    expect(clamped.length).toBeLessThanOrEqual(MAX_REPROBE_SAMPLES);
+    expect(clamped[0]).toBeCloseTo(0.4, 6);
+    expect(clamped[clamped.length - 1]).toBeCloseTo(1.98, 6);
+    for (let i = 1; i < clamped.length; i++) {
+      expect(clamped[i]!).toBeGreaterThan(clamped[i - 1]!);
+    }
+
+    // 3. Narrow window guarantees >= 2 endpoints.
+    const narrow = buildTrimRangeProbeTimestamps(0, 1.0, 1.05, 5.0);
+    expect(narrow).toEqual([1.0, 1.05]);
+
+    // 4. Fail-fast with stage === 'reprobe' when safeStart >= endSec or safeEnd <= safeStart.
+    try {
+      buildTrimRangeProbeTimestamps(0.5, 0.0, 0.4, 5.0);
+      expect.unreachable('expected INVALID_TRIM_RANGE');
+    } catch (err) {
+      expect(err).toBeInstanceOf(PipelineError);
+      expect((err as PipelineError).code).toBe('INVALID_TRIM_RANGE');
+      expect((err as PipelineError).stage).toBe('reprobe');
+    }
+
+    try {
+      buildTrimRangeProbeTimestamps(0, 1.99, 2.0, 2.0);
+      expect.unreachable('expected INVALID_TRIM_RANGE');
+    } catch (err) {
+      expect(err).toBeInstanceOf(PipelineError);
+      expect((err as PipelineError).code).toBe('INVALID_TRIM_RANGE');
+      expect((err as PipelineError).stage).toBe('reprobe');
+    }
+
+    // validateAndClampTrimRange tags errors with caller's exact stage.
+    try {
+      validateAndClampTrimRange(2.0, 1.0, 5.0, 'reprobe');
+      expect.unreachable('expected INVALID_TRIM_RANGE');
+    } catch (err) {
+      expect(err).toBeInstanceOf(PipelineError);
+      expect((err as PipelineError).code).toBe('INVALID_TRIM_RANGE');
+      expect((err as PipelineError).stage).toBe('reprobe');
+    }
+  });
+
+  it('reprobes manual trim ranges, updates cachedStaticBg when moving, preserves cachedStaticBg when stationary, and enforces reprobe error/cancel stages', async () => {
+    const width = 120;
+    const topChromeH = 32;
+    const activeBandH = 184;
+    const bottomChromeH = 24;
+    const fullPage = makeTexturedPageRgba(width, 1600);
+
+    // Static photo wallpaper background (high spatial texture) with moving foreground cards for segment B.
+    const staticWallpaper = makeTexturedPageRgba(width, activeBandH);
+    const renderMixedBand = (scrollY: number, spec: FakeFrameSpec): Uint8Array => {
+      if (spec.timestampSec < 2.0) {
+        // Segment A [0.4..2.0): full-frame scrolling textured page (no static wallpaper) + extra 16px static top header.
+        const band = sliceBandRgba(fullPage, width, scrollY, activeBandH);
+        const extraHeader = makeSolidChromeRgba(width, 16, 200, 200, 210);
+        band.set(extraHeader, 0);
+        return band;
+      }
+      // Segment B [2.0..4.0): static wallpaper with narrow scrolling foreground pill (detected static background!).
+      const out = new Uint8Array(staticWallpaper);
+      const pillW = Math.floor(width * 0.35);
+      const pillX0 = Math.floor((width - pillW) / 2);
+      const pillH = 28;
+      for (let card = 0; card < 6; card++) {
+        const y0 = card * 90 - (scrollY % 240);
+        for (let dy = 0; dy < pillH; dy++) {
+          const y = y0 + dy;
+          if (y < 0 || y >= activeBandH) continue;
+          for (let x = pillX0; x < pillX0 + pillW; x++) {
+            const idx = (y * width + x) * 4;
+            out[idx] = 245;
+            out[idx + 1] = 245;
+            out[idx + 2] = 250;
+            out[idx + 3] = 255;
+          }
+        }
+      }
+      return out;
+    };
+
+    const frames: FakeFrameSpec[] = [
+      // Segment A [0.4..1.9]: moving scroll with extra 16px top header (autoCropTop = 48)
+      { timestampSec: 0.4, scrollY: 0 },
+      { timestampSec: 0.7, scrollY: 50 },
+      { timestampSec: 1.0, scrollY: 100 },
+      { timestampSec: 1.3, scrollY: 150 },
+      { timestampSec: 1.6, scrollY: 200 },
+      // Segment B [2.0..3.6]: static wallpaper + moving foreground pills, normal 32px top header
+      { timestampSec: 2.0, scrollY: 0 },
+      { timestampSec: 2.3, scrollY: 36 },
+      { timestampSec: 2.6, scrollY: 72 },
+      { timestampSec: 2.9, scrollY: 108 },
+      { timestampSec: 3.2, scrollY: 144 },
+      { timestampSec: 3.5, scrollY: 180 },
+      // Segment C [3.8..4.6]: purely stationary pause (scrollY constant = 180)
+      { timestampSec: 3.8, scrollY: 180 },
+      { timestampSec: 4.1, scrollY: 180 },
+      { timestampSec: 4.4, scrollY: 180 },
+    ];
+
+    const sys = new FakeOpfsSystem();
+    const opfs = await OpfsJobManager.create(sys.createEnvironment({ jobId: 'reprobe-trim' }));
+    const decoder = new FakeScrollingDecoder({
+      width,
+      topChromeH,
+      activeBandH,
+      bottomChromeH,
+      frames,
+      firstTimestampSec: 0.4,
+      durationSec: 4.8,
+      renderBandOverride: renderMixedBand,
+    });
+    const pipeline = new StitchPipeline({
+      opfs,
+      openDecoder: async () => decoder,
+      wasm: createRealWasmBackend(wasmModule),
+      yieldFn: async () => {},
+    });
+
+    try {
+      // 1. Fail-fast before probe (no open decoder) with stage === 'reprobe'.
+      const noDecoderErr = await expectPipelineError(
+        pipeline.reprobeTrimRange(1, 0.4, 2.0, () => false),
+        'UNSUPPORTED_MEDIA',
+      );
+      expect(noDecoderErr.stage).toBe('reprobe');
+
+      // 2. Initial probe exposes firstTimestampSec === 0.4.
+      const probeRes = await pipeline.probe(new File([new Uint8Array([1])], 'seg.mov'), () => false);
+      expect(probeRes.firstTimestampSec).toBeCloseTo(0.4, 6);
+
+      // 3. Reprobe Segment A [0.4..1.8]: movingPairs > 0, detects taller 48px top chrome, no static bg.
+      const reprobeA = await pipeline.reprobeTrimRange(2, 0.4, 1.8, () => false);
+      expect(reprobeA.type).toBe('reprobeTrimResult');
+      expect(reprobeA.requestId).toBe(2);
+      expect(reprobeA.movingPairs).toBeGreaterThan(0);
+      expect(reprobeA.autoCropTop).toBe(48);
+      expect(reprobeA.autoCropBottom).toBe(216);
+      expect(reprobeA.staticBackground.detected).toBe(false);
+
+      // 4. Reprobe Segment B [2.0..3.6]: movingPairs > 0, detects 32px top chrome AND static wallpaper,
+      //    updating cachedStaticBg in the pipeline!
+      const reprobeB = await pipeline.reprobeTrimRange(3, 2.0, 3.6, () => false);
+      expect(reprobeB.requestId).toBe(3);
+      expect(reprobeB.movingPairs).toBeGreaterThan(0);
+      expect(reprobeB.autoCropTop).toBe(32);
+      expect(reprobeB.autoCropBottom).toBe(216);
+      expect(reprobeB.staticBackground.detected).toBe(true);
+
+      // 5. Reprobe Segment C [3.8..4.6] (stationary): movingPairs === 0, MUST preserve Segment B's cachedStaticBg!
+      const reprobeC = await pipeline.reprobeTrimRange(4, 3.8, 4.6, () => false);
+      expect(reprobeC.requestId).toBe(4);
+      expect(reprobeC.movingPairs).toBe(0);
+
+      // Verify Segment B's cachedStaticBg was preserved by stitching Segment B and checking staticBackground.detected === true.
+      const stitchAfterStationary = await pipeline.stitch(
+        {
+          cropTop: 32,
+          cropBottom: 216,
+          trimStartSec: 2.0,
+          trimEndSec: 3.6,
+          exportFormat: 'png',
+          jpegQuality: 85,
+          scalePreset: 'full',
+          backgroundMode: 'crossfade',
+        },
+        () => false,
+      );
+      expect(stitchAfterStationary.stitch.staticBackground.detected).toBe(true);
+
+      // 6. Insufficient frames (< 2) fails fast with INSUFFICIENT_FRAMES_IN_TRIM_RANGE at stage 'reprobe'.
+      decoder.faults.overrideProbeSampleCount = 1;
+      const fewErr = await expectPipelineError(
+        pipeline.reprobeTrimRange(5, 2.0, 3.6, () => false),
+        'INSUFFICIENT_FRAMES_IN_TRIM_RANGE',
+      );
+      expect(fewErr.stage).toBe('reprobe');
+      decoder.faults.overrideProbeSampleCount = undefined;
+
+      // 7. Mid-reprobe cancellation re-tags decoder 'probe' stage to 'reprobe'.
+      let cancelFlag = false;
+      decoder.faults.cancelOnProbeSampleIndex = {
+        index: 1,
+        onTrigger: () => {
+          cancelFlag = true;
+        },
+      };
+      const cancelErr = await expectPipelineError(
+        pipeline.reprobeTrimRange(6, 2.0, 3.6, () => cancelFlag),
+        'CANCELLED',
+      );
+      expect(cancelErr.stage).toBe('reprobe');
+      decoder.faults.cancelOnProbeSampleIndex = undefined;
+
+      // 8. Disposed pipeline fails fast with STORAGE_UNAVAILABLE at stage 'reprobe'.
+      await pipeline.dispose();
+      const disposedErr = await expectPipelineError(
+        pipeline.reprobeTrimRange(7, 2.0, 3.6, () => false),
+        'STORAGE_UNAVAILABLE',
+      );
+      expect(disposedErr.stage).toBe('reprobe');
+    } finally {
+      await pipeline.dispose();
     }
   });
 });

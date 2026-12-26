@@ -363,6 +363,12 @@ body {
   color: var(--text);
 }
 
+.editor-note-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;

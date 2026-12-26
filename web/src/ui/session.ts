@@ -7,6 +7,7 @@ import {
   type PreviewTileEvent,
   type ProbeResultEvent,
   type ProgressEvent,
+  type ReprobeTrimResultEvent,
   type ScalePreset,
   type StaticBgSummary,
   type StitchCompleteEvent,
@@ -61,6 +62,7 @@ export interface UiSessionSnapshot {
   readonly view: AppView;
   readonly activeOp: ActiveOperation;
   readonly isEncoding: boolean;
+  readonly isReprobing: boolean;
   readonly exportFormat: ExportFormat;
   readonly jpegQuality: number;
   readonly scalePreset: ScalePreset;
@@ -83,6 +85,7 @@ export interface UiSessionCallbacks {
   readonly onStateChange?: (snapshot: UiSessionSnapshot) => void;
   readonly onProbeReady?: (event: ProbeResultEvent, cropTrim: CropTrimValues) => void;
   readonly onTrimFramePreview?: (event: TrimFramePreviewEvent) => void;
+  readonly onTrimReprobeResult?: (event: ReprobeTrimResultEvent) => void;
   readonly onMountPreview?: (event: StitchCompleteEvent) => void;
   readonly onClearPreview?: () => void;
   readonly onPreviewTile?: (event: PreviewTileEvent) => void;
@@ -106,6 +109,8 @@ export class UiSessionController {
   private view: AppView = 'picker';
   private activeOp: ActiveOperation = 'idle';
   private isEncoding = false;
+  private isReprobing = false;
+  private latestReprobeRequestId = 0;
   private supersededInFlight = false;
   private userCancelPending = false;
   private opfsLoadToken = 0;
@@ -150,6 +155,7 @@ export class UiSessionController {
       view: this.view,
       activeOp: this.activeOp,
       isEncoding: this.isEncoding,
+      isReprobing: this.isReprobing,
       exportFormat: this.exportFormat,
       jpegQuality: this.jpegQuality,
       scalePreset: this.scalePreset,
@@ -176,6 +182,8 @@ export class UiSessionController {
   startProbe(file: File): void {
     this.interruptForTransition();
     this.opfsLoadToken += 1;
+    this.latestReprobeRequestId += 1;
+    this.isReprobing = false;
     this.errorMessage = null;
     this.backgroundMode = 'crossfade';
     this.selectedFilename = file.name;
@@ -204,12 +212,30 @@ export class UiSessionController {
     this.sendToWorker({ type: 'previewTrimFrame', timestampSec });
   }
 
+  requestTrimReprobe(trimStartSec: number, trimEndSec: number): void {
+    if (this.view !== 'review' || !this.probeResult) {
+      return;
+    }
+    const requestId = ++this.latestReprobeRequestId;
+    this.isReprobing = true;
+    this.errorMessage = null;
+    this.notifyState();
+    this.sendToWorker({
+      type: 'reprobeTrimRange',
+      requestId,
+      trimStartSec,
+      trimEndSec,
+    });
+  }
+
   startStitch(cropTrim: CropTrimValues): void {
     if (!this.probeResult) {
       return;
     }
     this.interruptForTransition();
     this.opfsLoadToken += 1;
+    this.latestReprobeRequestId += 1;
+    this.isReprobing = false;
     this.errorMessage = null;
     this.lastCropTrim = cropTrim;
     this.stitchResult = null;
@@ -339,6 +365,8 @@ export class UiSessionController {
   cancelActiveWork(): void {
     this.pendingAfterInit = [];
     this.opfsLoadToken += 1;
+    this.latestReprobeRequestId += 1;
+    this.isReprobing = false;
     this.userCancelPending = true;
     this.supersededInFlight = false;
     this.sendToWorker({ type: 'cancel' });
@@ -351,6 +379,8 @@ export class UiSessionController {
     }
     this.interruptForTransition();
     this.opfsLoadToken += 1;
+    this.latestReprobeRequestId += 1;
+    this.isReprobing = false;
     this.errorMessage = null;
     this.isEncoding = false;
     this.activeOp = 'idle';
@@ -370,6 +400,8 @@ export class UiSessionController {
   resetToPicker(): void {
     this.interruptForTransition();
     this.opfsLoadToken += 1;
+    this.latestReprobeRequestId += 1;
+    this.isReprobing = false;
     this.errorMessage = null;
     this.backgroundMode = 'crossfade';
     this.selectedFilename = undefined;
@@ -408,8 +440,10 @@ export class UiSessionController {
 
   dispose(): void {
     this.opfsLoadToken += 1;
+    this.latestReprobeRequestId += 1;
     this.pendingAfterInit = [];
     this.isEncoding = false;
+    this.isReprobing = false;
     this.activeOp = 'idle';
     this.supersededInFlight = false;
     this.userCancelPending = false;
@@ -430,7 +464,10 @@ export class UiSessionController {
 
   private interruptForTransition(): void {
     this.pendingAfterInit = [];
-    if (this.worker !== null && (this.isEncoding || this.activeOp !== 'idle')) {
+    if (
+      this.worker !== null &&
+      (this.isEncoding || this.isReprobing || this.activeOp !== 'idle')
+    ) {
       this.supersededInFlight = true;
       this.userCancelPending = false;
       try {
@@ -473,8 +510,10 @@ export class UiSessionController {
 
   private resetBrokenWorker(): void {
     this.opfsLoadToken += 1;
+    this.latestReprobeRequestId += 1;
     this.pendingAfterInit = [];
     this.isEncoding = false;
+    this.isReprobing = false;
     this.activeOp = 'idle';
     this.supersededInFlight = false;
     this.userCancelPending = false;
@@ -533,6 +572,32 @@ export class UiSessionController {
         this.view = 'review';
         this.notifyState();
         this.callbacks.onProbeReady?.(event, this.lastCropTrim);
+        return;
+      }
+
+      case 'reprobeTrimResult': {
+        if (
+          event.requestId !== this.latestReprobeRequestId ||
+          this.view !== 'review' ||
+          !this.probeResult
+        ) {
+          return;
+        }
+        this.isReprobing = false;
+        if (event.movingPairs > 0) {
+          this.probeResult = {
+            ...this.probeResult,
+            autoCropTop: event.autoCropTop,
+            autoCropBottom: event.autoCropBottom,
+            movingPairs: event.movingPairs,
+            totalPairs: event.totalPairs,
+            chromeTopStopReason: event.chromeTopStopReason,
+            chromeBottomStopReason: event.chromeBottomStopReason,
+            staticBackground: event.staticBackground,
+          };
+        }
+        this.callbacks.onTrimReprobeResult?.(event);
+        this.notifyState();
         return;
       }
 
@@ -670,6 +735,19 @@ export class UiSessionController {
           this.isEncoding = false;
           this.errorMessage = formatErrorMessage(event.code, event.message);
           this.view = this.probeResult ? 'review' : 'picker';
+          this.notifyState();
+          return;
+        }
+
+        if (event.stage === 'reprobe') {
+          if (
+            this.view !== 'review' ||
+            (event.requestId !== undefined && event.requestId !== this.latestReprobeRequestId)
+          ) {
+            return;
+          }
+          this.isReprobing = false;
+          this.errorMessage = formatErrorMessage(event.code, event.message);
           this.notifyState();
           return;
         }
