@@ -29,11 +29,6 @@ const FROSTED_MIN_EDGE_ENERGY: f32 = 4.0;
 const FROSTED_MAX_EDGE_MAD: f32 = 3.5;
 const FROSTED_PADDING_EDGE_MAD: f32 = 2.0;
 
-/// `4×`-horizontally-downscaled ROI frosted chrome thresholds.
-const FROSTED_MIN_EDGE_ENERGY_DS: f32 = 2.0;
-const FROSTED_MAX_EDGE_MAD_DS: f32 = 2.0;
-const FROSTED_PADDING_EDGE_MAD_DS: f32 = 1.5;
-
 /// Auto-trim vertical border fractions and thresholds.
 const AUTOTRIM_TOP_BORDER_PCT: u64 = 12;
 const AUTOTRIM_BOTTOM_BORDER_PCT: u64 = 15;
@@ -281,27 +276,6 @@ pub fn rgb_to_roi_downscaled_luma(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FrostedThresholds {
-    min_edge_energy: f32,
-    max_edge_mad: f32,
-    padding_edge_mad: f32,
-}
-
-impl FrostedThresholds {
-    const FULL_WIDTH: Self = Self {
-        min_edge_energy: FROSTED_MIN_EDGE_ENERGY,
-        max_edge_mad: FROSTED_MAX_EDGE_MAD,
-        padding_edge_mad: FROSTED_PADDING_EDGE_MAD,
-    };
-
-    const ROI_DOWNSCALED: Self = Self {
-        min_edge_energy: FROSTED_MIN_EDGE_ENERGY_DS,
-        max_edge_mad: FROSTED_MAX_EDGE_MAD_DS,
-        padding_edge_mad: FROSTED_PADDING_EDGE_MAD_DS,
-    };
-}
-
-#[derive(Debug, Clone, Copy)]
 enum RowKind {
     OpaqueStatic,
     FrostedAnchor,
@@ -406,6 +380,13 @@ fn percentile_20_f32(values: &mut [f32]) -> f32 {
     debug_assert!(!values.is_empty());
     values.sort_by(|a, b| a.total_cmp(b));
     let idx = (values.len() / 5).min(values.len() - 1);
+    values[idx]
+}
+
+fn percentile_80_f32(values: &mut [f32]) -> f32 {
+    debug_assert!(!values.is_empty());
+    values.sort_by(|a, b| a.total_cmp(b));
+    let idx = values.len() - 1 - (values.len() / 5).min(values.len() - 1);
     values[idx]
 }
 
@@ -754,7 +735,7 @@ pub fn detect_auto_trim(
     })
 }
 
-fn classify_row(m: RowMetrics, thresholds: FrostedThresholds) -> RowKind {
+fn classify_row(m: RowMetrics) -> RowKind {
     if m.pixel_mad <= OPAQUE_ROW_MAD_THRESHOLD
         || m.static_pixel_fraction >= OPAQUE_STATIC_FRACTION_THRESHOLD
     {
@@ -762,12 +743,12 @@ fn classify_row(m: RowMetrics, thresholds: FrostedThresholds) -> RowKind {
     }
 
     if m.pixel_mad <= FROSTED_MAX_PIXEL_MAD {
-        if m.edge_energy >= thresholds.min_edge_energy
-            && m.edge_mad <= (m.edge_energy * 0.25).min(thresholds.max_edge_mad)
+        if m.edge_energy >= FROSTED_MIN_EDGE_ENERGY
+            && m.edge_mad <= (m.edge_energy * 0.25).min(FROSTED_MAX_EDGE_MAD)
         {
             return RowKind::FrostedAnchor;
         }
-        if m.edge_energy < thresholds.min_edge_energy && m.edge_mad <= thresholds.padding_edge_mad {
+        if m.edge_energy < FROSTED_MIN_EDGE_ENERGY && m.edge_mad <= FROSTED_PADDING_EDGE_MAD {
             return RowKind::FrostedBlurPadding;
         }
     }
@@ -775,16 +756,24 @@ fn classify_row(m: RowMetrics, thresholds: FrostedThresholds) -> RowKind {
     RowKind::Moving
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScanExtent {
+    confirmed: usize,
+    stop_offset: usize,
+}
+
 /// Scans inward along an iterator of `RowKind`s from either top or bottom edge.
 ///
-/// Consumes opaque static rows and frosted-chrome rows. Blurred padding rows without pinned
-/// horizontal edges are only consumed if anchored by a `FrostedAnchor` row (either already seen
-/// or encountered ahead before hitting a `Moving` row), preventing scrolling horizontal stripes
-/// from being misclassified as translucent chrome.
-fn scan_chrome_extent(kinds: impl Iterator<Item = RowKind>, max_rows: usize) -> usize {
+/// Consumes opaque static rows and frosted-chrome rows. Unanchored `FrostedBlurPadding` rows
+/// remain pending (leaving `confirmed` unchanged) until confirmed by a subsequent `FrostedAnchor`
+/// or `OpaqueStatic` row before hitting `Moving`. `OpaqueStatic` confirms leading pending blur
+/// (e.g., frosted iOS top margin above Dynamic Island / opaque status bar, or opaque status bar +
+/// frosted nav bar + solid hairline) without setting `saw_frosted_anchor`, so trailing unanchored
+/// blur (`OpaqueStatic -> FrostedBlurPadding -> Moving`) still stops strictly at `OpaqueStatic`.
+fn scan_chrome_extent(kinds: impl Iterator<Item = RowKind>, max_rows: usize) -> ScanExtent {
     let mut confirmed = 0usize;
-    let mut pending_blur = false;
     let mut saw_frosted_anchor = false;
+    let mut stop_offset: Option<usize> = None;
 
     for (idx, kind) in kinds.enumerate() {
         if idx >= max_rows {
@@ -792,30 +781,28 @@ fn scan_chrome_extent(kinds: impl Iterator<Item = RowKind>, max_rows: usize) -> 
         }
         match kind {
             RowKind::OpaqueStatic => {
-                if pending_blur {
-                    break;
-                }
                 confirmed = idx + 1;
             }
             RowKind::FrostedAnchor => {
                 saw_frosted_anchor = true;
-                pending_blur = false;
                 confirmed = idx + 1;
             }
             RowKind::FrostedBlurPadding => {
                 if saw_frosted_anchor {
                     confirmed = idx + 1;
-                } else {
-                    pending_blur = true;
                 }
             }
             RowKind::Moving => {
+                stop_offset = Some(idx);
                 break;
             }
         }
     }
 
-    confirmed
+    ScanExtent {
+        confirmed,
+        stop_offset: stop_offset.unwrap_or(confirmed),
+    }
 }
 
 fn compute_pair_metrics_strided(
@@ -951,10 +938,11 @@ pub fn compute_chrome_pair_metrics(
     ))
 }
 
-fn detect_chrome_from_pairs_with_thresholds(
+/// Detects static top and bottom UI chrome from precomputed full-width consecutive
+/// [`ChromePairMetrics`].
+pub fn detect_chrome_from_pairs(
     height_u32: u32,
     pairs: &[ChromePairMetrics],
-    thresholds: FrostedThresholds,
 ) -> Result<ChromeDetection, StitchError> {
     if height_u32 < MIN_ACTIVE_BAND_PX {
         return Err(StitchError::InvalidCropBand {
@@ -1022,23 +1010,24 @@ fn detect_chrome_from_pairs_with_thresholds(
         }
 
         let metrics = RowMetrics {
-            pixel_mad: median_f32(&mut pair_pix_mads),
+            pixel_mad: percentile_80_f32(&mut pair_pix_mads),
             static_pixel_fraction: percentile_20_f32(&mut pair_static_fracs),
-            edge_mad: median_f32(&mut pair_edge_mads),
+            edge_mad: percentile_80_f32(&mut pair_edge_mads),
             edge_energy: median_f32(&mut pair_edge_energies),
         };
-        row_kinds.push(classify_row(metrics, thresholds));
+        row_kinds.push(classify_row(metrics));
         row_metrics.push(metrics);
     }
 
     let max_one_side = height - (MIN_ACTIVE_BAND_PX as usize);
-    let raw_top = scan_chrome_extent(row_kinds.iter().copied(), max_one_side) as u32;
-    let raw_bottom_chrome =
-        scan_chrome_extent(row_kinds.iter().rev().copied(), max_one_side) as u32;
+    let top_scan = scan_chrome_extent(row_kinds.iter().copied(), max_one_side);
+    let bottom_scan = scan_chrome_extent(row_kinds.iter().rev().copied(), max_one_side);
+    let raw_top = top_scan.confirmed as u32;
+    let raw_bottom_chrome = bottom_scan.confirmed as u32;
     let raw_bottom = height_u32.saturating_sub(raw_bottom_chrome);
 
-    let top_stop_y = raw_top.min(height_u32 - 1);
-    let bottom_stop_y = raw_bottom.saturating_sub(1).min(height_u32 - 1);
+    let top_stop_y = (top_scan.stop_offset as u32).min(height_u32 - 1);
+    let bottom_stop_y = height_u32.saturating_sub(1 + bottom_scan.stop_offset as u32);
     let top_stop_reason = Some(row_metrics[top_stop_y as usize].to_stop_reason(top_stop_y));
     let bottom_stop_reason =
         Some(row_metrics[bottom_stop_y as usize].to_stop_reason(bottom_stop_y));
@@ -1066,25 +1055,17 @@ fn detect_chrome_from_pairs_with_thresholds(
     })
 }
 
-/// Detects static top and bottom UI chrome from precomputed full-width consecutive
-/// [`ChromePairMetrics`].
-pub fn detect_chrome_from_pairs(
-    height: u32,
-    pairs: &[ChromePairMetrics],
-) -> Result<ChromeDetection, StitchError> {
-    detect_chrome_from_pairs_with_thresholds(height, pairs, FrostedThresholds::FULL_WIDTH)
-}
-
-fn detect_chrome_internal(
-    frame_width: usize,
-    height_u32: u32,
-    x0: usize,
-    x1: usize,
-    frames: &[&[u8]],
-    thresholds: FrostedThresholds,
-) -> Result<ChromeDetection, StitchError> {
-    debug_assert!(frame_width > 0 && x0 < x1 && x1 <= frame_width);
-
+/// Detects static top and bottom UI chrome from a sequence of sparse probe full-width grayscale frames.
+///
+/// - Filters consecutive pairs to **moving pairs** so stationary pauses never dilute scrolling rows.
+/// - Uses 80th-percentile row `pixel_mad`/`edge_mad` and 20th-percentile `static_pixel_fraction`
+///   to ignore pulsing indicators and clock ticks without swallowing sparse scrolling chat rows
+///   over static photo wallpapers.
+/// - Handles both opaque chrome and translucent/frosted iOS nav/tab bars.
+/// - Allows `top == 0` and/or `bottom == height` (0-px chrome) and guarantees
+///   `bottom - top >= MIN_ACTIVE_BAND_PX`.
+pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetection, StitchError> {
+    let height_u32 = dims.height();
     if height_u32 < MIN_ACTIVE_BAND_PX {
         return Err(StitchError::InvalidCropBand {
             top: 0,
@@ -1100,12 +1081,8 @@ fn detect_chrome_internal(
         });
     }
 
-    let expected_len = (frame_width as u64)
-        .checked_mul(u64::from(height_u32))
-        .ok_or(StitchError::InvalidDimension {
-            width: frame_width as u32,
-            height: height_u32,
-        })?;
+    let frame_width = dims.width() as usize;
+    let expected_len = dims.pixel_count();
     for frame in frames {
         let actual = frame.len() as u64;
         if actual != expected_len {
@@ -1115,6 +1092,10 @@ fn detect_chrome_internal(
             });
         }
     }
+
+    let layout = RoiHorizontalLayout::for_width(dims.width())?;
+    let x0 = layout.roi_start() as usize;
+    let x1 = x0 + (layout.roi_width() as usize);
 
     let mut pairs = Vec::with_capacity(frames.len() - 1);
     for w in frames.windows(2) {
@@ -1128,46 +1109,7 @@ fn detect_chrome_internal(
         ));
     }
 
-    detect_chrome_from_pairs_with_thresholds(height_u32, &pairs, thresholds)
-}
-
-/// Detects static top and bottom UI chrome from a sequence of sparse probe full-width grayscale frames.
-///
-/// - Filters consecutive pairs to **moving pairs** so stationary pauses never dilute scrolling rows.
-/// - Uses median row MAD and 20th-percentile `static_pixel_fraction` to ignore pulsing indicators
-///   and clock ticks without swallowing sparse scrolling chat rows.
-/// - Handles both opaque chrome and translucent/frosted iOS nav/tab bars.
-/// - Allows `top == 0` and/or `bottom == height` (0-px chrome) and guarantees
-///   `bottom - top >= MIN_ACTIVE_BAND_PX`.
-pub fn detect_chrome(dims: FrameDims, frames: &[&[u8]]) -> Result<ChromeDetection, StitchError> {
-    let layout = RoiHorizontalLayout::for_width(dims.width())?;
-    let x0 = layout.roi_start() as usize;
-    let x1 = x0 + (layout.roi_width() as usize);
-    detect_chrome_internal(
-        dims.width() as usize,
-        dims.height(),
-        x0,
-        x1,
-        frames,
-        FrostedThresholds::FULL_WIDTH,
-    )
-}
-
-/// Detects static top and bottom UI chrome from `4×`-horizontally-downscaled ROI grayscale probe frames.
-pub fn detect_chrome_roi(
-    layout: RoiHorizontalLayout,
-    height: u32,
-    frames: &[&[u8]],
-) -> Result<ChromeDetection, StitchError> {
-    let ds_w = layout.ds_width() as usize;
-    detect_chrome_internal(
-        ds_w,
-        height,
-        0,
-        ds_w,
-        frames,
-        FrostedThresholds::ROI_DOWNSCALED,
-    )
+    detect_chrome_from_pairs(height_u32, &pairs)
 }
 
 #[cfg(test)]
@@ -1421,27 +1363,71 @@ mod tests {
     }
 
     #[test]
-    fn unanchored_blur_followed_by_opaque_static_does_not_expand_chrome() {
-        // Leading unanchored blur followed by an opaque row must stop at 0 rather than
-        // bridging across unanchored changing rows.
+    fn scan_chrome_extent_confirms_leading_blur_with_opaque_static_without_enabling_trailing_blur() {
+        // 1. Leading pending blur followed by OpaqueStatic confirms leading blur + opaque bar
+        //    (e.g., frosted iOS top margin above Dynamic Island / opaque status bar).
         let seq1 = [
             RowKind::FrostedBlurPadding,
             RowKind::FrostedBlurPadding,
             RowKind::OpaqueStatic,
             RowKind::Moving,
         ];
-        assert_eq!(scan_chrome_extent(seq1.into_iter(), 10), 0);
+        assert_eq!(
+            scan_chrome_extent(seq1.into_iter(), 10),
+            ScanExtent {
+                confirmed: 3,
+                stop_offset: 3,
+            }
+        );
 
-        // Opaque row followed by unanchored blur then another opaque row stops at the first opaque row.
+        // 2. OpaqueStatic -> FrostedBlurPadding -> OpaqueStatic confirms all 3
+        //    (e.g., opaque status bar + frosted nav bar + solid hairline divider).
         let seq2 = [
             RowKind::OpaqueStatic,
             RowKind::FrostedBlurPadding,
             RowKind::OpaqueStatic,
             RowKind::Moving,
         ];
-        assert_eq!(scan_chrome_extent(seq2.into_iter(), 10), 1);
+        assert_eq!(
+            scan_chrome_extent(seq2.into_iter(), 10),
+            ScanExtent {
+                confirmed: 3,
+                stop_offset: 3,
+            }
+        );
 
-        // Blur anchored by a FrostedAnchor still bridges cleanly.
+        // 3. Trailing-blur guardrail: OpaqueStatic does NOT set saw_frosted_anchor, so
+        //    OpaqueStatic -> FrostedBlurPadding -> Moving stops strictly at OpaqueStatic
+        //    while reporting the real Moving break row as stop_offset.
+        let trailing_blur = [
+            RowKind::OpaqueStatic,
+            RowKind::FrostedBlurPadding,
+            RowKind::Moving,
+        ];
+        assert_eq!(
+            scan_chrome_extent(trailing_blur.into_iter(), 10),
+            ScanExtent {
+                confirmed: 1,
+                stop_offset: 2,
+            }
+        );
+
+        // 4. Unconfirmed leading blur followed directly by Moving yields confirmed = 0
+        //    and reports the actual Moving break row (stop_offset = 2), not 0.
+        let unconfirmed_blur = [
+            RowKind::FrostedBlurPadding,
+            RowKind::FrostedBlurPadding,
+            RowKind::Moving,
+        ];
+        assert_eq!(
+            scan_chrome_extent(unconfirmed_blur.into_iter(), 10),
+            ScanExtent {
+                confirmed: 0,
+                stop_offset: 2,
+            }
+        );
+
+        // 5. Blur anchored by a FrostedAnchor still bridges both before and after cleanly.
         let seq3 = [
             RowKind::FrostedBlurPadding,
             RowKind::FrostedAnchor,
@@ -1449,7 +1435,27 @@ mod tests {
             RowKind::OpaqueStatic,
             RowKind::Moving,
         ];
-        assert_eq!(scan_chrome_extent(seq3.into_iter(), 10), 4);
+        assert_eq!(
+            scan_chrome_extent(seq3.into_iter(), 10),
+            ScanExtent {
+                confirmed: 4,
+                stop_offset: 4,
+            }
+        );
+
+        // 6. Loop completion without hitting Moving sets stop_offset = confirmed.
+        let capped = [
+            RowKind::OpaqueStatic,
+            RowKind::OpaqueStatic,
+            RowKind::OpaqueStatic,
+        ];
+        assert_eq!(
+            scan_chrome_extent(capped.into_iter(), 2),
+            ScanExtent {
+                confirmed: 2,
+                stop_offset: 2,
+            }
+        );
     }
 
     #[test]
@@ -1901,10 +1907,13 @@ mod tests {
     }
 
     #[test]
-    fn detect_chrome_roi_ignores_pulsing_recording_dot_and_ticking_clock() {
-        let layout = RoiHorizontalLayout::for_width(400).unwrap();
-        let w = layout.ds_width() as usize; // 90 px
-        let h = 300usize;
+    fn detect_chrome_ignores_pulsing_recording_dot_and_ticking_clock() {
+        let dims = FrameDims::new(400, 300).unwrap();
+        let layout = RoiHorizontalLayout::for_width(dims.width()).unwrap();
+        let w = dims.width() as usize;
+        let h = dims.height() as usize;
+        let roi_x0 = layout.roi_start() as usize;
+        let roi_w = layout.roi_width() as usize;
         let page = make_textured_page(w, 1800);
         let top_chrome = 42usize;
         let bottom_chrome = 30usize;
@@ -1913,20 +1922,21 @@ mod tests {
             .map(|i| {
                 let mut frame =
                     render_frame_with_opaque_chrome(&page, w, h, i * 45, top_chrome, bottom_chrome);
-                // Pulsing red recording indicator covering 10% of top status bar width (9 cols),
+                // Pulsing red recording indicator covering 10% of ROI width,
                 // oscillating violently between 20 and 240 on every single frame!
                 let dot_luma = if i % 2 == 0 { 20u8 } else { 240u8 };
-                let dot_w = w / 10; // 10% of width
+                let dot_w = roi_w / 10;
                 for y in 4..20 {
-                    for x in 6..(6 + dot_w) {
+                    for x in (roi_x0 + 8)..(roi_x0 + 8 + dot_w) {
                         frame[y * w + x] = dot_luma;
                     }
                 }
-                // Ticking status-bar clock digit changing across 3% of width on frames 5..10.
+                // Ticking status-bar clock digit changing across 3% of ROI width on frames 5..10.
                 if i >= 5 {
-                    let clock_w = (w * 3 / 100).max(2);
+                    let clock_w = (roi_w * 3 / 100).max(2);
+                    let clock_end = roi_x0 + roi_w - 10;
                     for y in 6..18 {
-                        for x in (w - 10 - clock_w)..(w - 10) {
+                        for x in (clock_end - clock_w)..clock_end {
                             frame[y * w + x] = 15;
                         }
                     }
@@ -1936,7 +1946,7 @@ mod tests {
             .collect();
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
 
-        let res = detect_chrome_roi(layout, h as u32, &refs).unwrap();
+        let res = detect_chrome(dims, &refs).unwrap();
         assert_eq!(res.moving_pairs, 9);
         assert_eq!(res.crop.top(), top_chrome as u32);
         assert_eq!(res.crop.bottom(), (h - bottom_chrome) as u32);
@@ -1952,15 +1962,18 @@ mod tests {
     }
 
     #[test]
-    fn detect_chrome_roi_does_not_swallow_sparse_scrolling_chat_rows() {
-        let layout = RoiHorizontalLayout::for_width(400).unwrap();
-        let w = layout.ds_width() as usize; // 90 px
-        let h = 260usize;
+    fn detect_chrome_does_not_swallow_sparse_scrolling_chat_rows() {
+        let dims = FrameDims::new(400, 260).unwrap();
+        let layout = RoiHorizontalLayout::for_width(dims.width()).unwrap();
+        let w = dims.width() as usize;
+        let h = dims.height() as usize;
+        let roi_x0 = layout.roi_start() as usize;
+        let roi_w = layout.roi_width() as usize;
         let top_chrome = 32usize;
         let bottom_chrome = 24usize;
 
         // Build a tall chat page with white background (250) and sparse dark message bubbles:
-        // bubbles alternate widths (12%..18%) and horizontal positions as they scroll vertically,
+        // bubbles alternate widths (12%..18% of ROI) and horizontal positions as they scroll vertically,
         // so individual pairs have static_pixel_fraction in [0.76..0.88] with median > 0.85 if
         // mis-aggregated, whereas 20th-percentile static_pixel_fraction catches the scrolling motion!
         let page_h = 1800usize;
@@ -1968,16 +1981,15 @@ mod tests {
         for y in 0..page_h {
             let block = y / 16;
             let row_slice = &mut page[y * w..(y + 1) * w];
-            // Place a dark bubble occupying 12%..18% of row width at a block-varying X offset.
             let bubble_w = if block % 3 == 0 {
-                (w * 18) / 100 // 16 cols (18%)
+                (roi_w * 18) / 100
             } else {
-                (w * 12) / 100 // 10 cols (12%)
+                (roi_w * 12) / 100
             };
             let bubble_x = if block % 2 == 0 {
-                6
+                roi_x0 + 8
             } else {
-                w - 6 - bubble_w
+                roi_x0 + roi_w - 8 - bubble_w
             };
             for px in &mut row_slice[bubble_x..bubble_x + bubble_w] {
                 *px = 35;
@@ -1991,7 +2003,7 @@ mod tests {
             .collect();
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
 
-        let res = detect_chrome_roi(layout, h as u32, &refs).unwrap();
+        let res = detect_chrome(dims, &refs).unwrap();
         assert_eq!(res.moving_pairs, 10);
         assert_eq!(res.crop.top(), top_chrome as u32);
         assert_eq!(res.crop.bottom(), (h - bottom_chrome) as u32);
@@ -2006,7 +2018,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_chrome_roi_detects_frosted_header_at_4x_downscale_and_slow_scroll() {
+    fn detect_chrome_from_pairs_detects_frosted_header_and_slow_scroll() {
         let dims = FrameDims::new(320, 240).unwrap();
         let w = dims.width() as usize;
         let h = dims.height() as usize;
@@ -2014,16 +2026,18 @@ mod tests {
         let top_chrome = 44usize;
         let tints: [u8; 6] = [180, 205, 190, 215, 185, 210];
 
-        let mut layout_opt = None;
-        let mut owned_ds = Vec::new();
+        let mut prev_roi = Vec::new();
+        let mut curr_roi = Vec::new();
+        let mut pairs = Vec::new();
+        let mut roi_w = 0u32;
         for (idx, &tint) in tints.iter().enumerate() {
             let sy = idx * 40;
             let mut rgba = vec![0u8; w * h * 4];
             for y in 0..h {
                 for x in 0..w {
                     let v = if y < top_chrome {
-                        // Frosted glass with 8px-wide pinned title strokes (survives 4x downscale).
-                        if (10..34).contains(&y) && ((x / 8) % 2 == 0) {
+                        // Frosted glass with thin 3px-wide pinned title strokes (full-width ROI).
+                        if (10..34).contains(&y) && ((x / 3) % 2 == 0) {
                             tint.saturating_sub(95)
                         } else {
                             tint
@@ -2038,14 +2052,18 @@ mod tests {
                     rgba[base + 3] = 255;
                 }
             }
-            let (layout, ds_luma) = rgba_to_roi_downscaled_luma(&rgba, dims).unwrap();
-            layout_opt = Some(layout);
-            owned_ds.push(ds_luma);
+            let layout = rgba_to_full_roi_luma_into(&rgba, dims, &mut curr_roi).unwrap();
+            roi_w = layout.roi_width();
+            if idx > 0 {
+                pairs.push(
+                    compute_chrome_pair_metrics(&prev_roi, &curr_roi, roi_w, dims.height())
+                        .unwrap(),
+                );
+            }
+            std::mem::swap(&mut prev_roi, &mut curr_roi);
         }
 
-        let layout = layout_opt.unwrap();
-        let refs: Vec<&[u8]> = owned_ds.iter().map(Vec::as_slice).collect();
-        let res = detect_chrome_roi(layout, dims.height(), &refs).unwrap();
+        let res = detect_chrome_from_pairs(dims.height(), &pairs).unwrap();
         assert_eq!(res.moving_pairs, 5);
         assert_eq!(res.crop.top(), top_chrome as u32);
         assert_eq!(res.crop.bottom(), dims.height());
@@ -2054,22 +2072,22 @@ mod tests {
 
         // Verify PAIR_MOTION_THRESHOLD = 1.5 detects slow scrolling over mostly static background
         // (central MAD ~2.0, which v1's 2.5 threshold would have dropped as stationary).
-        let ds_w = layout.ds_width() as usize;
-        let mut slow0 = vec![200u8; ds_w * h];
-        let mut slow1 = vec![200u8; ds_w * h];
+        let roi_wu = roi_w as usize;
+        let mut slow0 = vec![200u8; roi_wu * h];
+        let mut slow1 = vec![200u8; roi_wu * h];
         // Active band boundary rows (y = 20..26 and y = h-26..h-20) plus 12 rows inside the
-        // central band (10% of central height 120) have a 20%-wide moving card (diff = 100):
-        // row MAD = 20.0 (> 2.5), static_pixel_fraction = 0.80 (< 0.85), central MAD = 2.0 (>= 1.5, < 2.5).
+        // central band (10% of central height 120) have a 20%-wide moving textured card:
+        // row MAD ~ 20.0 (> 2.5), static_pixel_fraction = 0.80 (< 0.85), edge_mad > 3.5,
+        // and central MAD ~ 2.0 (>= 1.5, < 2.5).
         let moving_rows = (20..26).chain(80..92).chain((h - 26)..(h - 20));
         for y in moving_rows {
-            for x in 0..(ds_w / 5) {
-                slow0[y * ds_w + x] = 100;
-                slow1[y * ds_w + x] = 200;
+            for x in 0..(roi_wu / 5) {
+                slow0[y * roi_wu + x] = if (x + y) % 2 == 0 { 80 } else { 120 };
+                slow1[y * roi_wu + x] = 200;
             }
         }
-        let slow_res =
-            detect_chrome_roi(layout, dims.height(), &[slow0.as_slice(), slow1.as_slice()])
-                .unwrap();
+        let slow_pair = compute_chrome_pair_metrics(&slow0, &slow1, roi_w, dims.height()).unwrap();
+        let slow_res = detect_chrome_from_pairs(dims.height(), &[slow_pair]).unwrap();
         assert_eq!(slow_res.moving_pairs, 1);
         assert_eq!(slow_res.crop.top(), 20);
         assert_eq!(slow_res.crop.bottom(), (h - 20) as u32);
@@ -2249,18 +2267,21 @@ mod tests {
     }
 
     #[test]
-    fn detect_chrome_roi_20th_percentile_tolerates_two_glitches_and_rejects_three_of_ten() {
-        let layout = RoiHorizontalLayout::for_width(400).unwrap();
-        let w = layout.ds_width() as usize; // 90 px
-        let h = 260usize;
+    fn detect_chrome_20th_percentile_tolerates_two_glitches_and_rejects_three_of_ten() {
+        let dims = FrameDims::new(400, 260).unwrap();
+        let layout = RoiHorizontalLayout::for_width(dims.width()).unwrap();
+        let w = dims.width() as usize;
+        let h = dims.height() as usize;
+        let roi_x0 = layout.roi_start() as usize;
+        let roi_w = layout.roi_width() as usize;
         let page = make_textured_page(w, 1800);
         let top_chrome = 32usize;
         let bottom_chrome = 24usize;
 
-        // Build 11 frames -> 10 moving pairs. Rows 28..32 carry a pulsing indicator (10% of width
-        // changes by 200 every frame -> pair pixel_mad = 20.0 > 2.5, static_pixel_fraction = 0.90).
+        // Build 11 frames -> 10 moving pairs. Rows 28..32 carry a pulsing indicator (10% of ROI
+        // width changes by 200 every frame -> pair pixel_mad = 20.0 > 2.5, static_pixel_fraction = 0.90).
         // Inject a 40%-wide transient glitch on selected frames so affected pairs drop to
-        // static_pixel_fraction = 0.60 (< 0.85).
+        // static_pixel_fraction = 0.50 (< 0.85).
         let build_frames = |glitch_frames: &[usize]| -> Vec<Vec<u8>> {
             (0..11)
                 .map(|i| {
@@ -2272,16 +2293,17 @@ mod tests {
                         top_chrome,
                         bottom_chrome,
                     );
-                    let dot_luma = if i % 2 == 0 { 20u8 } else { 220u8 };
-                    let dot_w = w / 10; // 9 cols (10%)
+                    let dot_w = roi_w / 10;
                     for y in 28..top_chrome {
-                        for x in 0..dot_w {
-                            frame[y * w + x] = dot_luma;
+                        for x in roi_x0..(roi_x0 + dot_w) {
+                            // High-contrast alternating stroke pattern (still 10% of ROI width so
+                            // unglitched static_pixel_fraction == 0.90 >= 0.85, while edge_mad > 3.5
+                            // ensures the row is tested strictly against OPAQUE_STATIC_FRACTION_THRESHOLD).
+                            frame[y * w + x] = if (x + i) % 2 == 0 { 20 } else { 220 };
                         }
                         if glitch_frames.contains(&i) {
-                            // Corrupt 36 additional cols (40% of width) -> static_pixel_fraction = 0.50.
-                            for x in dot_w..(dot_w + (w * 40) / 100) {
-                                frame[y * w + x] = 10;
+                            for x in (roi_x0 + dot_w)..(roi_x0 + dot_w + (roi_w * 40) / 100) {
+                                frame[y * w + x] = if x % 2 == 0 { 10 } else { 180 };
                             }
                         }
                     }
@@ -2293,14 +2315,14 @@ mod tests {
         // 1 glitched interior frame (frame 5) affects 2 of 10 moving pairs (20%) -> tolerated!
         let owned_two = build_frames(&[5]);
         let refs_two: Vec<&[u8]> = owned_two.iter().map(Vec::as_slice).collect();
-        let res_two = detect_chrome_roi(layout, h as u32, &refs_two).unwrap();
+        let res_two = detect_chrome(dims, &refs_two).unwrap();
         assert_eq!(res_two.moving_pairs, 10);
         assert_eq!(res_two.crop.top(), top_chrome as u32);
 
         // Glitched frames 5 (pairs 4,5) and 10 (pair 9) affect 3 of 10 moving pairs (30% > 20%) -> rejected!
         let owned_three = build_frames(&[5, 10]);
         let refs_three: Vec<&[u8]> = owned_three.iter().map(Vec::as_slice).collect();
-        let res_three = detect_chrome_roi(layout, h as u32, &refs_three).unwrap();
+        let res_three = detect_chrome(dims, &refs_three).unwrap();
         assert_eq!(res_three.moving_pairs, 10);
         assert_eq!(res_three.crop.top(), 28);
         let stop = res_three.top_stop_reason.expect("top_stop_reason populated");
@@ -2318,40 +2340,84 @@ mod tests {
         assert_eq!(static_res.top_stop_reason, None);
         assert_eq!(static_res.bottom_stop_reason, None);
 
-        // 2. Unanchored leading pending_blur followed by opaque static row stops at y = 0.
-        let layout = RoiHorizontalLayout::for_width(240).unwrap();
-        let w = layout.ds_width() as usize;
-        let h = 160usize;
+        // 2a. Leading pending_blur (0..6) followed by OpaqueStatic (6..16) confirms 0..16
+        //     and reports break row y = 16.
+        let full_dims = FrameDims::new(240, 160).unwrap();
+        let w = full_dims.width() as usize;
+        let h = full_dims.height() as usize;
         let page = make_textured_page(w, 1200);
         let tints = [180u8, 205, 190, 215];
-        let blur_frames: Vec<Vec<u8>> = tints
+        let hybrid_frames: Vec<Vec<u8>> = tints
             .iter()
             .enumerate()
             .map(|(i, &tint)| {
                 let mut f = render_frame_with_opaque_chrome(&page, w, h, i * 35, 16, 0);
-                // Rows 0..6: uniform shifting tint (zero horizontal edges -> FrostedBlurPadding).
-                // Rows 6..16: static opaque -> unanchored pending_blur must break at raw_top = 0.
                 for y in 0..6 {
                     f[y * w..(y + 1) * w].fill(tint);
                 }
                 f
             })
             .collect();
-        let blur_refs: Vec<&[u8]> = blur_frames.iter().map(Vec::as_slice).collect();
-        let blur_res = detect_chrome_roi(layout, h as u32, &blur_refs).unwrap();
-        assert_eq!(blur_res.crop.top(), 0);
-        let blur_stop = blur_res.top_stop_reason.expect("top_stop_reason populated");
-        assert_eq!(blur_stop.y, 0);
-        assert!(blur_stop.edge_energy < FROSTED_MIN_EDGE_ENERGY_DS);
+        let hybrid_refs: Vec<&[u8]> = hybrid_frames.iter().map(Vec::as_slice).collect();
+        let hybrid_res = detect_chrome(full_dims, &hybrid_refs).unwrap();
+        assert_eq!(hybrid_res.crop.top(), 16);
+        let hybrid_stop = hybrid_res.top_stop_reason.expect("top_stop_reason populated");
+        assert_eq!(hybrid_stop.y, 16);
+        assert!(hybrid_stop.pixel_mad > OPAQUE_ROW_MAD_THRESHOLD);
+
+        // 2b. Unconfirmed leading pending_blur (0..6) followed directly by Moving (6..)
+        //     yields crop.top() == 0 AND reports the actual Moving break row y = 6 (not y = 0!).
+        let unconfirmed_frames: Vec<Vec<u8>> = tints
+            .iter()
+            .enumerate()
+            .map(|(i, &tint)| {
+                let mut f = render_frame_with_opaque_chrome(&page, w, h, i * 35, 0, 0);
+                for y in 0..6 {
+                    f[y * w..(y + 1) * w].fill(tint);
+                }
+                f
+            })
+            .collect();
+        let unconfirmed_refs: Vec<&[u8]> = unconfirmed_frames.iter().map(Vec::as_slice).collect();
+        let unconfirmed_res = detect_chrome(full_dims, &unconfirmed_refs).unwrap();
+        assert_eq!(unconfirmed_res.crop.top(), 0);
+        let unconfirmed_stop = unconfirmed_res
+            .top_stop_reason
+            .expect("top_stop_reason populated");
+        assert_eq!(unconfirmed_stop.y, 6);
+        assert!(unconfirmed_stop.pixel_mad > OPAQUE_ROW_MAD_THRESHOLD);
+
+        // 2c. Same break-row diagnostic on the bottom reverse scan: unconfirmed trailing blur
+        //     on bottom 6 rows (h-6..h) followed inward by Moving at h-7 reports y = h - 7!
+        let bot_unconfirmed_frames: Vec<Vec<u8>> = tints
+            .iter()
+            .enumerate()
+            .map(|(i, &tint)| {
+                let mut f = render_frame_with_opaque_chrome(&page, w, h, i * 35, 0, 0);
+                for y in (h - 6)..h {
+                    f[y * w..(y + 1) * w].fill(tint);
+                }
+                f
+            })
+            .collect();
+        let bot_unconfirmed_refs: Vec<&[u8]> =
+            bot_unconfirmed_frames.iter().map(Vec::as_slice).collect();
+        let bot_res = detect_chrome(full_dims, &bot_unconfirmed_refs).unwrap();
+        assert_eq!(bot_res.crop.bottom(), h as u32);
+        let bot_stop = bot_res
+            .bottom_stop_reason
+            .expect("bottom_stop_reason populated");
+        assert_eq!(bot_stop.y, (h - 7) as u32);
 
         // 3. Proportional clamping (height 100, top 35 static + bottom 35 static -> clamped 18..82)
         // still reports exact scan stop rows y = 35 and y = 64.
-        let clamp_h = 100usize;
+        let clamp_dims = FrameDims::new(240, 100).unwrap();
+        let clamp_h = clamp_dims.height() as usize;
         let clamp_frames: Vec<Vec<u8>> = (0..4)
             .map(|i| render_frame_with_opaque_chrome(&page, w, clamp_h, i * 25, 35, 35))
             .collect();
         let clamp_refs: Vec<&[u8]> = clamp_frames.iter().map(Vec::as_slice).collect();
-        let clamp_res = detect_chrome_roi(layout, clamp_h as u32, &clamp_refs).unwrap();
+        let clamp_res = detect_chrome(clamp_dims, &clamp_refs).unwrap();
         assert_eq!(clamp_res.crop.top(), 18);
         assert_eq!(clamp_res.crop.bottom(), 82);
         assert_eq!(clamp_res.top_stop_reason.unwrap().y, 35);
@@ -2362,7 +2428,7 @@ mod tests {
             .map(|i| render_frame_with_opaque_chrome(&page, w, clamp_h, i * 25, 45, 0))
             .collect();
         let max_side_refs: Vec<&[u8]> = max_side_frames.iter().map(Vec::as_slice).collect();
-        let max_side_res = detect_chrome_roi(layout, clamp_h as u32, &max_side_refs).unwrap();
+        let max_side_res = detect_chrome(clamp_dims, &max_side_refs).unwrap();
         assert_eq!(max_side_res.crop.top(), 36);
         assert_eq!(max_side_res.crop.bottom(), 100);
         assert_eq!(max_side_res.top_stop_reason.unwrap().y, 36);
@@ -2753,5 +2819,548 @@ mod tests {
             .expect_err("later mismatched pair height must fail fast");
         assert!(matches!(err_mismatch_second, StitchError::InvalidConfig(_)));
         assert_eq!(err_mismatch_second.error_code(), "INVALID_CONFIG");
+    }
+
+    /// Generates a realistic `402 px`-wide mobile feed page with alternating rich cards,
+    /// photo banners, dark/light sections, and crisp 2-3px text strokes.
+    fn make_realistic_ios_feed_page(width: usize, page_height: usize) -> Vec<u8> {
+        let mut page = vec![244u8; width * page_height];
+        for y in 0..page_height {
+            let card_id = y / 120;
+            let cy = y % 120;
+            let dark_banner = card_id % 3 == 1;
+            let row = &mut page[y * width..(y + 1) * width];
+
+            if dark_banner && (12..106).contains(&cy) {
+                // Dark media/hero card with spatially varying photo gradients.
+                for (x, px) in row.iter_mut().enumerate() {
+                    if x >= 18 && x < width - 18 {
+                        let base = 36 + (((x * 3 + cy * 5 + card_id * 41) % 60) as u8);
+                        *px = base;
+                    }
+                }
+            } else if (10..110).contains(&cy) {
+                // Light card with crisp 2-3px Retina text glyphs across the width.
+                for (x, px) in row.iter_mut().enumerate() {
+                    if x >= 20 && x < width - 20 {
+                        let line_y = cy % 14;
+                        if (2..9).contains(&line_y) {
+                            let h = ((x / 3) * 19 + card_id * 53 + (cy / 14) * 31) % 7;
+                            *px = if h < 3 { 24 } else { 248 };
+                        } else {
+                            *px = 248;
+                        }
+                    }
+                }
+            }
+        }
+        page
+    }
+
+    /// Renders a spatially blurred translucent frosted glass band (`y_range`) over the
+    /// underlying scrolling page using a separable 2D box blur (`radius = 18 px`) blended with
+    /// `material_tint` (80% iOS `systemChromeMaterial` tint + 20% spatially blurred scrolling content).
+    fn apply_spatially_blurred_frosted_band(
+        frame: &mut [u8],
+        page: &[u8],
+        width: usize,
+        scroll_y: usize,
+        y_range: std::ops::Range<usize>,
+        material_tint: u8,
+    ) {
+        let radius = 18usize;
+        let page_height = page.len() / width;
+        let y_start = y_range.start;
+        let y_end = y_range.end;
+        let band_h = y_end - y_start;
+        // Pass 1: horizontal box blur for rows covering [y_start - radius .. y_end + radius].
+        let src_y0 = (scroll_y + y_start).saturating_sub(radius);
+        let src_y1 = (scroll_y + y_end + radius).min(page_height);
+        let h_rows = src_y1 - src_y0;
+        let mut h_blur = vec![0u16; h_rows * width];
+        let mut prefix = vec![0u32; width + 1];
+
+        for ry in 0..h_rows {
+            let src_row = &page[(src_y0 + ry) * width..(src_y0 + ry + 1) * width];
+            prefix[0] = 0;
+            for x in 0..width {
+                prefix[x + 1] = prefix[x] + u32::from(src_row[x]);
+            }
+            for x in 0..width {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius + 1).min(width);
+                let avg = (prefix[x1] - prefix[x0]) / ((x1 - x0) as u32);
+                h_blur[ry * width + x] = avg as u16;
+            }
+        }
+
+        // Pass 2: vertical box blur + 80/20 iOS systemChromeMaterial composite.
+        for by in 0..band_h {
+            let abs_y = scroll_y + y_start + by;
+            let vy0 = abs_y.saturating_sub(radius).saturating_sub(src_y0);
+            let vy1 = (abs_y + radius + 1).min(src_y1) - src_y0;
+            let count = (vy1 - vy0) as u32;
+            let dst_row = &mut frame[(y_start + by) * width..(y_start + by + 1) * width];
+            for (x, px) in dst_row.iter_mut().enumerate() {
+                let mut sum = 0u32;
+                for ry in vy0..vy1 {
+                    sum += u32::from(h_blur[ry * width + x]);
+                }
+                let blurred = (sum / count) as u16;
+                *px = ((u16::from(material_tint) * 80 + blurred * 20 + 50) / 100) as u8;
+            }
+        }
+    }
+
+    /// Paints thin 2-3px Retina glyphs (e.g. status clock, icons, sparse nav title) onto `frame`.
+    fn paint_thin_strokes(
+        frame: &mut [u8],
+        width: usize,
+        y_range: std::ops::Range<usize>,
+        stroke_xs: &[usize],
+        stroke_w: usize,
+        luma: u8,
+    ) {
+        for y in y_range {
+            let row = &mut frame[y * width..(y + 1) * width];
+            for &sx in stroke_xs {
+                let end = (sx + stroke_w).min(width);
+                if sx < end {
+                    row[sx..end].fill(luma);
+                }
+            }
+        }
+    }
+
+    /// Paints realistic iPhone 16 Pro (1/3 scale, 402 px wide) status bar elements:
+    /// Dynamic Island pill (~31% width), left `9:41` thin strokes, right signal/wifi/battery,
+    /// plus optional live ticking timer inside Dynamic Island and clock minute rollover.
+    fn paint_ios_status_bar(
+        frame: &mut [u8],
+        width: usize,
+        frame_idx: usize,
+        timer_tick: Option<usize>,
+        clock_rollover: bool,
+    ) {
+        // Dynamic Island pill: centered ~31% width (124 px of 402 px), rows 5..17, solid black.
+        let pill_w = (width * 31) / 100;
+        let pill_x0 = (width - pill_w) / 2;
+        for y in 5..17 {
+            let inset = if y == 5 || y == 16 { 4 } else { 0 };
+            for x in (pill_x0 + inset)..(pill_x0 + pill_w - inset) {
+                frame[y * width + x] = 4;
+            }
+        }
+
+        // Optional ticking live timer inside Dynamic Island: pinned red dot + "0:0" prefix
+        // with a realistic trailing seconds digit (~5 px wide) advancing on `timer_tick`.
+        if let Some(tick) = timer_tick {
+            let dot_x0 = pill_x0 + 10;
+            for y in 9..13 {
+                frame[y * width + dot_x0..y * width + dot_x0 + 4].fill(140);
+            }
+            let prefix_x = pill_x0 + pill_w - 30;
+            paint_thin_strokes(frame, width, 8..14, &[prefix_x, prefix_x + 6, prefix_x + 12], 2, 220);
+            let digit_x = pill_x0 + pill_w - 14 + (tick % 3);
+            paint_thin_strokes(frame, width, 8..14, &[digit_x], 2, 220);
+        }
+
+        // Left clock ("9:41" -> optionally rolls to "9:42" on frames >= 4), thin 2-3px strokes.
+        let left_strokes = if clock_rollover && frame_idx >= 4 {
+            [36usize, 43, 49, 55, 61, 68, 75]
+        } else {
+            [36usize, 43, 49, 55, 61, 68, 74]
+        };
+        paint_thin_strokes(frame, width, 7..15, &left_strokes, 2, 16);
+
+        // Right status icons (signal bars, Wi-Fi arc, battery outline), thin 2-3px strokes.
+        let right_strokes = [
+            306usize, 311, 316, 321, 330, 336, 342, 350, 358, 366, 372,
+        ];
+        paint_thin_strokes(frame, width, 7..15, &right_strokes, 2, 16);
+    }
+
+    #[test]
+    fn realistic_ios_frosted_and_hybrid_chrome_matrix() {
+        let dims = FrameDims::new(402, 874).unwrap();
+        let w = dims.width() as usize;
+        let h = dims.height() as usize;
+        let page = make_realistic_ios_feed_page(w, 2600);
+        let scroll_offsets = [0usize, 75, 155, 240, 330, 420, 515, 610];
+
+        // Case 1: Full realistic iPhone 16 Pro frosted top bar (52 px) + frosted bottom tab bar
+        //         with Home Indicator pill (56 px), spatially varying blurred scrolling backdrop,
+        //         leading frosted margin above Dynamic Island, thin 2-3px Retina status/nav glyphs,
+        //         frosted gap, and sparse centered nav title + `<` chevron.
+        let top_h = 52usize;
+        let bot_h = 56usize;
+        let frosted_frames: Vec<Vec<u8>> = scroll_offsets
+            .iter()
+            .enumerate()
+            .map(|(i, &sy)| {
+                let mut frame = vec![0u8; w * h];
+                for y in 0..h {
+                    let src = &page[(sy + y) * w..(sy + y + 1) * w];
+                    frame[y * w..(y + 1) * w].copy_from_slice(src);
+                }
+                apply_spatially_blurred_frosted_band(&mut frame, &page, w, sy, 0..top_h, 232);
+                paint_ios_status_bar(&mut frame, w, i, None, false);
+                // Sparse nav bar (rows 27..45): `<` back chevron + centered title + right icon.
+                paint_thin_strokes(
+                    &mut frame,
+                    w,
+                    29..43,
+                    &[
+                        28, 34, // `<` chevron
+                        166, 173, 180, 188, 196, 204, 212, 220, 228, 235, // sparse title
+                        356, 364, // right action icon
+                    ],
+                    2,
+                    18,
+                );
+
+                // Bottom frosted tab/composer bar (rows h-56..h) + Home Indicator pill.
+                apply_spatially_blurred_frosted_band(
+                    &mut frame,
+                    &page,
+                    w,
+                    sy,
+                    (h - bot_h)..h,
+                    232,
+                );
+                // 4 tab icons + thin labels (rows h-48..h-18).
+                paint_thin_strokes(
+                    &mut frame,
+                    w,
+                    (h - 48)..(h - 18),
+                    &[
+                        52, 60, 68, 76, // tab 1
+                        144, 152, 160, 168, // tab 2
+                        236, 244, 252, 260, // tab 3
+                        326, 334, 342, 350, // tab 4
+                    ],
+                    2,
+                    22,
+                );
+                // Home Indicator pill (~36% width, rows h-10..h-6).
+                let hi_w = (w * 36) / 100;
+                let hi_x0 = (w - hi_w) / 2;
+                for y in (h - 10)..(h - 6) {
+                    frame[y * w + hi_x0..y * w + hi_x0 + hi_w].fill(18);
+                }
+                frame
+            })
+            .collect();
+        let frosted_refs: Vec<&[u8]> = frosted_frames.iter().map(Vec::as_slice).collect();
+        let frosted_res = detect_chrome(dims, &frosted_refs).unwrap();
+        assert_eq!(frosted_res.moving_pairs, scroll_offsets.len() - 1);
+        assert_eq!(
+            frosted_res.crop.top(),
+            top_h as u32,
+            "frosted top stop={:?}, bottom={:?} stop={:?}",
+            frosted_res.top_stop_reason,
+            frosted_res.crop.bottom(),
+            frosted_res.bottom_stop_reason
+        );
+        assert_eq!(frosted_res.crop.bottom(), (h - bot_h) as u32);
+        assert_eq!(frosted_res.top_stop_reason.unwrap().y, top_h as u32);
+        assert_eq!(frosted_res.bottom_stop_reason.unwrap().y, (h - bot_h - 1) as u32);
+
+        // Case 2: Hybrid frosted status margin (0..18, leading blur + Dynamic Island) over
+        //         opaque solid nav bar (18..52).
+        let hybrid_frames: Vec<Vec<u8>> = scroll_offsets
+            .iter()
+            .enumerate()
+            .map(|(i, &sy)| {
+                let mut frame = vec![0u8; w * h];
+                for y in 0..h {
+                    let src = &page[(sy + y) * w..(sy + y + 1) * w];
+                    frame[y * w..(y + 1) * w].copy_from_slice(src);
+                }
+                // Leading pure frosted margin (0..18) above solid opaque nav bar (18..52).
+                apply_spatially_blurred_frosted_band(&mut frame, &page, w, sy, 0..18, 228);
+                // Only Dynamic Island pill (opaque black) on 5..17 without wide glyphs, plus solid bar 18..52.
+                let pill_w = (w * 31) / 100;
+                let pill_x0 = (w - pill_w) / 2;
+                for y in 5..17 {
+                    frame[y * w + pill_x0..y * w + pill_x0 + pill_w].fill(4);
+                }
+                for y in 18..top_h {
+                    frame[y * w..(y + 1) * w].fill(246);
+                }
+                paint_thin_strokes(&mut frame, w, 26..42, &[30, 180, 190, 200, 210], 3, 20);
+                let _ = i;
+                frame
+            })
+            .collect();
+        let hybrid_refs: Vec<&[u8]> = hybrid_frames.iter().map(Vec::as_slice).collect();
+        let hybrid_res = detect_chrome(dims, &hybrid_refs).unwrap();
+        assert_eq!(hybrid_res.crop.top(), top_h as u32);
+        assert_eq!(hybrid_res.crop.bottom(), h as u32);
+
+        // Case 3: Ticking Dynamic Island live timer + clock minute rollover on BOTH frosted
+        //         (realistic 1 Hz timer + clock minute rollover across 16 probe frames / 15 pairs)
+        //         and opaque (every-frame tick) status bars.
+        let ticking_offsets: Vec<usize> = (0..16).map(|i| i * 50).collect();
+        for is_frosted in [true, false] {
+            let ticking_frames: Vec<Vec<u8>> = ticking_offsets
+                .iter()
+                .enumerate()
+                .map(|(i, &sy)| {
+                    let mut frame = vec![0u8; w * h];
+                    for y in 0..h {
+                        let src = &page[(sy + y) * w..(sy + y + 1) * w];
+                        frame[y * w..(y + 1) * w].copy_from_slice(src);
+                    }
+                    if is_frosted {
+                        apply_spatially_blurred_frosted_band(
+                            &mut frame, &page, w, sy, 0..top_h, 230,
+                        );
+                    } else {
+                        for y in 0..top_h {
+                            frame[y * w..(y + 1) * w].fill(244);
+                        }
+                    }
+                    // 16 frames across ~2.6s (~6 fps probe): 1 Hz timer ticks at frames 6 and 12
+                    // (2/15 pairs) and clock rolls over at frame 4 (1/15 pairs) -> 3/15 = 20%.
+                    let tick = if is_frosted { i / 6 } else { i };
+                    paint_ios_status_bar(&mut frame, w, i, Some(tick), true);
+                    paint_thin_strokes(
+                        &mut frame,
+                        w,
+                        29..43,
+                        &[28, 34, 166, 173, 180, 188, 196, 204, 212, 220, 356, 364],
+                        2,
+                        18,
+                    );
+                    frame
+                })
+                .collect();
+            let ticking_refs: Vec<&[u8]> = ticking_frames.iter().map(Vec::as_slice).collect();
+            let ticking_res = detect_chrome(dims, &ticking_refs).unwrap();
+            assert_eq!(
+                ticking_res.crop.top(),
+                top_h as u32,
+                "ticking timer + clock rollover failed (frosted={is_frosted}, stop={:?})",
+                ticking_res.top_stop_reason
+            );
+            assert_eq!(ticking_res.crop.bottom(), h as u32);
+        }
+
+        // Case 4: Trailing-blur guardrail at full 402x874 scale — opaque header (0..32) followed
+        //         by unanchored spatially-blurred padding (32..40) then scrolling content (40..)
+        //         must stop strictly at 32 while reporting real break row y = 40.
+        let trailing_frames: Vec<Vec<u8>> = scroll_offsets
+            .iter()
+            .map(|&sy| {
+                let mut frame = vec![0u8; w * h];
+                for y in 0..h {
+                    let src = &page[(sy + y) * w..(sy + y + 1) * w];
+                    frame[y * w..(y + 1) * w].copy_from_slice(src);
+                }
+                for y in 0..32 {
+                    frame[y * w..(y + 1) * w].fill(244);
+                }
+                paint_thin_strokes(&mut frame, w, 10..24, &[32, 180, 190, 200, 210], 3, 20);
+                apply_spatially_blurred_frosted_band(&mut frame, &page, w, sy, 32..40, 230);
+                frame
+            })
+            .collect();
+        let trailing_refs: Vec<&[u8]> = trailing_frames.iter().map(Vec::as_slice).collect();
+        let trailing_res = detect_chrome(dims, &trailing_refs).unwrap();
+        assert_eq!(trailing_res.crop.top(), 32);
+        assert_eq!(trailing_res.top_stop_reason.unwrap().y, 40);
+        assert_eq!(trailing_res.crop.bottom(), h as u32);
+    }
+
+    #[test]
+    fn negative_zero_px_chrome_guardrails_matrix() {
+        let dims = FrameDims::new(402, 874).unwrap();
+        let w = dims.width() as usize;
+        let h = dims.height() as usize;
+        let page = make_realistic_ios_feed_page(w, 2600);
+        let scroll_offsets = [0usize, 80, 160, 240, 320, 400];
+
+        // 1. Fullscreen scrolling rich text / feed cards -> 0 px top & bottom chrome.
+        let rich_frames: Vec<Vec<u8>> = scroll_offsets
+            .iter()
+            .map(|&sy| page[sy * w..(sy + h) * w].to_vec())
+            .collect();
+        let rich_refs: Vec<&[u8]> = rich_frames.iter().map(Vec::as_slice).collect();
+        let rich_res = detect_chrome(dims, &rich_refs).unwrap();
+        assert_eq!(rich_res.crop.top(), 0);
+        assert_eq!(rich_res.crop.bottom(), h as u32);
+
+        // 2. Fullscreen scrolling cards over a textured static photo wallpaper -> 0 px chrome.
+        let mut wallpaper = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let grad = (y * 120) / h;
+                let tex = ((x * 13 + y * 7) % 44) as isize - 22;
+                wallpaper[y * w + x] = (70 + grad as isize + tex).clamp(20, 210) as u8;
+            }
+        }
+        let photo_frames: Vec<Vec<u8>> = scroll_offsets
+            .iter()
+            .map(|&sy| {
+                let mut frame = wallpaper.clone();
+                // Full-height scrolling foreground cards covering 35% of row width at alternating X
+                // positions on every row band so no edge row stays >= 85% static.
+                for y in 0..h {
+                    let doc_y = sy + y;
+                    let card_id = doc_y / 48;
+                    let card_w = (w * 38) / 100;
+                    let card_x0 = if card_id % 2 == 0 { 28 } else { w - 28 - card_w };
+                    let row = &mut frame[y * w..(y + 1) * w];
+                    for (x, px) in row[card_x0..card_x0 + card_w].iter_mut().enumerate() {
+                        *px = if ((x / 3 + (doc_y / 6) * 5 + card_id * 11) % 5) < 2 {
+                            18
+                        } else {
+                            248
+                        };
+                    }
+                }
+                frame
+            })
+            .collect();
+        let photo_refs: Vec<&[u8]> = photo_frames.iter().map(Vec::as_slice).collect();
+        let photo_res = detect_chrome(dims, &photo_refs).unwrap();
+        assert_eq!(photo_res.crop.top(), 0);
+        assert_eq!(photo_res.crop.bottom(), h as u32);
+
+        // 3. Fullscreen scrolling horizontal stripes (spatially smooth low-gradient bands) -> 0 px.
+        let mut stripe_page = vec![0u8; w * 2600];
+        for y in 0..2600 {
+            // Smooth sinusoidal horizontal gradient bands (zero X-gradient, varying vertically).
+            let phase = (y % 48) as f32 / 48.0 * std::f32::consts::TAU;
+            let v = (180.0 + 18.0 * phase.sin()).round() as u8;
+            stripe_page[y * w..(y + 1) * w].fill(v);
+        }
+        let stripe_frames: Vec<Vec<u8>> = [0usize, 15, 31, 47, 62, 78]
+            .iter()
+            .map(|&sy| stripe_page[sy * w..(sy + h) * w].to_vec())
+            .collect();
+        let stripe_refs: Vec<&[u8]> = stripe_frames.iter().map(Vec::as_slice).collect();
+        let stripe_res = detect_chrome(dims, &stripe_refs).unwrap();
+        assert_eq!(stripe_res.crop.top(), 0);
+        assert_eq!(stripe_res.crop.bottom(), h as u32);
+
+        // 4. Home-Indicator-only page (no bottom tab bar — scrolling page extends to bottom edge
+        //    behind a centered ~36%-wide Home Indicator pill at rows h-10..h-6) -> 0 px bottom.
+        let hi_w = (w * 36) / 100;
+        let hi_x0 = (w - hi_w) / 2;
+        let hi_frames: Vec<Vec<u8>> = scroll_offsets
+            .iter()
+            .map(|&sy| {
+                let mut frame = page[sy * w..(sy + h) * w].to_vec();
+                for y in (h - 10)..(h - 6) {
+                    frame[y * w + hi_x0..y * w + hi_x0 + hi_w].fill(18);
+                }
+                frame
+            })
+            .collect();
+        let hi_refs: Vec<&[u8]> = hi_frames.iter().map(Vec::as_slice).collect();
+        let hi_res = detect_chrome(dims, &hi_refs).unwrap();
+        assert_eq!(hi_res.crop.top(), 0);
+        assert_eq!(hi_res.crop.bottom(), h as u32);
+
+        // 5. Half-period scrolling horizontal stripes across an odd number of pairs (3/5 pairs
+        //    have 0 diff on alternating rows) must still yield 0 px chrome under p80 aggregation.
+        let mut half_stripe_page = vec![0u8; w * 2600];
+        for y in 0..2600 {
+            let v = if (y / 24) % 2 == 0 { 165u8 } else { 195u8 };
+            half_stripe_page[y * w..(y + 1) * w].fill(v);
+        }
+        let half_stripe_frames: Vec<Vec<u8>> = [0usize, 12, 24, 36, 48, 60]
+            .iter()
+            .map(|&sy| half_stripe_page[sy * w..(sy + h) * w].to_vec())
+            .collect();
+        let half_stripe_refs: Vec<&[u8]> = half_stripe_frames.iter().map(Vec::as_slice).collect();
+        let half_stripe_res = detect_chrome(dims, &half_stripe_refs).unwrap();
+        assert_eq!(half_stripe_res.crop.top(), 0);
+        assert_eq!(half_stripe_res.crop.bottom(), h as u32);
+    }
+
+    #[test]
+    fn sparse_chat_cards_over_textured_static_photo_wallpaper_no_false_overcrop() {
+        // Regression test: sparse scrolling chat bubbles (cardPitch = 110, cardH = 38 -> 65%
+        // static textured wallpaper gaps between cards) over a high-texture static photo
+        // wallpaper produce boundary rows right next to chrome where >50% of moving pairs are
+        // wallpaper->wallpaper (0 diff) or untextured card-top padding. Under symmetric p80
+        // pixel_mad/edge_mad aggregation, none of those active rows are falsely over-cropped.
+        let dims = FrameDims::new(200, 280).unwrap();
+        let w = dims.width() as usize;
+        let h = dims.height() as usize;
+        let top_h = 32usize;
+        let bot_h = 28usize;
+        let band_h = h - top_h - bot_h; // 220
+
+        let mut wallpaper = vec![0u8; w * band_h];
+        for y in 0..band_h {
+            for x in 0..w {
+                let grad = (y * 130) / band_h;
+                let wave = ((x * 11 + y * 5) % 52) as isize - 26;
+                wallpaper[y * w + x] = (70 + grad as isize + wave).clamp(15, 215) as u8;
+            }
+        }
+
+        let card_pitch = 110usize;
+        let card_h = 38usize;
+        let owned: Vec<Vec<u8>> = (0..9)
+            .map(|i| {
+                let scroll_y = i * 45;
+                let mut frame = vec![0u8; w * h];
+                for y in 0..top_h {
+                    frame[y * w..(y + 1) * w].fill(238);
+                }
+                for y in 0..band_h {
+                    let dst = &mut frame[(top_h + y) * w..(top_h + y + 1) * w];
+                    dst.copy_from_slice(&wallpaper[y * w..(y + 1) * w]);
+                    let doc_y = scroll_y + y;
+                    let card_id = doc_y / card_pitch;
+                    let local_y = doc_y % card_pitch;
+                    if local_y >= card_h {
+                        continue;
+                    }
+                    let card_w = (w * (42 + ((card_id * 37) % 20))) / 100;
+                    let x0 = (w * 12) / 100
+                        + ((card_id * 29) % (w - card_w - (w * 24) / 100).max(1));
+                    let x1 = (x0 + card_w).min(w - 12);
+                    for (x, px) in dst[x0..x1].iter_mut().enumerate() {
+                        let abs_x = x0 + x;
+                        let is_text = (10..=28).contains(&local_y)
+                            && ((((abs_x / 4) * 17) ^ (card_id * 53)) & 3) < 2;
+                        *px = if is_text { 20 } else { 248 };
+                    }
+                }
+                for y in (h - bot_h)..h {
+                    frame[y * w..(y + 1) * w].fill(232);
+                }
+                frame
+            })
+            .collect();
+
+        // Confirm the exact adversarial precondition: on boundary row frame_y = 245 (band y = 213),
+        // strictly more than 50% (5 of 8) of consecutive pairs are pure wallpaper->wallpaper (0 diff)!
+        let layout = RoiHorizontalLayout::for_width(dims.width()).unwrap();
+        let x0 = layout.roi_start() as usize;
+        let x1 = x0 + (layout.roi_width() as usize);
+        let zero_diff_pairs_at_245 = owned
+            .windows(2)
+            .filter(|pair| pair[0][245 * w + x0..245 * w + x1] == pair[1][245 * w + x0..245 * w + x1])
+            .count();
+        assert!(
+            zero_diff_pairs_at_245 > (owned.len() - 1) / 2,
+            "expected >50% zero-diff pairs on boundary row 245, got {zero_diff_pairs_at_245}/{}",
+            owned.len() - 1
+        );
+
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let res = detect_chrome(dims, &refs).unwrap();
+        assert_eq!(res.moving_pairs, 8);
+        assert_eq!(res.crop.top(), top_h as u32);
+        assert_eq!(res.crop.bottom(), (top_h + band_h) as u32);
+        assert_eq!(res.top_stop_reason.unwrap().y, top_h as u32);
+        assert_eq!(res.bottom_stop_reason.unwrap().y, (top_h + band_h - 1) as u32);
     }
 }

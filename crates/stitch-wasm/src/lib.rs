@@ -8,7 +8,8 @@ use stitch_core::background::{
     build_rgb_median_background,
 };
 use stitch_core::chrome::{
-    PAIR_MOTION_THRESHOLD, ProbeLumaFrame, detect_auto_trim, detect_chrome_roi,
+    ChromePairMetrics, PAIR_MOTION_THRESHOLD, ProbeLumaFrame, compute_chrome_pair_metrics,
+    detect_auto_trim, detect_chrome_from_pairs, rgba_to_full_roi_luma_into,
     rgba_to_roi_downscaled_luma, roi_central_band_mad,
 };
 use stitch_core::encoder::{EncodeProgress, EncodeSummary, PngStreamEncoder, encode_jpeg};
@@ -20,8 +21,8 @@ use stitch_core::stitcher::{
 use stitch_core::store::{ByteStore, RgbStripStore};
 use stitch_core::types::{
     BYTES_PER_RGBA_PIXEL, BYTES_PER_RGB_PIXEL, BackgroundMode, ChromeStopReason, CropBand,
-    FrameDims, JpegQuality, ProbePairMetrics, RoiHorizontalLayout, ScalePreset, SeamKind,
-    SeamRecord, StaticBgSummary, StitchError, StitchStats, StoreError, StripLimits,
+    FrameDims, JpegQuality, MIN_ACTIVE_BAND_PX, ProbePairMetrics, RoiHorizontalLayout, ScalePreset,
+    SeamKind, SeamRecord, StaticBgSummary, StitchError, StitchStats, StoreError, StripLimits,
 };
 use wasm_bindgen::prelude::*;
 
@@ -348,6 +349,19 @@ struct ProbeV2ResultDto {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ManualTrimProbeDto {
+    crop_top: u32,
+    crop_bottom: u32,
+    frame_height: u32,
+    moving_pairs: u32,
+    total_pairs: u32,
+    chrome_top_stop_reason: Option<ChromeStopReasonDto>,
+    chrome_bottom_stop_reason: Option<ChromeStopReasonDto>,
+    static_bg: StaticBgSummaryDto,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BgMedianResultDto {
     width: u32,
     height: u32,
@@ -615,13 +629,18 @@ pub fn debug_patch_stats_parity(a: &[u8], b: &[u8]) -> Result<JsValue, JsValue> 
 
 /// Sparse-probe auto-trim, static/frosted chrome, and static-background detector.
 ///
-/// Immediately converts each pushed RGBA32 frame into compact `4×`-horizontally-downscaled
-/// ROI grayscale luma (`ds_width × height`) so full RGBA frames are never retained in WASM memory.
+/// Streams full-width ROI consecutive pair metrics while retaining at most one previous
+/// full-width ROI luma buffer alongside compact `4×`-horizontally-downscaled ROI frames
+/// for auto-trim and static-background modeling.
 #[wasm_bindgen]
 pub struct WasmChromeProbe {
     dims: FrameDims,
     layout: RoiHorizontalLayout,
     frames: Vec<(u64, Vec<u8>)>,
+    prev_full_roi_luma: Vec<u8>,
+    curr_full_roi_luma: Vec<u8>,
+    has_prev_full_roi: bool,
+    full_width_pairs: Vec<ChromePairMetrics>,
     last_static_bg: Option<StaticBgLuma>,
 }
 
@@ -635,6 +654,10 @@ impl WasmChromeProbe {
             dims,
             layout,
             frames: Vec::new(),
+            prev_full_roi_luma: Vec::new(),
+            curr_full_roi_luma: Vec::new(),
+            has_prev_full_roi: false,
+            full_width_pairs: Vec::new(),
             last_static_bg: None,
         })
     }
@@ -643,10 +666,44 @@ impl WasmChromeProbe {
     pub fn push_frame_rgba_at(&mut self, rgba: &[u8], timestamp_us: f64) -> Result<(), JsValue> {
         let ts = f64_to_safe_u64(timestamp_us)
             .map_err(|e| stitch_err_to_js(StitchError::from(e)))?;
-        let (layout, luma) =
+        if let Some(&(last_ts, _)) = self.frames.last()
+            && ts < last_ts
+        {
+            return Err(stitch_err_to_js(StitchError::InvalidConfig(format!(
+                "probe frame timestamp ({ts}us) precedes previous frame ({last_ts}us)"
+            ))));
+        }
+
+        let (ds_layout, ds_luma) =
             rgba_to_roi_downscaled_luma(rgba, self.dims).map_err(stitch_err_to_js)?;
-        debug_assert_eq!(layout, self.layout);
-        self.frames.push((ts, luma));
+        debug_assert_eq!(ds_layout, self.layout);
+
+        let full_layout =
+            rgba_to_full_roi_luma_into(rgba, self.dims, &mut self.curr_full_roi_luma)
+                .map_err(stitch_err_to_js)?;
+        debug_assert_eq!(full_layout, self.layout);
+
+        let pair = if self.has_prev_full_roi {
+            Some(
+                compute_chrome_pair_metrics(
+                    &self.prev_full_roi_luma,
+                    &self.curr_full_roi_luma,
+                    self.layout.roi_width(),
+                    self.dims.height(),
+                )
+                .map_err(stitch_err_to_js)?,
+            )
+        } else {
+            None
+        };
+
+        // Commit state updates atomically only after every fallible step succeeds.
+        self.frames.push((ts, ds_luma));
+        if let Some(pair_metrics) = pair {
+            self.full_width_pairs.push(pair_metrics);
+        }
+        std::mem::swap(&mut self.prev_full_roi_luma, &mut self.curr_full_roi_luma);
+        self.has_prev_full_roi = true;
         self.last_static_bg = None;
         Ok(())
     }
@@ -660,9 +717,24 @@ impl WasmChromeProbe {
     }
 
     pub fn detect(&self) -> Result<JsValue, JsValue> {
-        let refs: Vec<&[u8]> = self.frames.iter().map(|(_, buf)| buf.as_slice()).collect();
-        let det =
-            detect_chrome_roi(self.layout, self.dims.height(), &refs).map_err(stitch_err_to_js)?;
+        let h = self.dims.height();
+        if h < MIN_ACTIVE_BAND_PX {
+            return Err(stitch_err_to_js(StitchError::InvalidCropBand {
+                top: 0,
+                bottom: h,
+                frame_height: h,
+                min_active_band_px: MIN_ACTIVE_BAND_PX,
+            }));
+        }
+        if self.frames.len() < 2 {
+            return Err(stitch_err_to_js(
+                StitchError::InsufficientFramesInTrimRange {
+                    frame_count: self.frames.len() as u32,
+                },
+            ));
+        }
+
+        let det = detect_chrome_from_pairs(h, &self.full_width_pairs).map_err(stitch_err_to_js)?;
         let dto = ChromeDetectionDto {
             crop_top: det.crop.top(),
             crop_bottom: det.crop.bottom(),
@@ -673,8 +745,8 @@ impl WasmChromeProbe {
         to_js_value(&dto)
     }
 
-    /// Runs v2 auto-trim scene-cut detection, clean-window chrome detection, and full-height
-    /// static-background modeling in a single call, returning JSON-safe telemetry.
+    /// Runs v2 auto-trim scene-cut detection, clean-window full-width chrome detection, and
+    /// full-height static-background modeling in a single call, returning JSON-safe telemetry.
     #[wasm_bindgen(js_name = detectV2)]
     pub fn detect_v2(&mut self, first_ts_us: f64, duration_us: f64) -> Result<JsValue, JsValue> {
         self.last_static_bg = None;
@@ -701,13 +773,14 @@ impl WasmChromeProbe {
         )
         .map_err(stitch_err_to_js)?;
 
+        let clean_pairs = &self.full_width_pairs[trim.clean_start_idx..trim.clean_end_idx - 1];
+        let det =
+            detect_chrome_from_pairs(self.dims.height(), clean_pairs).map_err(stitch_err_to_js)?;
+
         let clean_refs: Vec<&[u8]> = self.frames[trim.clean_start_idx..trim.clean_end_idx]
             .iter()
             .map(|(_, buf)| buf.as_slice())
             .collect();
-
-        let det = detect_chrome_roi(self.layout, self.dims.height(), &clean_refs)
-            .map_err(stitch_err_to_js)?;
 
         let static_bg = StaticBgLuma::from_probe_frames(
             self.layout,
@@ -746,13 +819,65 @@ impl WasmChromeProbe {
         to_js_value(&dto)
     }
 
-    /// Exports the private full-height [`StaticBgLuma`] built during `detectV2` for worker-private
-    /// caching across manual crop edits and Stage 1 stitching.
+    /// Runs full-width chrome detection and full-height static-background modeling across ALL
+    /// pushed probe frames without invoking `detect_auto_trim`, for manual trim-range re-probing.
+    #[wasm_bindgen(js_name = detectForManualTrim)]
+    pub fn detect_for_manual_trim(&mut self) -> Result<JsValue, JsValue> {
+        self.last_static_bg = None;
+        let h = self.dims.height();
+        if h < MIN_ACTIVE_BAND_PX {
+            return Err(stitch_err_to_js(StitchError::InvalidCropBand {
+                top: 0,
+                bottom: h,
+                frame_height: h,
+                min_active_band_px: MIN_ACTIVE_BAND_PX,
+            }));
+        }
+        if self.frames.len() < 2 {
+            return Err(stitch_err_to_js(
+                StitchError::InsufficientFramesInTrimRange {
+                    frame_count: self.frames.len() as u32,
+                },
+            ));
+        }
+
+        let det = detect_chrome_from_pairs(h, &self.full_width_pairs).map_err(stitch_err_to_js)?;
+
+        let all_refs: Vec<&[u8]> = self.frames.iter().map(|(_, buf)| buf.as_slice()).collect();
+        let static_bg = StaticBgLuma::from_probe_frames(
+            self.layout,
+            self.dims.height(),
+            &all_refs,
+            det.moving_pairs,
+        )
+        .map_err(stitch_err_to_js)?;
+        let bg_summary = static_bg
+            .analyze_crop_band(det.crop)
+            .map_err(stitch_err_to_js)?;
+        self.last_static_bg = Some(static_bg);
+
+        let dto = ManualTrimProbeDto {
+            crop_top: det.crop.top(),
+            crop_bottom: det.crop.bottom(),
+            frame_height: det.crop.frame_height(),
+            moving_pairs: det.moving_pairs as u32,
+            total_pairs: det.total_pairs as u32,
+            chrome_top_stop_reason: det.top_stop_reason.map(convert_stop_reason),
+            chrome_bottom_stop_reason: det.bottom_stop_reason.map(convert_stop_reason),
+            static_bg: convert_static_bg_summary(bg_summary),
+        };
+        to_js_value(&dto)
+    }
+
+    /// Exports the private full-height [`StaticBgLuma`] built during `detectV2` or
+    /// `detectForManualTrim` for worker-private caching across manual crop edits and Stage 1
+    /// stitching.
     #[wasm_bindgen(js_name = exportStaticBgLuma)]
     pub fn export_static_bg_luma(&self) -> Result<JsValue, JsValue> {
         let Some(ref bg) = self.last_static_bg else {
             return Err(stitch_err_to_js(StitchError::InvalidConfig(
-                "detectV2 must be called before exportStaticBgLuma".to_owned(),
+                "detectV2 or detectForManualTrim must be called before exportStaticBgLuma"
+                    .to_owned(),
             )));
         };
 

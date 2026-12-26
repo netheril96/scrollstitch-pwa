@@ -1041,4 +1041,182 @@ describe('stitch-wasm compiled wasm32 +simd128 runtime suite', () => {
       }
     }
   });
+
+  it('exercises full-width WasmChromeProbe detect, detectForManualTrim + exportStaticBgLuma, and atomic monotonic pushFrameRgbaAt', () => {
+    const width = 402;
+    const topH = 44;
+    const bandH = 220;
+    const bottomH = 36;
+    const frameH = topH + bandH + bottomH; // 300
+    const page = makeTexturedPageRgba(width, 1400);
+
+    // Build a frosted top bar with thin 2px pinned title strokes (alternating every 4px,
+    // which averages away under 4x horizontal box downscaling but survives full-width ROI
+    // detection cleanly!) and a solid bottom tab bar.
+    const makeFrostedFrame = (sy: number, tint: number): Uint8Array => {
+      const frame = new Uint8Array(width * frameH * 4);
+      const band = sliceBandRgba(page, width, sy, bandH);
+      frame.set(band, topH * width * 4);
+
+      for (let y = 0; y < topH; y++) {
+        for (let x = 0; x < width; x++) {
+          const isStroke = y >= 10 && y < 34 && (x % 4 < 2);
+          const v = isStroke ? Math.max(0, tint - 120) : tint;
+          const idx = (y * width + x) * 4;
+          frame[idx] = v;
+          frame[idx + 1] = v;
+          frame[idx + 2] = v;
+          frame[idx + 3] = 255;
+        }
+      }
+      const bot = makeSolidChromeRgba(width, bottomH, 232, 234, 238);
+      frame.set(bot, (topH + bandH) * width * 4);
+      return frame;
+    };
+
+    const probe = new WasmChromeProbe(width, frameH);
+    try {
+      // 1. Before 2 frames: detect, detectForManualTrim, and exportStaticBgLuma fail fast,
+      //    with 0 frames reporting `0` and 1 frame reporting `1`.
+      const detectZeroErr = captureError(() => probe.detect());
+      expect(detectZeroErr.code).toBe('INSUFFICIENT_FRAMES_IN_TRIM_RANGE');
+      expect(detectZeroErr.message).toContain('0');
+      const manualZeroErr = captureError(() => probe.detectForManualTrim());
+      expect(manualZeroErr.code).toBe('INSUFFICIENT_FRAMES_IN_TRIM_RANGE');
+      expect(manualZeroErr.message).toContain('0');
+      const preExportErr = captureError(() => probe.exportStaticBgLuma());
+      expect(preExportErr.code).toBe('INVALID_CONFIG');
+      expect(preExportErr.message).toContain('detectV2 or detectForManualTrim');
+
+      const tints = [185, 205, 190, 212, 188, 208];
+      const tsUs = [100_000, 500_000, 900_000, 1_300_000, 1_700_000, 2_100_000];
+
+      // Push frame 0 at t=100_000.
+      probe.pushFrameRgbaAt(makeFrostedFrame(0, tints[0]!), tsUs[0]!);
+      const detectOneErr = captureError(() => probe.detect());
+      expect(detectOneErr.code).toBe('INSUFFICIENT_FRAMES_IN_TRIM_RANGE');
+      expect(detectOneErr.message).toContain('1');
+      const manualOneErr = captureError(() => probe.detectForManualTrim());
+      expect(manualOneErr.code).toBe('INSUFFICIENT_FRAMES_IN_TRIM_RANGE');
+      expect(manualOneErr.message).toContain('1');
+
+      // Push frame 1 at t=500_000.
+      probe.pushFrameRgbaAt(makeFrostedFrame(45, tints[1]!), tsUs[1]!);
+
+      // 2. Non-monotonic timestamp fails fast with INVALID_CONFIG WITHOUT corrupting probe state!
+      expect(
+        captureError(() => probe.pushFrameRgbaAt(makeFrostedFrame(90, tints[2]!), 499_999)).code,
+      ).toBe('INVALID_CONFIG');
+
+      // Bad buffer length fails fast with INVALID_BUFFER_LENGTH WITHOUT corrupting probe state!
+      expect(
+        captureError(() => probe.pushFrameRgbaAt(new Uint8Array(128), tsUs[2]!)).code,
+      ).toBe('INVALID_BUFFER_LENGTH');
+
+      // Equal timestamp (<= monotonicity) and remaining valid frames continue cleanly.
+      for (let i = 2; i < tints.length; i++) {
+        probe.pushFrameRgbaAt(makeFrostedFrame(i * 45, tints[i]!), tsUs[i]!);
+      }
+
+      // 3. detect() uses full-width pairs (exact 5 pairs, ignoring the 2 rejected pushes).
+      const det = probe.detect() as {
+        cropTop: number;
+        cropBottom: number;
+        frameHeight: number;
+        movingPairs: number;
+        totalPairs: number;
+      };
+      assertNoBigInt(det);
+      expect(det).toEqual({
+        cropTop: topH,
+        cropBottom: topH + bandH,
+        frameHeight: frameH,
+        movingPairs: 5,
+        totalPairs: 5,
+      });
+
+      // 4. detectForManualTrim() evaluates ALL pushed frames without auto-trim and caches StaticBgLuma.
+      const manual = probe.detectForManualTrim() as {
+        cropTop: number;
+        cropBottom: number;
+        frameHeight: number;
+        movingPairs: number;
+        totalPairs: number;
+        chromeTopStopReason: { y: number; pixelMad: number } | null;
+        chromeBottomStopReason: { y: number; pixelMad: number } | null;
+        staticBg: {
+          detected: boolean;
+          coverageFraction: number;
+          bgSpatialStd: number;
+          foregroundFraction: number;
+        };
+      };
+      assertNoBigInt(manual);
+      expect(() => JSON.stringify(manual)).not.toThrow();
+      expect(manual.cropTop).toBe(topH);
+      expect(manual.cropBottom).toBe(topH + bandH);
+      expect(manual.frameHeight).toBe(frameH);
+      expect(manual.movingPairs).toBe(5);
+      expect(manual.totalPairs).toBe(5);
+      expect(manual.chromeTopStopReason?.y).toBe(topH);
+      expect(manual.chromeBottomStopReason?.y).toBe(topH + bandH - 1);
+      expect(typeof manual.staticBg.detected).toBe('boolean');
+
+      // exportStaticBgLuma() now succeeds immediately after detectForManualTrim().
+      const exported = probe.exportStaticBgLuma() as {
+        sourceWidth: number;
+        dsWidth: number;
+        height: number;
+        movingPairs: number;
+        bgLuma: Uint8Array;
+        inlierMask: Uint8Array;
+      };
+      expect(exported.sourceWidth).toBe(width);
+      expect(exported.height).toBe(frameH);
+      expect(exported.movingPairs).toBe(5);
+      expect(exported.bgLuma.length).toBe(exported.dsWidth * frameH);
+
+      // Pushing another valid frame invalidates last_static_bg so exportStaticBgLuma fails fast again.
+      probe.pushFrameRgbaAt(makeFrostedFrame(270, 195), 2_100_000); // equal timestamp allowed
+      expect(captureError(() => probe.exportStaticBgLuma()).code).toBe('INVALID_CONFIG');
+
+      // Push a dimmed trailing boundary frame (8th frame -> 7 total pairs).
+      const dimmedTail = makeFrostedFrame(315, 195);
+      for (let p = 0; p < dimmedTail.length; p += 4) {
+        dimmedTail[p] = Math.floor(dimmedTail[p]! * 0.35);
+        dimmedTail[p + 1] = Math.floor(dimmedTail[p + 1]! * 0.35);
+        dimmedTail[p + 2] = Math.floor(dimmedTail[p + 2]! * 0.35);
+      }
+      probe.pushFrameRgbaAt(dimmedTail, 2_450_000);
+
+      // 5. detectV2() auto-trims the dimmed trailing boundary frame (shrinking totalPairs),
+      //    while detectForManualTrim() evaluates ALL 7 pushed pairs without auto-trimming!
+      const v2 = probe.detectV2(100_000, 2_500_000) as {
+        cropTop: number;
+        cropBottom: number;
+        movingPairs: number;
+        totalPairs: number;
+        trimEndReason: string;
+      };
+      assertNoBigInt(v2);
+      expect(v2.trimEndReason).toBe('globalDimming');
+      expect(v2.totalPairs).toBeLessThan(7);
+      expect(v2.cropTop).toBe(topH);
+      expect(v2.cropBottom).toBe(topH + bandH);
+
+      const manualWithDimmedTail = probe.detectForManualTrim() as {
+        cropTop: number;
+        cropBottom: number;
+        movingPairs: number;
+        totalPairs: number;
+      };
+      assertNoBigInt(manualWithDimmedTail);
+      expect(manualWithDimmedTail.totalPairs).toBe(7);
+      expect(manualWithDimmedTail.movingPairs).toBe(7);
+      expect(manualWithDimmedTail.cropTop).toBe(topH);
+      expect(manualWithDimmedTail.cropBottom).toBe(topH + bandH);
+    } finally {
+      probe.free();
+    }
+  });
 });
